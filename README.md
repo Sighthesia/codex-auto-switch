@@ -309,6 +309,13 @@ the configured daemon restart.
   exchange the refresh token) correctly report `登录失效`. Account labels
   in this tool always resolve from the card's bound OAuth account, never
   the card's display name. Re-login in CC Switch to resync the store.
+  This tool queries live through the CC Switch CLI — the same backend and
+  on-disk store the GUI uses — and stamps every view with the query time
+  (`数据来源 … 更新于 HH:MM:SS` / title bar), so a GUI/tool divergence is
+  immediately diagnosable as GUI in-memory cache vs live store state. The
+  GUI's in-memory access-token/result cache has no file or API counterpart
+  to share, so perfect real-time agreement inside that ~1h window is not
+  achievable from outside the GUI process.
 - One machine, your own accounts. Switching between your own ChatGPT
   accounts is your responsibility under OpenAI's terms.
 
