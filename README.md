@@ -240,6 +240,10 @@ reset times on top, policy settings below. Keys:
 | `r` | refresh quotas |
 | `q` | quit |
 
+Quota data loads asynchronously in a background thread: the screen renders
+immediately (account rows show "查询中…") and every configuration edit —
+toggles, pinning, thresholds, prompt text — works while the multi-second
+quota scan is still running; `r` likewise refreshes without freezing input.
 All changes write the config file immediately (the watcher hot-reloads it);
 a manual switch from the TUI goes through `cc-switch provider switch` plus
 the configured daemon restart.

@@ -91,10 +91,12 @@ STR_KEYS = ("continue_prompt", "pinned_account")
 DRY_RUN = False
 CFG = dict(DEFAULT_CONFIG)
 _WARNED_CONFIG = set()
+_QUIET_LOG = False
 
 def log(msg):
     line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}"
-    print(line, flush=True)
+    if not _QUIET_LOG:
+        print(line, flush=True)
     try:
         LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
         with open(LOG_FILE, "a", encoding="utf-8") as f:
@@ -987,6 +989,7 @@ def ensure_service_started():
         return False
 
 def run_tui():
+    global _QUIET_LOG
     if not sys.stdout.isatty() or not sys.stdin.isatty():
         print("tui 需要交互终端；非交互环境请用 `codex-auto-switch status` 查看额度。", file=sys.stderr)
         return 2
@@ -1023,11 +1026,39 @@ def run_tui():
                 return 0
 
         cfg = load_config()
-        safe(0, 0, "正在查询各账号额度…")
-        stdscr.refresh()
-        results, cands = scan_candidates(cfg)
+        # Async quota loading: render immediately with placeholder rows and
+        # query in a background thread, so config edits are never blocked by
+        # the (multi-second) quota scan. stdscr timeout lets the loop pick
+        # up results without blocking input.
+        import threading
+        cur0 = current_provider_id()
+        results = [{"id": pid, "name": name, "ok": False, "five": None, "seven": None,
+                    "resets5": None, "resets7": None, "current": pid == cur0, "_loading": True}
+                   for pid, name in official_providers()]
+        cands = []
+        worker = {"thread": None, "results": None, "cands": None, "error": None, "initial": True}
+
+        def _load_worker():
+            try:
+                r, c = scan_candidates(load_config())
+                worker["results"], worker["cands"] = r, c
+            except Exception as e:  # noqa: BLE001 - surfaced in UI message
+                worker["error"] = str(e)
+
+        def start_load(initial=False):
+            worker["initial"] = initial
+            worker["error"] = None
+            t = threading.Thread(target=_load_worker, daemon=True)
+            worker["thread"] = t
+            t.start()
+
+        start_load(initial=True)
+        try:
+            stdscr.timeout(250)
+        except Exception:
+            pass
         sel = 0
-        message = ""
+        message = "额度查询中…（可先修改配置）"
         pending = None  # account dict awaiting switch confirmation
 
         def build_rows():
@@ -1043,6 +1074,8 @@ def run_tui():
             return rows
 
         def account_state(q, cfg_now, cand_ids, cur):
+            if q.get("_loading"):
+                return "查询中…", pair(3)
             acfg = account_cfg_for(q, cfg_now)
             if not q.get("ok"):
                 return "不可用", pair(2)
@@ -1094,6 +1127,8 @@ def run_tui():
                                 f"{q['seven']:.0f}% {fmt_reset(q.get('resets7')):<18} {state}") \
                             if q.get("seven") is not None else \
                             f"{cursor}{email:<36} {'启用' if en else '停用'} p{prio:<3} 5h {bar(q['five'])} {q['five']:.0f}% {state}"
+                    elif q.get("_loading"):
+                        line = f"{cursor}{email:<36} {'启用' if en else '停用'} p{prio:<3} 额度查询中…"
                     else:
                         line = f"{cursor}{email:<36} {'启用' if en else '停用'} p{prio:<3} 不可用(登录失效/无数据)"
                     safe(y, 0, line, attr if si == sel else sattr)
@@ -1131,11 +1166,24 @@ def run_tui():
             return vals[i]
 
         while True:
+            if worker["thread"] is not None and not worker["thread"].is_alive():
+                worker["thread"].join()
+                worker["thread"] = None
+                if worker["error"]:
+                    message = f"额度查询失败: {worker['error']}"
+                    for q in results:
+                        q.pop("_loading", None)
+                elif worker["results"] is not None:
+                    results, cands = worker["results"], worker["cands"]
+                    message = "额度已加载" if worker["initial"] else "额度已刷新"
+                worker["results"] = worker["cands"] = None
             rows = build_rows()
             selectable = [r for r in rows if r["kind"] != "sep"]
             sel = max(0, min(sel, len(selectable) - 1))
             draw()
             ch = stdscr.getch()
+            if ch == -1:  # getch timeout: redraw (also keeps pending confirm alive)
+                continue
             if pending is not None:
                 if ch in (ord("y"), ord("Y")):
                     q = pending
@@ -1166,10 +1214,11 @@ def run_tui():
                 sel = max(0, sel - 1)
                 continue
             if ch == ord("r"):
-                safe(0, 0, "正在刷新额度…")
-                stdscr.refresh()
-                results, cands = scan_candidates(load_config())
-                message = "额度已刷新"
+                if worker["thread"] is not None:
+                    message = "额度查询中…（可先修改配置）"
+                else:
+                    start_load(initial=False)
+                    message = "正在刷新额度…（可先修改配置）"
                 continue
             row = selectable[sel]
             cfg = load_config()
@@ -1230,7 +1279,11 @@ def run_tui():
                     message = f"{row['label']} 已保存"
             draw()
 
-    return curses.wrapper(_main)
+    _QUIET_LOG = True  # worker-thread log lines must not corrupt the curses screen
+    try:
+        return curses.wrapper(_main)
+    finally:
+        _QUIET_LOG = False
 
 # ---------------- Main loop ----------------
 
