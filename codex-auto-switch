@@ -655,7 +655,10 @@ def herdr_json(args, timeout=30):
     r = run(["herdr"] + args, timeout=timeout)
     return json.loads(r.stdout)
 
-def registered_codex_panes():
+def codex_panes():
+    """All Herdr panes running Codex, whether or not Herdr has a session
+    bound to them (agent_session can go missing when the Codex TUI
+    restarts/reconnects without re-reporting its session)."""
     try:
         d = herdr_json(["agent", "list"])
     except Exception as e:
@@ -663,11 +666,48 @@ def registered_codex_panes():
         return []
     out = []
     for a in d.get("result", {}).get("agents", []):
-        sess = a.get("agent_session") or {}
-        if a.get("agent") == "codex" and sess.get("value"):
-            out.append({"pane": a["pane_id"], "session": sess["value"],
-                        "status": a.get("agent_status")})
+        if a.get("agent") != "codex":
+            continue
+        sess = (a.get("agent_session") or {}).get("value")
+        out.append({"pane": a["pane_id"], "session": sess,
+                    "status": a.get("agent_status"),
+                    "cwd": a.get("cwd") or a.get("foreground_cwd") or ""})
     return out
+
+def registered_codex_panes():
+    return [p for p in codex_panes() if p["session"]]
+
+def resolve_unregistered_session(cwd, exclude):
+    """Best-effort session for an unregistered pane: the newest thread in
+    the pane's cwd that is not already bound to another pane."""
+    if not cwd:
+        return None
+    try:
+        con = sqlite3.connect(f"file:{STATE_DB}?mode=ro", uri=True)
+        rows = con.execute(
+            "SELECT id FROM threads WHERE cwd=? AND archived=0 "
+            "ORDER BY COALESCE(updated_at_ms, updated_at*1000) DESC LIMIT 5",
+            (cwd,)).fetchall()
+        con.close()
+    except Exception:
+        return None
+    for (tid,) in rows:
+        if tid not in exclude:
+            return tid
+    return None
+
+def report_agent_session(pane, session_id):
+    """Re-bind a pane to its session in Herdr (self-heal after a lost
+    agent_session), so future cycles see it as a registered pane."""
+    try:
+        r = run(["herdr", "pane", "report-agent-session", pane,
+                 "--source", "herdr:codex", "--agent", "codex",
+                 "--agent-session-id", session_id], timeout=30)
+        log(f"self-heal register pane={pane} session={session_id[:8]} rc={r.returncode}")
+        return r.returncode == 0
+    except Exception as e:
+        log(f"WARN self-heal register pane={pane}: {e}")
+        return False
 
 def pane_status(pane):
     try:
@@ -1178,7 +1218,12 @@ def switch_and_resume(candidate, pane_ids, st, cfg, previous_email=""):
         try:
             r = run(["herdr", "agent", "prompt", pane, text, "--wait", "--timeout", "300000"],
                     timeout=330)
-            log(f"continue pane={pane} rc={r.returncode}")
+            if r.returncode == 0:
+                log(f"continue pane={pane} rc=0 (turn finished)")
+            else:
+                # --wait exits 1 when the wait times out; the prompt was
+                # already delivered and the agent is simply still working.
+                log(f"continue pane={pane} rc={r.returncode} (wait timeout or prompt error; prompt likely delivered)")
         except Exception as e:
             log(f"WARN continue pane={pane}: {e}")
     return True
@@ -2391,9 +2436,10 @@ def run_tui():
 # ---------------- Main loop ----------------
 
 def cycle(st, cfg, from_start=False):
-    panes = registered_codex_panes()
-    by_session = {p["session"]: p for p in panes}
-    hit_sessions = scan_rollouts(st, [p["session"] for p in panes], from_start=from_start)
+    panes = codex_panes()
+    registered = [p for p in panes if p["session"]]
+    by_session = {p["session"]: p for p in registered}
+    hit_sessions = scan_rollouts(st, [p["session"] for p in registered], from_start=from_start)
     affected = {}
     now = time.time()
     cooldowns = st.setdefault("trigger_cooldown", {})
@@ -2402,14 +2448,29 @@ def cycle(st, cfg, from_start=False):
         p = by_session.get(sid)
         if p:
             affected[p["pane"]] = sid
+    bound_sessions = set(by_session) | set(affected.values())
     for p in panes:
         if p["pane"] in affected:
             continue
         if now - cooldowns.get(p["pane"], 0) < cooldown_sec:
             continue
-        if p.get("status") in ("idle", "done") and pane_marker_hit(p["pane"]):
-            log(f"EVENT pane marker pane={p['pane']} session={p['session']}")
-            affected[p["pane"]] = p["session"]
+        if p.get("status") not in ("idle", "done") or not pane_marker_hit(p["pane"]):
+            continue
+        sid = p["session"]
+        if not sid:
+            # Unregistered pane (lost agent_session): its rollout is never
+            # scanned, so the marker is the only signal. Resolve the likely
+            # session by cwd and re-register so later cycles are event-driven.
+            sid = resolve_unregistered_session(p.get("cwd"), bound_sessions) or ""
+            log(f"EVENT pane marker (unregistered) pane={p['pane']} resolved={sid[:8] or 'none'}")
+            if sid:
+                bound_sessions.add(sid)
+                report_agent_session(p["pane"], sid)
+            else:
+                log(f"WARN unregistered pane={p['pane']} cwd={p.get('cwd')}: no session resolved")
+        else:
+            log(f"EVENT pane marker pane={p['pane']} session={sid}")
+        affected[p["pane"]] = sid
     if affected:
         for pane in affected:
             cooldowns[pane] = now
@@ -2430,7 +2491,7 @@ def cycle(st, cfg, from_start=False):
         if now - last >= cfg.get("wait_poll_sec", WAIT_POLL_SEC):
             st["last_wait_scan"] = now
             save_state(st)
-            panes_now = {p["pane"]: p["session"] for p in panes}
+            panes_now = {p["pane"] for p in panes}
             aff = {pane: sess for pane, sess in waiting.get("sessions", {}).items()
                    if pane in panes_now}
             if aff:
