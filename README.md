@@ -303,6 +303,12 @@ the configured daemon restart.
   returned by the token endpoint is written back to the CC Switch store,
   since OpenAI invalidates the previous one). If the refresh token itself
   is expired, the account shows unavailable until re-login in CC Switch.
+- The CC Switch GUI can look healthier than the store really is: it caches
+  access tokens in memory (~1h), so its quota display may stay fresh after
+  the stored refresh token has died, while CLI/tool queries (which must
+  exchange the refresh token) correctly report `登录失效`. Account labels
+  in this tool always resolve from the card's bound OAuth account, never
+  the card's display name. Re-login in CC Switch to resync the store.
 - One machine, your own accounts. Switching between your own ChatGPT
   accounts is your responsibility under OpenAI's terms.
 

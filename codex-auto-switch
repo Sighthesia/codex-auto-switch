@@ -272,6 +272,7 @@ _STR = {
         "st_usable": "可用", "st_pinned": "可用·置顶", "st_current": "当前·可用",
         "st_disabled": "停用(不自动切)", "st_full": "已满/低于门槛",
         "st_unavail": "不可用(登录失效/无数据)", "st_loading": "查询中…",
+        "st_unavail_expired": "不可用(登录失效)", "st_unavail_nodata": "不可用(无数据)",
         "best_line": "最佳可切换: {email} (5h {five:.0f}%, 7d {seven:.0f}%)",
         "best_none": "最佳可切换: 无（所有官方账号额度已满、低于门槛、停用或不可用）",
         "watch_footer": "每 30 秒刷新 · Ctrl-C 退出",
@@ -319,6 +320,7 @@ _STR = {
         "st_usable": "Available", "st_pinned": "Available·pinned", "st_current": "Current·available",
         "st_disabled": "Disabled (not auto)", "st_full": "Full/below floor",
         "st_unavail": "Unavailable (login expired/no data)", "st_loading": "Loading…",
+        "st_unavail_expired": "Unavailable (login expired)", "st_unavail_nodata": "Unavailable (no data)",
         "best_line": "Best candidate: {email} (5h {five:.0f}%, 7d {seven:.0f}%)",
         "best_none": "Best candidate: none (all official accounts full, below floor, disabled, or unavailable)",
         "watch_footer": "Refreshes every 30s · Ctrl-C to exit",
@@ -605,7 +607,9 @@ def cc_quota(provider_id):
         if fb:
             return fb
         return {"id": provider_id, "name": d.get("providerName", provider_id),
-                "ok": False, "five": None, "seven": None, "resets5": None, "resets7": None}
+                "ok": False, "five": None, "seven": None, "resets5": None, "resets7": None,
+                "error": ((d.get("result") or {}).get("quota") or {}).get("error")
+                         or d.get("error") or d.get("status") or ""}
     tiers = (d.get("result") or {}).get("quota", {}).get("tiers", [])
     by = {t.get("name"): t for t in tiers}
     five = by.get("five_hour") or {}
@@ -1196,9 +1200,9 @@ def handle_exhausted(st, affected, cfg):
 # ---------------- Status display ----------------
 
 def account_email(provider_id, provider_name):
-    m = re.search(r"\(([^)]+@[^)]+)\)", provider_name or "")
-    if m:
-        return m.group(1)
+    # The bound OAuth account is authoritative; card display names can be
+    # stale/misleading (e.g. a card named after one email but bound to
+    # another). Fall back to the name only when no binding resolves.
     try:
         con = sqlite3.connect(f"file:{CC_DB}?mode=ro", uri=True)
         row = con.execute("SELECT meta FROM providers WHERE id=? AND app_type='codex'",
@@ -1214,7 +1218,16 @@ def account_email(provider_id, provider_name):
                     return email
     except Exception:
         pass
+    m = re.search(r"\(([^)]+@[^)]+)\)", provider_name or "")
+    if m:
+        return m.group(1)
     return provider_name or provider_id
+
+def _unavail_label(q, cfg):
+    err = str(q.get("error") or "")
+    if "expired" in err.lower() or "失效" in err or "invalid" in err.lower():
+        return s("st_unavail_expired", cfg)
+    return s("st_unavail_nodata", cfg)
 
 def fmt_reset(iso):
     if not iso:
@@ -1275,7 +1288,7 @@ def print_status(cfg, json_only=False):
             print(f"{mark:3} {email:38} {five:14} {fmt_reset(q.get('resets5')):18} "
                   f"{seven:14} {fmt_reset(q.get('resets7')):18} {state}")
         else:
-            print(f"{mark:3} {email:38} {'-':14} {'':18} {'-':14} {'':18} {s('st_unavail', cfg)}")
+            print(f"{mark:3} {email:38} {'-':14} {'':18} {'-':14} {'':18} {_unavail_label(q, cfg)}")
     if cands:
         print(s("best_line", cfg).format(
             email=account_email(cands[0]['id'], cands[0].get('name','')),
@@ -1841,6 +1854,7 @@ def run_tui():
             t.start()
 
         start_load(initial=True)
+        last_load_at = time.time()
         try:
             stdscr.timeout(250)
         except Exception:
@@ -1885,7 +1899,7 @@ def run_tui():
                 return s("st_loading", cfg_now), pair(3)
             acfg = account_cfg_for(q, cfg_now)
             if not q.get("ok"):
-                return s("st_unavail", cfg_now), pair(2)
+                return _unavail_label(q, cfg_now), pair(2)
             if not acfg.get("enabled", True):
                 return s("st_disabled", cfg_now), pair(3)
             if q["id"] == cur and usable(q, cfg_now):
@@ -1942,7 +1956,7 @@ def run_tui():
                     elif q.get("_loading"):
                         line = f"{cursor}{email:<36} {en_word} p{prio:<3} {s('loading_hint', cfg)}"
                     else:
-                        line = f"{cursor}{email:<36} {en_word} p{prio:<3} {s('st_unavail', cfg)}"
+                        line = f"{cursor}{email:<36} {en_word} p{prio:<3} {_unavail_label(q, cfg)}"
                     safe(y, 0, line, attr if si == sel else sattr)
                 elif row["kind"] == "bool":
                     val = s("on", cfg) if cfg.get(row["key"]) else s("off", cfg)
@@ -2081,6 +2095,11 @@ def run_tui():
                     results, cands = worker["results"], worker["cands"]
                     message = s("loaded" if worker["initial"] else "refreshed", load_config())
                 worker["results"] = worker["cands"] = None
+                last_load_at = time.time()
+            if (worker["thread"] is None and not overlay and pending is None
+                    and time.time() - last_load_at > 60):
+                last_load_at = time.time()
+                start_load(initial=False)
             if overlay:
                 draw_sessions()
                 ch = stdscr.getch()
