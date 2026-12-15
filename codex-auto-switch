@@ -481,6 +481,43 @@ def current_provider_id():
     return row[0] if row else None
 
 CODEX_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"  # public Codex CLI OAuth client id
+_WHAM_CACHE = {}  # provider_id -> (timestamp, quota dict); avoids repeated token refreshes
+
+def _persist_rotated_tokens(acct_id, resp):
+    """Write back rotated refresh/id tokens to the CC Switch OAuth store.
+
+    OpenAI rotates refresh tokens on use and invalidates the previous one;
+    not persisting the replacement would strand every other copy (store,
+    GUI, daemon) with a dead token. Atomic replace, mode 0600, no logging
+    of token values.
+    """
+    new_rt = resp.get("refresh_token")
+    if not acct_id or not new_rt:
+        return
+    try:
+        oauth = json.loads(OAUTH_DB.read_text(encoding="utf-8"))
+        acc = (oauth.get("accounts") or {}).get(acct_id)
+        if not isinstance(acc, dict):
+            return
+        changed = False
+        if acc.get("refresh_token") != new_rt:
+            acc["refresh_token"] = new_rt
+            changed = True
+        if resp.get("id_token") and acc.get("id_token") != resp["id_token"]:
+            acc["id_token"] = resp["id_token"]
+            changed = True
+        if not changed:
+            return
+        acc["token_updated_at_ms"] = int(time.time() * 1000)
+        tmp = OAUTH_DB.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(oauth, ensure_ascii=False, indent=1), encoding="utf-8")
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, OAUTH_DB)
+    except Exception as e:
+        log(f"WARN persist rotated token: {type(e).__name__}: {str(e)[:120]}")
 
 def _wham_fallback(provider_id, provider_name=None):
     """Direct wham/usage query for cards CC Switch cannot resolve.
@@ -489,8 +526,14 @@ def _wham_fallback(provider_id, provider_name=None):
     meta.providerType, so `provider quota` returns not_available/target=null
     even though the account is signed in and has quota. Fallback: exchange
     the stored refresh token for a short-lived access token in memory only
-    (never logged or persisted) and read backend-api/wham/usage.
+    (never logged) and read backend-api/wham/usage. Rotated refresh tokens
+    returned by the token endpoint are written back to the store (see
+    _persist_rotated_tokens) — OpenAI invalidates the previous token, so
+    keeping it would strand every other copy.
     """
+    cached = _WHAM_CACHE.get(provider_id)
+    if cached and time.time() - cached[0] < 90:
+        return dict(cached[1])
     try:
         con = sqlite3.connect(f"file:{CC_DB}?mode=ro", uri=True)
         row = con.execute("SELECT meta, name FROM providers WHERE id=? AND app_type='codex'",
@@ -518,7 +561,9 @@ def _wham_fallback(provider_id, provider_name=None):
             "https://auth.openai.com/oauth/token", data=data,
             headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"})
         with urllib.request.urlopen(req, timeout=20) as resp:
-            access = json.loads(resp.read()).get("access_token")
+            token_resp = json.loads(resp.read())
+        _persist_rotated_tokens(acct_id, token_resp)
+        access = token_resp.get("access_token")
         if not access:
             return None
         req = urllib.request.Request(
@@ -539,8 +584,10 @@ def _wham_fallback(provider_id, provider_name=None):
         if five is None:
             return None
         log(f"INFO quota fallback via wham/usage for provider {provider_id[:8]}…")
-        return {"id": provider_id, "name": name, "ok": True,
-                "five": five, "seven": seven, "resets5": resets5, "resets7": resets7}
+        quota = {"id": provider_id, "name": name, "ok": True,
+                 "five": five, "seven": seven, "resets5": resets5, "resets7": resets7}
+        _WHAM_CACHE[provider_id] = (time.time(), dict(quota))
+        return quota
     except Exception as e:
         log(f"WARN wham fallback {provider_id[:8]}…: {type(e).__name__}: {str(e)[:160]}")
         return None

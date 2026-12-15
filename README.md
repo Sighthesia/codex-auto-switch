@@ -299,9 +299,10 @@ the configured daemon restart.
   `not_available` for them despite the account being signed in. For those,
   the watcher falls back to a direct `backend-api/wham/usage` query using
   the account's CC Switch-stored refresh token (the resulting access token
-  lives in memory only — never logged or persisted). If the refresh token
-  itself is expired, the account shows unavailable until re-login in
-  CC Switch.
+  lives in memory only and is never logged; the *rotated* refresh token
+  returned by the token endpoint is written back to the CC Switch store,
+  since OpenAI invalidates the previous one). If the refresh token itself
+  is expired, the account shows unavailable until re-login in CC Switch.
 - One machine, your own accounts. Switching between your own ChatGPT
   accounts is your responsibility under OpenAI's terms.
 
