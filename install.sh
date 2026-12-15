@@ -17,5 +17,6 @@ systemctl --user enable --now codex-auto-switch.timer
 echo "codex-auto-switch installed (on-demand)."
 echo "It starts automatically within a minute of launching Codex, and exits when Codex is closed."
 echo "Quota overview / TUI:  codex-auto-switch status   |   codex-auto-switch tui"
+echo "Tip: enable Auto-merge sessions in the TUI to show all accounts' sessions in Codex's native picker after a switch."
 echo "Always-on instead:     systemctl --user enable --now codex-auto-switch.service"
 echo "Logs:                  journalctl --user -u codex-auto-switch -f"

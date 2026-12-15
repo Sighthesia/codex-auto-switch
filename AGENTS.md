@@ -37,6 +37,8 @@ usage limit, restart the Codex app-server daemon, and resume Herdr panes.
   `threads.creator_*`), skips open/locked/recently-modified sessions,
   backs up state DB + original meta lines before writing, and rollback
   requires no Codex clients. Never merge a file an open TUI is writing.
+  Auto-merge on switch is opt-in (default off); while off, TUI/status
+  show the guidance tip (`tip_merge_off`).
 - Runtime state/logs: `~/.local/state/codex-auto-switch/`; user config:
   `~/.config/codex-auto-switch/config.json` (hot-reloaded each cycle).
 

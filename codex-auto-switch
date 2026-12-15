@@ -308,6 +308,9 @@ _STR = {
         "sess_header": "Codex 会话（全部账号）", "sess_updated": "更新",
         "sess_account": "账号", "sess_title": "标题", "sess_merged": "无主/已合并",
         "sess_hint": "↑↓ 选择 · Enter 在此终端续聊 · Esc 返回",
+        "pol_merge_sessions": "自动合并会话",
+        "tip_merge_off": "提示：多账号 session 在原生列表中按账号隔离；开启「自动合并会话」可在切号后自动合并（或按 S 跨账号查找）。",
+        "merge_on_msg": "自动合并已开启：下次切号后自动合并已关闭的会话（打开中的跳过）。",
     },
     "en": {
         "status_title": "CC Switch official accounts quota",
@@ -352,6 +355,9 @@ _STR = {
         "sess_header": "Codex sessions (all accounts)", "sess_updated": "Updated",
         "sess_account": "Account", "sess_title": "Title", "sess_merged": "merged",
         "sess_hint": "↑↓ select · Enter resume here · Esc back",
+        "pol_merge_sessions": "Auto-merge sessions",
+        "tip_merge_off": "Tip: sessions are isolated per account in the native picker; enable Auto-merge sessions in the TUI to merge them after switching (or press S to browse all).",
+        "merge_on_msg": "Auto-merge on: closed sessions will merge after the next switch (open ones skipped).",
     },
 }
 
@@ -1229,6 +1235,8 @@ def print_status(cfg, json_only=False):
             five=cands[0]['five'], seven=cands[0]['seven'] if cands[0].get('seven') is not None else 0))
     else:
         print(s("best_none", cfg))
+    if not cfg.get("merge_sessions_on_switch"):
+        print(s("tip_merge_off", cfg))
 
 def status_watch(cfg):
     try:
@@ -1808,7 +1816,8 @@ def run_tui():
             rows = [{"kind": "account", "q": q} for q in results]
             rows.append({"kind": "sep"})
             for key, lkey in (("auto_switch", "pol_auto_switch"), ("auto_continue", "pol_auto_continue"),
-                              ("restart_daemon", "pol_restart_daemon"), ("notify", "pol_notify")):
+                              ("restart_daemon", "pol_restart_daemon"),
+                              ("merge_sessions_on_switch", "pol_merge_sessions"), ("notify", "pol_notify")):
                 rows.append({"kind": "bool", "key": key, "label": s(lkey, cfg)})
             rows.append({"kind": "enum", "key": "selection", "label": s("pol_selection", cfg), "options": SELECTIONS})
             rows.append({"kind": "int", "key": "min_five_hour_remaining", "label": s("pol_five_floor", cfg)})
@@ -1903,6 +1912,8 @@ def run_tui():
                 elif row["kind"] in ("info", "autostart", "action"):
                     safe(y, 0, f"{cursor}{row['label']:<12} {row.get('value','')}", attr)
                 y += 1
+            if not cfg.get("merge_sessions_on_switch"):
+                safe(h - 3, 0, s("tip_merge_off", cfg), pair(3))
             if pending is not None:
                     safe(h - 2, 0, s("confirm_switch", cfg).format(email=account_email(pending['id'], pending.get('name',''))), pair(3))
             elif message:
@@ -1931,7 +1942,8 @@ def run_tui():
             h, w = stdscr.getmaxyx()
             stdscr.erase()
             safe(0, 0, s("sess_header", cfg), pair(4))
-            safe(1, 0, s("sess_hint", cfg))
+            safe(1, 0, s("sess_hint", cfg) + ("" if load_config().get("merge_sessions_on_switch")
+                                             else " · " + s("tip_merge_off", cfg)))
             safe(2, 0, f"{s('sess_updated', cfg):14} {s('sess_account', cfg):34} {s('sess_title', cfg)}")
             page = max(1, h - 6)
             if sess_sel < sess_start:
@@ -2110,8 +2122,12 @@ def run_tui():
                     save_account_cfg(q["id"], {"priority": acfg.get("priority", 0) + 1})
             elif row["kind"] == "bool":
                 if ch in (32, curses.KEY_ENTER, 10, 13):
-                    save_top(row["key"], not cfg.get(row["key"]))
-                    message = s("updated", cfg).format(label=row['label'])
+                    new_val = not cfg.get(row["key"])
+                    save_top(row["key"], new_val)
+                    if row["key"] == "merge_sessions_on_switch" and new_val:
+                        message = s("merge_on_msg", cfg)
+                    else:
+                        message = s("updated", cfg).format(label=row['label'])
             elif row["kind"] == "enum":
                 if ch in (curses.KEY_LEFT, ord("h"), curses.KEY_RIGHT, ord("l"), 32, curses.KEY_ENTER, 10, 13):
                     opts = row.get("options", SELECTIONS)

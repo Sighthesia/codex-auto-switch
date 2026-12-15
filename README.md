@@ -208,6 +208,10 @@ picker only lists the current account's sessions. Three ways around it:
 3. **Make it automatic** — `"merge_sessions_on_switch": true` runs the
    safe merge pass after every automatic/manual switch, so closed
    sessions from the previous account reappear in the picker on their own.
+   This is **off by default** (some users prefer strict per-account
+   isolation) and toggleable in the TUI policy list; while it is off, the
+   TUI and `status` show a one-line tip pointing here. Recommended for
+   most multi-account users.
 
 ## Configuration
 
