@@ -69,7 +69,7 @@ DEFAULT_CONFIG = {
     "merge_sessions_on_switch": False,
     "resume_backend": "auto",  # auto | herdr | exec | none (see exec_resume_session)
     "exec_resume_window_sec": 600,  # DB-scan detection recency window
-    "quota_cache_ttl_sec": 120,  # display-path snapshot TTL; 0 = always query live
+    "quota_cache_ttl_sec": 120,  # snapshot fallback TTL when no future reset known; 0 = disable snapshot
     "notify": True,
     "selection": "lowest_five_hour",
     "language": None,  # null = auto-detect from locale (en_* -> en, else zh)
@@ -705,8 +705,28 @@ def scan_candidates(cfg):
     sort_candidates(cands, cfg)
     return results, cands
 
-def _load_quota_snapshot():
-    """(saved_at, results, cands) from the on-disk snapshot, or None.
+def _snapshot_valid_until(results, saved_at, fallback_ttl=120):
+    """Earliest future quota reset across results (epoch). Until then the
+    snapshot's numbers can only drift with usage; at the reset they change
+    wholesale, which is exactly when a re-query is worthwhile. Falls back
+    to saved_at + fallback_ttl when no future reset is known."""
+    best = None
+    for q in results:
+        if not isinstance(q, dict):
+            continue
+        for key in ("resets5", "resets7"):
+            dt = parse_iso(q.get(key) or "")
+            if dt is None:
+                continue
+            ts = dt.timestamp()
+            if ts > saved_at and (best is None or ts < best):
+                best = ts
+    if best is not None:
+        return best
+    return saved_at + max(0, fallback_ttl or 0)
+
+def _load_quota_snapshot(fallback_ttl=120):
+    """(saved_at, results, cands, valid_until) from disk, or None.
     The current-account flag is refreshed from the DB at load."""
     try:
         d = json.loads(QUOTA_CACHE_FILE.read_text(encoding="utf-8"))
@@ -721,14 +741,20 @@ def _load_quota_snapshot():
         for q in results:
             if isinstance(q, dict):
                 q["current"] = q.get("id") == cur
-        return saved_at, results, cands
+        valid_until = d.get("valid_until")
+        if not isinstance(valid_until, (int, float)):
+            valid_until = _snapshot_valid_until(results, saved_at, fallback_ttl)
+        return saved_at, results, cands, float(valid_until)
     except Exception:
         return None
 
-def _save_quota_snapshot(results, cands):
+def _save_quota_snapshot(results, cands, fallback_ttl=120):
     try:
         STATE_DIR.mkdir(parents=True, exist_ok=True)
-        payload = {"saved_at": time.time(), "results": results,
+        saved_at = time.time()
+        payload = {"saved_at": saved_at,
+                   "valid_until": _snapshot_valid_until(results, saved_at, fallback_ttl),
+                   "results": results,
                    "candidates": [c.get("id") for c in cands]}
         tmp = QUOTA_CACHE_FILE.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
@@ -737,18 +763,18 @@ def _save_quota_snapshot(results, cands):
         pass
 
 def scan_candidates_cached(cfg, force=False):
-    """Display-path scan with an on-disk snapshot: within
-    quota_cache_ttl_sec of the last successful query, return the snapshot
-    without querying — reopening status/TUI then performs no quota query
-    and rotates no tokens. Decision paths keep using scan_candidates."""
+    """Display-path scan with a reset-anchored on-disk snapshot: until the
+    next quota reset (valid_until), reopening renders the snapshot with no
+    query and no token rotation; the first open after that boundary
+    re-queries live. Decision paths keep using scan_candidates."""
     ttl = cfg.get("quota_cache_ttl_sec", 120) or 0
     if not force and ttl > 0:
-        snap = _load_quota_snapshot()
-        if snap and time.time() - snap[0] < ttl:
+        snap = _load_quota_snapshot(fallback_ttl=ttl)
+        if snap and time.time() < snap[3]:
             return snap[1], snap[2], True
     results, cands = scan_candidates(cfg)
     if ttl > 0:
-        _save_quota_snapshot(results, cands)
+        _save_quota_snapshot(results, cands, fallback_ttl=ttl)
     return results, cands, False
 
 # ---------------- Herdr ----------------
@@ -2582,8 +2608,8 @@ def run_tui():
         import threading
         cur0 = current_provider_id()
         _ttl = cfg.get("quota_cache_ttl_sec", 120) or 0
-        _snap = _load_quota_snapshot() if _ttl > 0 else None
-        _snap_fresh = bool(_snap and time.time() - _snap[0] < _ttl)
+        _snap = _load_quota_snapshot(fallback_ttl=_ttl) if _ttl > 0 else None
+        _snap_fresh = bool(_snap and time.time() < _snap[3])
         if _snap_fresh:
             results, cands = _snap[1], _snap[2]
         else:
@@ -3047,6 +3073,16 @@ def run_tui():
 
 # ---------------- Main loop ----------------
 
+def _waiting_due(st, cfg, now):
+    """Waiting recheck is due at the earliest known quota reset (the first
+    moment recovery is possible); falls back to wait_poll_sec polling
+    only while no reset time is known. No periodic scans in between."""
+    waiting = st.get("waiting") or {}
+    er = parse_iso(waiting.get("earliest_reset") or "")
+    if er is not None:
+        return now >= er.timestamp()
+    return now - st.get("last_wait_scan", 0) >= cfg.get("wait_poll_sec", WAIT_POLL_SEC)
+
 def cycle(st, cfg, from_start=False):
     cleanup_exec_running(st)
     process_exec_pending(st, cfg)
@@ -3131,8 +3167,7 @@ def cycle(st, cfg, from_start=False):
         return bool(panes)
     waiting = st.get("waiting")
     if waiting:
-        last = st.get("last_wait_scan", 0)
-        if now - last >= cfg.get("wait_poll_sec", WAIT_POLL_SEC):
+        if _waiting_due(st, cfg, now):
             st["last_wait_scan"] = now
             save_state(st)
             panes_now = {p["pane"] for p in panes}
@@ -3226,6 +3261,15 @@ def main():
     log(f"start once={args.once} dry_run={DRY_RUN} waiting={bool(st.get('waiting'))} "
         f"auto_switch={CFG.get('auto_switch')} selection={CFG.get('selection')} "
         f"continue_prompt={CFG.get('continue_prompt')!r}")
+    if not args.once:
+        # Seed the display snapshot once per start (queries all accounts
+        # only when the snapshot is absent/expired); afterwards the
+        # watcher does not auto-query for display — fresh data is fetched
+        # on user request or at quota-reset boundaries.
+        try:
+            scan_candidates_cached(CFG)
+        except Exception as e:
+            log(f"WARN startup quota seed: {type(e).__name__}: {e}")
     idle_since = None
     while True:
         present = True
