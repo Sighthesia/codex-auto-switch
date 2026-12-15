@@ -61,7 +61,7 @@ pane 显示限额对话框 ─────────────────�
 - [CC Switch](https://github.com/farion1231/cc-switch) CLI 在 `PATH` 中
   （开发与测试基于 5.13.0；账号在其授权中心 / Accounts 中管理）
 - Codex CLI（官方版，ChatGPT 登录）在 `PATH` 中
-- 可选：[Herdr](https://herdr.dev)（实现 pane 级自动续跑）；桌面通知
+- 可选：[Herdr](https://herdr.dev)（实现 TUI 内无缝续跑；没有它时会话走无头 `codex exec resume` 续跑）；桌面通知
   （Linux 用 `notify-send`、macOS 用 `osascript`、Windows 用 PowerShell 弹窗，均为尽力而为）
 
 ## 平台支持
@@ -166,7 +166,11 @@ herdr pane report-agent-session $HERDR_PANE_ID \
   --source herdr:codex --agent codex --agent-session-id <session-uuid>
 ```
 
-没有 Herdr 时，看门狗仍会切换账号并重启 daemon，只是跳过自动发送 `continue`。
+没有 Herdr 时，看门狗直接从最近活跃 thread 的 rollout 里检测新的撞额事件，
+并以无头方式续跑这些会话（`resume_backend` 为 `auto`/`exec`）：先终结持有该
+会话的 TUI，再由 `codex exec resume` 在后台跑完这一轮——用 `codex resume <id>`
+重开即可查看。无头轮次无法应答交互式审批弹窗。若多个 pane 在同一次切号前后
+接连撞额，后到的 pane 会在新账号上原地续跑（resume-only），不会被当成误报丢弃。
 
 ### 跨账号会话
 
@@ -199,6 +203,8 @@ Codex 给每个新会话打上创建者账号标签，原生续聊列表只显�
 | `continue_prompt` | `"continue"` | 切换后发送的提示词。占位符：`{account}`、`{previous_account}`、`{pane}`。空字符串 = 不发送。 |
 | `restart_daemon` | `true` | 切换后重启 `codex app-server daemon`。 |
 | `merge_sessions_on_switch` | `false` | 每次切换后合并已关闭会话的创建者标签，让原生列表跨账号可见（打开中的跳过；备份账本保留）。 |
+| `resume_backend` | `"auto"` | 恢复会话的续跑方式：`auto`（Herdr pane 原地续跑；无 pane 会话无头续跑）、`herdr`（仅原地）、`exec`（终结该会话的 TUI 后台 `codex exec resume`，在 daemon 释放 writer 锁期间自动重试；用 `codex resume <id>` 重开查看）、`none`（仅切号）。 |
+| `exec_resume_window_sec` | `600` | DB 扫描检测无 pane 会话的时效窗口（仅认该窗口内更新的 thread 中的新鲜撞额事件）。 |
 | `notify` | `true` | 桌面通知（等待/恢复/暂停/切号成功）。 |
 | `selection` | `"lowest_five_hour"` | 候选排序：`lowest_five_hour`、`lowest_weekly`、`earliest_reset`、`combined`（0.7·5h+0.3·7d）、`pool_order`（每账号 `priority`，越小越优先）。 |
 | `language` | `null`（自动） | `status`/TUI 的界面语言：`"zh"`、`"en"` 或 `null` = 按 locale 自动（`en_*` → 英文，其余中文）。TUI 语言行可切换。日志与桌面通知保持中文。 |

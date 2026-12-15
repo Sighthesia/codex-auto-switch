@@ -83,7 +83,8 @@ pane shows usage-limit dialog ────────────────�
   (developed and tested against 5.13.0; accounts managed in its 授权中心 /
   Accounts store)
 - Codex CLI (official, ChatGPT login) on `PATH`
-- Optional: [Herdr](https://herdr.dev) for pane-level auto-continue;
+- Optional: [Herdr](https://herdr.dev) for seamless in-TUI auto-continue
+  (without it, sessions are continued headlessly via `codex exec resume`);
   desktop notifications via `notify-send` (Linux), `osascript` (macOS), or
   a PowerShell toast (Windows), all best-effort
 
@@ -194,8 +195,14 @@ herdr pane report-agent-session $HERDR_PANE_ID \
   --source herdr:codex --agent codex --agent-session-id <session-uuid>
 ```
 
-Without Herdr the watcher still switches accounts and restarts the daemon;
-only the automatic `continue` is skipped.
+Without Herdr the watcher detects fresh limit events directly from recent
+threads' rollouts and continues those sessions headlessly
+(`resume_backend`: `auto`/`exec`): the TUI holding the session is
+terminated and `codex exec resume` runs the turn in the background —
+reopen with `codex resume <id>` to see it. Headless turns cannot answer
+interactive approval prompts. If several panes hit the limit around the
+same switch, later ones are resumed in place on the new account
+(resume-only) instead of being discarded as false markers.
 
 ### Sessions across accounts
 
@@ -237,6 +244,8 @@ prefix), account email, or provider name.
 | `continue_prompt` | `"continue"` | Prompt text sent after switching. Placeholders: `{account}`, `{previous_account}`, `{pane}`. Empty string disables prompting. |
 | `restart_daemon` | `true` | Restart `codex app-server daemon` after switching. |
 | `merge_sessions_on_switch` | `false` | After each switch, clear creator tags on closed sessions so Codex's native picker lists sessions across accounts (open sessions skipped; backup ledger kept). |
+| `resume_backend` | `"auto"` | How restored sessions are continued: `auto` (Herdr panes in-TUI; pane-less sessions headless), `herdr` (in-TUI only), `exec` (terminate the session's TUI, then `codex exec resume` in the background with retries while the daemon releases its writer lock; reopen with `codex resume <id>`), `none` (switch only). |
+| `exec_resume_window_sec` | `600` | Recency window for DB-scan detection of pane-less sessions (fresh limit events in threads updated within this window). |
 | `notify` | `true` | Desktop notifications (waiting / recovered / paused). |
 | `selection` | `"lowest_five_hour"` | Candidate ranking: `lowest_five_hour`, `lowest_weekly`, `earliest_reset`, `combined` (0.7·5h+0.3·7d), `pool_order` (per-account `priority`, lower first). |
 | `language` | `null` (auto) | UI language for `status`/TUI: `"zh"`, `"en"`, or `null` = auto-detect from locale (`en_*` → en, else zh). Switchable on the TUI Language row. Logs and desktop notifications remain Chinese. |
