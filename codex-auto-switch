@@ -16,7 +16,7 @@ an interactive terminal opens the TUI; non-TTY (e.g. systemd) runs the watch
 loop. The explicit `watch` subcommand always runs the loop. Subcommands:
 status, tui, config, pool, switch. See README "Configuration".
 """
-import argparse, json, os, re, shutil, sqlite3, subprocess, sys, time, unicodedata
+import argparse, json, os, re, shutil, signal, sqlite3, subprocess, sys, time, unicodedata
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
@@ -56,6 +56,8 @@ USAGE_CODES = ("usage_limit_exceeded", "subscription_sharing_usage_limit_exceede
 PANE_MARKERS = ("hit your usage limit", "usage limit exceeded", "usage_limit_exceeded",
                 "rate limit exceeded", "out of credits", "try again at", "limit reached")
 SELECTIONS = ("lowest_five_hour", "lowest_weekly", "earliest_reset", "combined", "pool_order")
+RESUME_BACKENDS = ("auto", "herdr", "exec", "none")
+RESUME_ONLY_WINDOW_SEC = 1800  # a just-switched account makes older limit events resume-only
 
 DEFAULT_CONFIG = {
     "auto_switch": True,
@@ -63,6 +65,8 @@ DEFAULT_CONFIG = {
     "continue_prompt": "continue",
     "restart_daemon": True,
     "merge_sessions_on_switch": False,
+    "resume_backend": "auto",  # auto | herdr | exec | none (see exec_resume_session)
+    "exec_resume_window_sec": 600,  # DB-scan detection recency window
     "notify": True,
     "selection": "lowest_five_hour",
     "language": None,  # null = auto-detect from locale (en_* -> en, else zh)
@@ -90,6 +94,7 @@ INT_RANGES = {
     "max_switches_per_hour": (0, 100), "poll_sec": (5, 3600),
     "wait_poll_sec": (30, 86400), "trigger_cooldown_sec": (0, 86400),
     "quota_periodic_sec": (30, 86400), "idle_grace_sec": (0, 86400),
+    "exec_resume_window_sec": (60, 86400),
 }
 STR_KEYS = ("continue_prompt", "pinned_account")
 
@@ -225,6 +230,8 @@ def _valid_value(key, value):
         return value is None and key == "pinned_account" or isinstance(value, str)
     if key == "selection":
         return value in SELECTIONS
+    if key == "resume_backend":
+        return value in RESUME_BACKENDS
     if key == "accounts":
         return isinstance(value, dict)
     return False
@@ -287,7 +294,7 @@ _STR = {
         "accounts_hint": "账号（↑↓选择 · 空格启用/停用 · p置顶 · Enter手动切换 · ←→调优先级）",
         "pol_auto_switch": "自动切换", "pol_auto_continue": "自动续跑",
         "pol_restart_daemon": "重启daemon", "pol_notify": "通知",
-        "pol_selection": "选择策略", "pol_five_floor": "5h剩门槛",
+        "pol_selection": "选择策略", "pol_resume_backend": "续跑后端", "pol_five_floor": "5h剩门槛",
         "pol_weekly_floor": "周剩门槛", "pol_continue_prompt": "续跑提示词",
         "pol_language": "语言",
         "row_version": "版本", "row_autostart": "自启动方案",
@@ -341,7 +348,7 @@ _STR = {
         "accounts_hint": "Accounts (↑↓ select · Space enable/disable · p pin · Enter switch manually · ←→ priority)",
         "pol_auto_switch": "Auto-switch", "pol_auto_continue": "Auto-continue",
         "pol_restart_daemon": "Restart daemon", "pol_notify": "Notify",
-        "pol_selection": "Selection", "pol_five_floor": "5h floor",
+        "pol_selection": "Selection", "pol_resume_backend": "Resume backend", "pol_five_floor": "5h floor",
         "pol_weekly_floor": "Weekly floor", "pol_continue_prompt": "Resume prompt",
         "pol_language": "Language",
         "row_version": "Version", "row_autostart": "Autostart",
@@ -788,6 +795,75 @@ def scan_rollouts(st, session_ids, from_start=False):
                 log(f"EVENT usage-limit completion session={sid} code={code}")
     return hit
 
+def thread_info(sid):
+    """(rollout_path, cwd) for a thread id, or None."""
+    try:
+        con = sqlite3.connect(f"file:{STATE_DB}?mode=ro", uri=True)
+        row = con.execute("SELECT rollout_path, cwd FROM threads WHERE id=?",
+                          (sid,)).fetchone()
+        con.close()
+        return row if row else None
+    except Exception:
+        return None
+
+def _tail_has_fresh_limit_event(path, since_ts):
+    """True if the rollout tail holds a usage-limit task_complete at/after since_ts."""
+    try:
+        size = os.path.getsize(path)
+        with open(path, "rb") as f:
+            f.seek(max(0, size - 1_000_000))
+            data = f.read()
+    except OSError:
+        return False
+    for raw in data.splitlines():
+        if b"codex_error_info" not in raw:
+            continue
+        try:
+            obj = json.loads(raw)
+        except Exception:
+            continue
+        if obj.get("type") != "event_msg":
+            continue
+        payload = obj.get("payload") or {}
+        if payload.get("type") != "task_complete":
+            continue
+        code = ((payload.get("error") or {}).get("codex_error_info") or "")
+        if not (code in USAGE_CODES or ("usage" in code and "limit" in code)):
+            continue
+        ts_raw = obj.get("timestamp") or ""
+        try:
+            ts = datetime.fromisoformat(ts_raw.replace("Z", "+00:00")).timestamp()
+        except Exception:
+            ts = 0
+        if ts >= since_ts:
+            return True
+    return False
+
+def scan_recent_limit_sessions(st, exclude_sessions, window_sec):
+    """Herdr-less detection: sessions (not bound to a pane) whose rollout has
+    a fresh usage-limit completion. Returns list of session ids."""
+    now = time.time()
+    since = now - max(60, int(window_sec))
+    running = set((st.get("exec_running") or {}).keys())
+    out = []
+    try:
+        con = sqlite3.connect(f"file:{STATE_DB}?mode=ro", uri=True)
+        rows = con.execute(
+            "SELECT id, rollout_path FROM threads WHERE archived=0 "
+            "AND COALESCE(updated_at_ms, updated_at*1000) >= ? "
+            "ORDER BY COALESCE(updated_at_ms, updated_at*1000) DESC LIMIT 50",
+            (since * 1000,)).fetchall()
+        con.close()
+    except Exception as e:
+        log(f"WARN recent-threads scan: {e}")
+        return out
+    for sid, rollout in rows:
+        if sid in exclude_sessions or sid in running or not rollout:
+            continue
+        if _tail_has_fresh_limit_event(rollout, since):
+            out.append(sid)
+    return out
+
 # ---------------- Sessions (cross-account) ----------------
 
 SESSION_CREATOR_KEYS = ("creator_account_id", "creator_user_id", "account_scoped")
@@ -1141,50 +1217,318 @@ def render_prompt(template, candidate, previous_email, pane):
     text = text.replace("{pane}", pane)
     return text.strip()
 
-def switch_and_resume(candidate, pane_ids, st, cfg, previous_email=""):
-    now = time.time()
-    recent = [t for t in st.get("switch_times", []) if now - t < 3600]
-    st["switch_times"] = recent
-    if len(recent) >= cfg.get("max_switches_per_hour", 3):
-        log("GUARD too many switches in last hour; pausing")
-        notify("Codex 切号暂停", "一小时内切号次数过多，已暂停自动切换，请人工检查。")
+def _pid_alive(pid):
+    try:
+        pid = int(pid)
+    except Exception:
         return False
-    log(f"ACTION switch -> {candidate['name']} ({candidate['id']}) five={candidate['five']} seven={candidate['seven']}")
-    if DRY_RUN:
-        log(f"DRY-RUN would prompt {cfg.get('continue_prompt')!r} to panes: {pane_ids}")
-        return True
-    r = run(["cc-switch", "-a", "codex", "provider", "switch", candidate["id"]], timeout=120)
-    if r.returncode != 0:
-        log(f"ERROR switch failed rc={r.returncode} out={r.stdout[:200]} err={r.stderr[:200]}")
+    if pid <= 0:
         return False
-    recent.append(now)
-    st["switch_times"] = recent
-    notify_switch(candidate, cfg)
-    if cfg.get("restart_daemon", True):
-        log("ACTION daemon restart")
+    if sys.platform.startswith("win"):
         try:
-            r = run(["codex", "app-server", "daemon", "restart"], timeout=300)
-            log(f"daemon restart rc={r.returncode} tail={r.stdout.strip()[-200:]}")
-        except Exception as e:
-            log(f"WARN daemon restart: {e}")
-        for _ in range(10):
+            r = run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], timeout=10)
+            return str(pid) in (r.stdout or "")
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    # A killed-but-unreaped TUI lingers as a zombie: it holds no fds and
+    # its daemon connection is already closed, so count it as dead.
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as f:
+            if f.read().rsplit(b") ", 1)[-1][:1] == b"Z":
+                return False
+    except OSError:
+        pass
+    return True
+
+def _proc_cmdline(pid):
+    try:
+        if os.path.isdir("/proc"):
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                return f.read().replace(b"\0", b" ").decode("utf-8", "ignore")
+        r = run(["ps", "-p", str(pid), "-o", "command="], timeout=10)
+        return r.stdout or ""
+    except Exception:
+        return ""
+
+def _session_tui_pids(sid, cwd=""):
+    """Pids of interactive Codex TUIs serving this session.
+
+    The rollout fd itself is useless (the daemon writes rollouts and
+    closes fds), but TUIs are launched as `codex resume <session-id>`,
+    so match that in cmdlines. Fallback: a plain `codex` TUI whose
+    process cwd equals the thread cwd (only when unambiguous).
+    The app-server daemon / ourselves are always excluded."""
+    pids = set()
+    plain_cwd = []
+    if sys.platform.startswith("win"):
+        exe = shutil.which("powershell")
+        candidates = []
+        if exe:
             try:
-                v = run(["codex", "app-server", "daemon", "version"], timeout=30)
-                if '"running"' in v.stdout:
-                    break
+                r = subprocess.run([exe, "-NoProfile", "-Command",
+                                    "(Get-CimInstance Win32_Process -Filter \"Name='codex.exe'\") | ForEach-Object { \"$($_.ProcessId)`t$($_.CommandLine)\" }"],
+                                   capture_output=True, text=True, timeout=20)
+                for ln in (r.stdout or "").splitlines():
+                    parts = ln.split("\t", 1)
+                    if len(parts) == 2 and parts[0].isdigit():
+                        candidates.append((int(parts[0]), parts[1]))
+            except Exception:
+                candidates = []
+    elif os.path.isdir("/proc"):
+        candidates = []
+        for name in os.listdir("/proc"):
+            if not name.isdigit():
+                continue
+            candidates.append((int(name), _proc_cmdline(int(name))))
+    else:
+        candidates = []
+        exe = shutil.which("pgrep")
+        if exe:
+            try:
+                r = subprocess.run([exe, "-fl", "codex"], capture_output=True,
+                                   text=True, timeout=15)
+                for ln in (r.stdout or "").splitlines():
+                    parts = ln.split(None, 1)
+                    if len(parts) == 2 and parts[0].isdigit():
+                        candidates.append((int(parts[0]), parts[1]))
+            except Exception:
+                candidates = []
+    for pid, cmdline in candidates:
+        if pid == os.getpid():
+            continue
+        toks = cmdline.split()
+        if not toks:
+            continue
+        if os.path.basename(toks[0].strip('"')) not in ("codex", "codex.exe"):
+            continue
+        if "app-server" in cmdline or "code-mode-host" in cmdline:
+            continue
+        if "resume" in toks and sid in toks:
+            pids.add(pid)
+            continue
+        if "resume" in toks:
+            continue  # a TUI for a different session: never a plain candidate
+        # plain interactive launch: `codex` with at most flag tokens
+        if len(toks) > 1 and not toks[1].startswith("-"):
+            continue
+        if cwd and os.path.isdir("/proc"):
+            try:
+                if os.path.realpath(f"/proc/{pid}/cwd") == os.path.realpath(cwd):
+                    plain_cwd.append(pid)
+            except OSError:
+                pass
+    if not pids and len(plain_cwd) == 1:
+        pids.add(plain_cwd[0])
+    elif plain_cwd and not pids:
+        log(f"WARN exec backend: {len(plain_cwd)} plain-codex candidates in {cwd}; not killing ambiguously")
+    return sorted(pids)
+
+def _terminate_pids(pids):
+    if not pids:
+        return
+    if sys.platform.startswith("win"):
+        for pid in pids:
+            run(["taskkill", "/PID", str(pid)], timeout=15)
+        time.sleep(2)
+        for pid in pids:
+            if _pid_alive(pid):
+                run(["taskkill", "/F", "/PID", str(pid)], timeout=15)
+        return
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    deadline = time.time() + 10
+    remaining = [p for p in pids if _pid_alive(p)]
+    while remaining and time.time() < deadline:
+        time.sleep(0.5)
+        remaining = [p for p in remaining if _pid_alive(p)]
+    for pid in remaining:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    if remaining:
+        log(f"WARN holder pids still alive after SIGKILL grace: {remaining}")
+
+def _try_spawn_exec(sid, st):
+    """One detached exec-resume attempt for a pending session."""
+    entry = (st.get("exec_pending") or {}).get(sid)
+    if not entry:
+        return False
+    info = thread_info(sid)
+    cwd = (info[1] if info else entry.get("cwd")) or ""
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    entry["attempts"] = entry.get("attempts", 0) + 1
+    log_path = STATE_DIR / f"exec-resume-{sid[:8]}-{time.strftime('%Y%m%d-%H%M%S')}-a{entry['attempts']}.log"
+    try:
+        logf = open(log_path, "ab")
+    except OSError as e:
+        log(f"WARN exec resume log open {log_path}: {e}")
+        return False
+    cmd = ["codex", "exec", "resume", "--skip-git-repo-check", sid, entry.get("prompt", "continue")]
+    exe = shutil.which("codex")
+    if exe:
+        cmd[0] = exe
+    try:
+        p = subprocess.Popen(cmd, cwd=cwd if cwd and os.path.isdir(cwd) else None,
+                             stdin=subprocess.DEVNULL, stdout=logf,
+                             stderr=subprocess.STDOUT, start_new_session=True)
+    except Exception as e:
+        log(f"ERROR exec resume spawn session={sid[:8]}: {e}")
+        return False
+    entry["pid"] = p.pid
+    entry["attempt_start"] = time.time()
+    entry["log"] = str(log_path)
+    save_state(st)
+    log(f"ACTION exec resume attempt={entry['attempts']} session={sid[:8]} pid={p.pid} log={log_path}")
+    return True
+
+def process_exec_pending(st, cfg):
+    """Drive pending exec-resumes: promote attempts that survive the
+    active-writer conflict window (daemon holds the registration for
+    ~1-2 min after the TUI dies), retry fast-conflict failures."""
+    pending = st.get("exec_pending") or {}
+    if not pending:
+        return
+    if cfg.get("resume_backend", "auto") == "none":
+        return  # user disabled resume: leave the queue parked
+    changed = False
+    for sid, e in list(pending.items()):
+        e = e or {}
+        pid = e.get("pid")
+        astart = e.get("attempt_start", 0) or 0
+        if pid:
+            if _pid_alive(pid):
+                if time.time() - astart > 20:
+                    st.setdefault("exec_running", {})[sid] = {
+                        "pid": pid, "started": astart, "log": e.get("log", "")}
+                    log(f"exec resume running session={sid[:8]} pid={pid} after {e.get('attempts')} attempt(s)")
+                    del pending[sid]
+                    changed = True
+                continue
+            conflict = False
+            limit_hit = False
+            try:
+                tail = Path(e.get("log", "")).read_text(errors="ignore")[-4000:]
+                conflict = "active writer" in tail
+                limit_hit = "hit your usage limit" in tail or "Usage limit" in tail
             except Exception:
                 pass
-            time.sleep(5)
+            if limit_hit:
+                # The account itself is exhausted: retrying only pollutes
+                # the rollout with failed turns. Drop the pending entry;
+                # the regular waiting flow covers pane sessions.
+                log(f"ERROR exec resume dropped (account limit) session={sid[:8]} log={e.get('log', '')}")
+                notify("Codex 无头续跑未执行",
+                       f"会话 {sid[:8]} 续跑时账号额度已满，请待恢复后手动运行 codex resume {sid}。", "normal")
+                del pending[sid]
+                changed = True
+                continue
+            if e.get("attempts", 0) >= 12 or time.time() - (e.get("first_try") or time.time()) > 600:
+                log(f"ERROR exec resume gave up session={sid[:8]} attempts={e.get('attempts')} log={e.get('log', '')}")
+                notify("Codex 无头续跑失败",
+                       f"会话 {sid[:8]} 未能自动续跑，请手动运行 codex resume {sid}。", "normal")
+                del pending[sid]
+            else:
+                e["pid"] = None
+                e["next_try"] = time.time() + 20
+                log(f"exec resume attempt died session={sid[:8]} conflict={conflict} attempts={e.get('attempts')} retry in 20s")
+            changed = True
+            continue
+        if time.time() >= e.get("next_try", 0):
+            _try_spawn_exec(sid, st)
+    if changed:
+        save_state(st)
+
+def exec_resume_session(sid, candidate, previous_email, st, cfg):
+    """Queue a headless continuation: terminate the TUI holding the
+    session, then spawn detached `codex exec resume` (with retries while
+    the daemon still holds the active-writer registration). The new turn
+    runs in the background; the user reopens with `codex resume <id>`."""
+    running = st.setdefault("exec_running", {})
+    cur = running.get(sid)
+    if cur and _pid_alive(cur.get("pid")):
+        log(f"SKIP exec resume session={sid[:8]} already running pid={cur.get('pid')}")
+        return False
+    pending = st.setdefault("exec_pending", {})
+    if sid in pending:
+        log(f"SKIP exec resume session={sid[:8]} already pending")
+        return False
+    info = thread_info(sid)
+    if not info:
+        log(f"WARN exec resume: unknown session {sid[:8]}")
+        return False
+    rollout, cwd = info
+    prompt = render_prompt(str(cfg.get("continue_prompt", "continue")), candidate, previous_email, sid)
+    if not prompt:
+        log(f"SKIP exec resume session={sid[:8]} (empty continue_prompt)")
+        return False
+    if DRY_RUN:
+        log(f"DRY-RUN would terminate holder + queue exec-resume session={sid[:8]} cwd={cwd}")
+        return True
+    pids = _session_tui_pids(sid, cwd)
+    if pids:
+        log(f"ACTION terminate holder pid(s) {pids} for session={sid[:8]} (exec backend)")
+        _terminate_pids(pids)
+    now = time.time()
+    pending[sid] = {"prompt": prompt, "cwd": cwd, "attempts": 0,
+                    "next_try": now, "first_try": now}
+    save_state(st)
+    log(f"ACTION exec resume queued session={sid[:8]} prompt={prompt!r}")
+    notify("Codex 已切号，等待无头续跑",
+           f"会话 {sid[:8]} 的 TUI 已关闭，正在后台无头续跑。完成后运行 codex resume {sid} 查看。",
+           "normal")
+    _try_spawn_exec(sid, st)
+    return True
+
+def cleanup_exec_running(st):
+    running = st.get("exec_running") or {}
+    if not running:
+        return
+    changed = False
+    for sid, info in list(running.items()):
+        info = info or {}
+        pid = info.get("pid")
+        started = info.get("started", 0) or 0
+        if _pid_alive(pid) and time.time() - started < 6 * 3600:
+            continue
+        log(f"exec resume finished session={sid[:8]} pid={pid} log={info.get('log', '')} dt={time.time()-started:.0f}s")
+        del running[sid]
+        changed = True
+    if changed:
+        save_state(st)
+
+def _resume_dispatch(affected, cfg):
+    """Split affected {pane|'sess:<id>': sid} into (herdr pane_ids,
+    exec session ids) according to resume_backend."""
+    backend = cfg.get("resume_backend", "auto")
+    pane_ids = sorted(k for k in affected if not k.startswith("sess:"))
+    if backend == "exec":
+        return [], sorted({s for s in affected.values() if s})
+    pane_sessions = {affected[p] for p in pane_ids}
+    if backend == "auto":
+        exec_sids = sorted({s for k, s in affected.items()
+                            if k.startswith("sess:") and s and s not in pane_sessions})
     else:
-        log("SKIP daemon restart (restart_daemon=false)")
-    run_merge_after_switch(cfg)
-    if not cfg.get("auto_continue", True):
-        log("SKIP continue prompts (auto_continue=false)")
-        return True
+        exec_sids = []
+    return pane_ids, exec_sids
+
+def _resume_herdr_panes(pane_ids, candidate, previous_email, cfg):
+    """Dismiss limit dialogs and prompt each pane to continue (Herdr)."""
     prompt_template = cfg.get("continue_prompt", "continue")
-    if not str(prompt_template).strip():
-        log("SKIP continue prompts (empty continue_prompt)")
-        return True
     for pane in pane_ids:
         # Pane may transiently report "working" right after daemon restart;
         # wait for it to settle (the usage-limit dialog also needs dismissing).
@@ -1226,11 +1570,92 @@ def switch_and_resume(candidate, pane_ids, st, cfg, previous_email=""):
                 log(f"continue pane={pane} rc={r.returncode} (wait timeout or prompt error; prompt likely delivered)")
         except Exception as e:
             log(f"WARN continue pane={pane}: {e}")
+
+def handle_resume_only(st, affected, cfg):
+    """Current account is healthy because a switch just happened, but
+    these panes hit the limit on the previous account: resume them in
+    place without switching again. Fixes the multi-pane race where the
+    second pane's event is judged against the new account and dropped."""
+    cur_id = current_provider_id()
+    cur_name = cur_id or ""
+    for pid, name in official_providers():
+        if pid == cur_id:
+            cur_name = name
+            break
+    candidate = {"id": cur_id or "", "name": cur_name}
+    pane_ids, exec_sids = _resume_dispatch(affected, cfg)
+    cur_email = account_email(cur_id, cur_name) if cur_id else ""
+    log(f"RESUME-ONLY panes={pane_ids} exec_sessions={exec_sids} current={cur_email}")
+    if DRY_RUN:
+        log(f"DRY-RUN resume-only would resume panes={pane_ids} exec_sessions={exec_sids}")
+        return True
+    if not str(cfg.get("continue_prompt", "continue")).strip():
+        log("SKIP resume-only (empty continue_prompt)")
+        return False
+    _resume_herdr_panes(pane_ids, candidate, "", cfg)
+    for sid in exec_sids:
+        exec_resume_session(sid, candidate, "", st, cfg)
+    return True
+
+def switch_and_resume(candidate, pane_ids, st, cfg, previous_email="", exec_sessions=()):
+    now = time.time()
+    recent = [t for t in st.get("switch_times", []) if now - t < 3600]
+    st["switch_times"] = recent
+    if len(recent) >= cfg.get("max_switches_per_hour", 3):
+        log("GUARD too many switches in last hour; pausing")
+        notify("Codex 切号暂停", "一小时内切号次数过多，已暂停自动切换，请人工检查。")
+        return False
+    log(f"ACTION switch -> {candidate['name']} ({candidate['id']}) five={candidate['five']} seven={candidate['seven']}")
+    if DRY_RUN:
+        log(f"DRY-RUN would prompt {cfg.get('continue_prompt')!r} to panes: {pane_ids} exec_sessions: {list(exec_sessions)}")
+        return True
+    r = run(["cc-switch", "-a", "codex", "provider", "switch", candidate["id"]], timeout=120)
+    if r.returncode != 0:
+        log(f"ERROR switch failed rc={r.returncode} out={r.stdout[:200]} err={r.stderr[:200]}")
+        return False
+    recent.append(now)
+    st["switch_times"] = recent
+    notify_switch(candidate, cfg)
+    if cfg.get("restart_daemon", True):
+        log("ACTION daemon restart")
+        try:
+            r = run(["codex", "app-server", "daemon", "restart"], timeout=300)
+            log(f"daemon restart rc={r.returncode} tail={r.stdout.strip()[-200:]}")
+        except Exception as e:
+            log(f"WARN daemon restart: {e}")
+        for _ in range(10):
+            try:
+                v = run(["codex", "app-server", "daemon", "version"], timeout=30)
+                if '"running"' in v.stdout:
+                    break
+            except Exception:
+                pass
+            time.sleep(5)
+    else:
+        log("SKIP daemon restart (restart_daemon=false)")
+    run_merge_after_switch(cfg)
+    if not cfg.get("auto_continue", True):
+        log("SKIP continue prompts (auto_continue=false)")
+        return True
+    prompt_template = cfg.get("continue_prompt", "continue")
+    if not str(prompt_template).strip():
+        log("SKIP continue prompts (empty continue_prompt)")
+        return True
+    backend = cfg.get("resume_backend", "auto")
+    if backend == "none":
+        log("SKIP resume (resume_backend=none)")
+        return True
+    herdr_panes = [] if backend == "exec" else list(pane_ids)
+    exec_sids = [s for s in exec_sessions if backend in ("auto", "exec")]
+    _resume_herdr_panes(herdr_panes, candidate, previous_email, cfg)
+    for sid in exec_sids:
+        exec_resume_session(sid, candidate, previous_email, st, cfg)
     return True
 
 def handle_exhausted(st, affected, cfg):
-    """affected: dict pane_id -> session_id"""
-    pane_ids = sorted(affected.keys())
+    """affected: dict pane_id (or 'sess:<id>' for pane-less sessions) -> session_id"""
+    pane_ids, exec_sessions = _resume_dispatch(affected, cfg)
+    pane_ids_for_switch = pane_ids
     cur_id = current_provider_id()
     prev_name = ""
     for pid, name in official_providers():
@@ -1251,7 +1676,8 @@ def handle_exhausted(st, affected, cfg):
             notify("Codex 额度已恢复", f"已找到可用账号 {cands[0]['name']}，正在切换并恢复会话。", "normal")
         st["waiting"] = None
         save_state(st)
-        return switch_and_resume(cands[0], pane_ids, st, cfg, previous_email)
+        return switch_and_resume(cands[0], pane_ids_for_switch, st, cfg, previous_email,
+                                 exec_sessions=exec_sessions)
     earliest = None
     for q in results:
         if q.get("resets5"):
@@ -1264,8 +1690,12 @@ def handle_exhausted(st, affected, cfg):
         notify("Codex 所有账号额度用尽",
                f"没有可切换的账号，最早恢复时间 {earliest}。有额度恢复后将自动切换并继续会话。")
     else:
-        st["waiting"]["panes"] = pane_ids
-        st["waiting"]["sessions"] = affected
+        # Union, don't replace: a second pane hitting the limit while
+        # already waiting must not drop the first pane from the list.
+        merged = dict(st["waiting"].get("sessions") or {})
+        merged.update(affected)
+        st["waiting"]["sessions"] = merged
+        st["waiting"]["panes"] = sorted(k for k in merged if not k.startswith("sess:"))
         st["waiting"]["earliest_reset"] = earliest
         save_state(st)
     return False
@@ -2027,6 +2457,7 @@ def run_tui():
                               ("merge_sessions_on_switch", "pol_merge_sessions"), ("notify", "pol_notify")):
                 rows.append({"kind": "bool", "key": key, "label": s(lkey, cfg)})
             rows.append({"kind": "enum", "key": "selection", "label": s("pol_selection", cfg), "options": SELECTIONS})
+            rows.append({"kind": "enum", "key": "resume_backend", "label": s("pol_resume_backend", cfg), "options": RESUME_BACKENDS})
             rows.append({"kind": "int", "key": "min_five_hour_remaining", "label": s("pol_five_floor", cfg)})
             rows.append({"kind": "int", "key": "min_weekly_remaining", "label": s("pol_weekly_floor", cfg)})
             rows.append({"kind": "text", "key": "continue_prompt", "label": s("pol_continue_prompt", cfg)})
@@ -2436,6 +2867,8 @@ def run_tui():
 # ---------------- Main loop ----------------
 
 def cycle(st, cfg, from_start=False):
+    cleanup_exec_running(st)
+    process_exec_pending(st, cfg)
     panes = codex_panes()
     registered = [p for p in panes if p["session"]]
     by_session = {p["session"]: p for p in registered}
@@ -2471,6 +2904,16 @@ def cycle(st, cfg, from_start=False):
         else:
             log(f"EVENT pane marker pane={p['pane']} session={sid}")
         affected[p["pane"]] = sid
+    if cfg.get("resume_backend", "auto") in ("auto", "exec"):
+        # Pane-less detection (e.g. no Herdr): fresh limit events straight
+        # from recently-updated threads' rollouts.
+        already = {s for s in affected.values() if s} | set(by_session)
+        for sid in scan_recent_limit_sessions(st, already, cfg.get("exec_resume_window_sec", 600)):
+            key = f"sess:{sid}"
+            if now - cooldowns.get(key, 0) < cooldown_sec:
+                continue
+            log(f"EVENT db-scan fresh limit session={sid}")
+            affected[key] = sid
     if affected:
         for pane in affected:
             cooldowns[pane] = now
@@ -2480,7 +2923,13 @@ def cycle(st, cfg, from_start=False):
         confirmed = bool(q and q.get("ok") and ((q.get("five") or 0) >= 100 or (q.get("seven") or 0) >= 100))
         save_state(st)
         if not confirmed:
-            log("IGNORE trigger: current account quota not exhausted (false marker)")
+            recent_switch = any(now - t < RESUME_ONLY_WINDOW_SEC for t in st.get("switch_times", []))
+            if recent_switch and cfg.get("auto_continue", True) and cfg.get("resume_backend", "auto") != "none":
+                log("trigger not confirmed on current account, but a switch happened recently: resume-only")
+                handle_resume_only(st, affected, cfg)
+                save_state(st)
+            else:
+                log("IGNORE trigger: current account quota not exhausted (false marker)")
             return bool(panes)
         handle_exhausted(st, affected, cfg)
         save_state(st)
@@ -2493,7 +2942,7 @@ def cycle(st, cfg, from_start=False):
             save_state(st)
             panes_now = {p["pane"] for p in panes}
             aff = {pane: sess for pane, sess in waiting.get("sessions", {}).items()
-                   if pane in panes_now}
+                   if pane in panes_now or pane.startswith("sess:")}
             if aff:
                 log(f"WAITING recheck panes={sorted(aff.keys())}")
                 handle_exhausted(st, aff, cfg)
