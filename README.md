@@ -246,6 +246,7 @@ prefix), account email, or provider name.
 | `merge_sessions_on_switch` | `false` | After each switch, clear creator tags on closed sessions so Codex's native picker lists sessions across accounts (open sessions skipped; backup ledger kept). |
 | `resume_backend` | `"auto"` | How restored sessions are continued: `auto` (Herdr panes in-TUI; pane-less sessions headless), `herdr` (in-TUI only), `exec` (terminate the session's TUI, then `codex exec resume` in the background with retries while the daemon releases its writer lock; reopen with `codex resume <id>`), `none` (switch only). |
 | `exec_resume_window_sec` | `600` | Recency window for DB-scan detection of pane-less sessions (fresh limit events in threads updated within this window). |
+| `quota_cache_ttl_sec` | `120` | On-disk quota snapshot TTL for `status`/TUI display: reopening within the TTL shows the snapshot with no new query (and no token rotation); the first open after expiry re-queries live. `0` = always query live. Watcher decisions always query fresh. |
 | `notify` | `true` | Desktop notifications (waiting / recovered / paused). |
 | `selection` | `"lowest_five_hour"` | Candidate ranking: `lowest_five_hour`, `lowest_weekly`, `earliest_reset`, `combined` (0.7·5h+0.3·7d), `pool_order` (per-account `priority`, lower first). |
 | `language` | `null` (auto) | UI language for `status`/TUI: `"zh"`, `"en"`, or `null` = auto-detect from locale (`en_*` → en, else zh). Switchable on the TUI Language row. Logs and desktop notifications remain Chinese. |
