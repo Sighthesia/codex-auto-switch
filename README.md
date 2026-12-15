@@ -258,6 +258,14 @@ the configured daemon restart.
   and quota-confirm paths still apply.
 - Designed for CC Switch **direct** mode. Routing/aggregation mode changes
   how requests are served and is untested with this watcher.
+- Some official cards created through certain CC Switch flows lack
+  `meta.providerType`, so `cc-switch provider quota` returns
+  `not_available` for them despite the account being signed in. For those,
+  the watcher falls back to a direct `backend-api/wham/usage` query using
+  the account's CC Switch-stored refresh token (the resulting access token
+  lives in memory only — never logged or persisted). If the refresh token
+  itself is expired, the account shows unavailable until re-login in
+  CC Switch.
 - One machine, your own accounts. Switching between your own ChatGPT
   accounts is your responsibility under OpenAI's terms.
 

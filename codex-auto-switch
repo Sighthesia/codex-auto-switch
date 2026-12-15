@@ -17,7 +17,9 @@ loop. The explicit `watch` subcommand always runs the loop. Subcommands:
 status, tui, config, pool, switch. See README "Configuration".
 """
 import argparse, json, os, re, shutil, sqlite3, subprocess, sys, time
-from datetime import datetime
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
 
 try:
@@ -464,6 +466,71 @@ def current_provider_id():
     con.close()
     return row[0] if row else None
 
+CODEX_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"  # public Codex CLI OAuth client id
+
+def _wham_fallback(provider_id, provider_name=None):
+    """Direct wham/usage query for cards CC Switch cannot resolve.
+
+    Some official cards created through certain CC Switch flows lack
+    meta.providerType, so `provider quota` returns not_available/target=null
+    even though the account is signed in and has quota. Fallback: exchange
+    the stored refresh token for a short-lived access token in memory only
+    (never logged or persisted) and read backend-api/wham/usage.
+    """
+    try:
+        con = sqlite3.connect(f"file:{CC_DB}?mode=ro", uri=True)
+        row = con.execute("SELECT meta, name FROM providers WHERE id=? AND app_type='codex'",
+                          (provider_id,)).fetchone()
+        con.close()
+        if not row:
+            return None
+        meta = json.loads(row[0] or "{}")
+        acct_id = (meta.get("authBinding") or {}).get("accountId")
+        name = provider_name or row[1] or provider_id
+        if not acct_id or not OAUTH_DB.exists():
+            return None
+        oauth = json.loads(OAUTH_DB.read_text(encoding="utf-8"))
+        acct = (oauth.get("accounts") or {}).get(acct_id) or {}
+        refresh_token = acct.get("refresh_token")
+        chatgpt_account_id = acct.get("chatgpt_account_id")
+        if not refresh_token or not chatgpt_account_id:
+            return None
+        data = urllib.parse.urlencode({
+            "grant_type": "refresh_token",
+            "refresh_token": refresh_token,
+            "client_id": CODEX_CLIENT_ID,
+        }).encode()
+        req = urllib.request.Request(
+            "https://auth.openai.com/oauth/token", data=data,
+            headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            access = json.loads(resp.read()).get("access_token")
+        if not access:
+            return None
+        req = urllib.request.Request(
+            "https://chatgpt.com/backend-api/wham/usage",
+            headers={"Authorization": f"Bearer {access}",
+                     "ChatGPT-Account-Id": chatgpt_account_id, "Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            usage = json.loads(resp.read())
+        rl = usage.get("rate_limit") or {}
+        def _win(w):
+            if not isinstance(w, dict) or w.get("used_percent") is None:
+                return None, None
+            ts = w.get("reset_at")
+            iso = datetime.fromtimestamp(ts, tz=timezone.utc).isoformat() if ts else None
+            return w.get("used_percent"), iso
+        five, resets5 = _win(rl.get("primary_window"))
+        seven, resets7 = _win(rl.get("secondary_window"))
+        if five is None:
+            return None
+        log(f"INFO quota fallback via wham/usage for provider {provider_id[:8]}…")
+        return {"id": provider_id, "name": name, "ok": True,
+                "five": five, "seven": seven, "resets5": resets5, "resets7": resets7}
+    except Exception as e:
+        log(f"WARN wham fallback {provider_id[:8]}…: {type(e).__name__}: {str(e)[:160]}")
+        return None
+
 def cc_quota(provider_id):
     """Return dict(name, five, seven, resets5, resets7, ok) or None."""
     try:
@@ -471,14 +538,21 @@ def cc_quota(provider_id):
         d = json.loads(r.stdout)
     except Exception as e:
         log(f"WARN quota {provider_id}: {e}")
-        return None
+        return _wham_fallback(provider_id)
     if d.get("status") != "ok" or not d.get("available"):
+        fb = _wham_fallback(provider_id, d.get("providerName"))
+        if fb:
+            return fb
         return {"id": provider_id, "name": d.get("providerName", provider_id),
                 "ok": False, "five": None, "seven": None, "resets5": None, "resets7": None}
     tiers = (d.get("result") or {}).get("quota", {}).get("tiers", [])
     by = {t.get("name"): t for t in tiers}
     five = by.get("five_hour") or {}
     seven = by.get("seven_day") or {}
+    if five.get("utilization") is None:
+        fb = _wham_fallback(provider_id, d.get("providerName"))
+        if fb:
+            return fb
     return {"id": provider_id, "name": d.get("providerName", provider_id), "ok": True,
             "five": five.get("utilization"), "seven": seven.get("utilization"),
             "resets5": five.get("resetsAt"), "resets7": seven.get("resetsAt")}
