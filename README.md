@@ -43,7 +43,8 @@ supporting feature so you can see why a switch happened (and to whom).
 - **Configurable** — account pool enable/disable and pinning, per-account
   quota floors, candidate selection strategy, custom resume prompt,
   daemon-restart and notification toggles. Config hot-reloads each cycle;
-  no service restart needed to change policy.
+  no service restart needed to change policy. An interactive `tui` manages
+  accounts and policy on one screen.
 
 ## How it works
 
@@ -91,6 +92,7 @@ codex-auto-switch pool pin <account>       # preferred target whenever usable
 codex-auto-switch switch <account>         # manual activate now (+daemon restart)
 codex-auto-switch config show       # effective configuration
 codex-auto-switch config set <key> <value>
+codex-auto-switch tui               # interactive TUI: accounts + policy on one screen
 codex-auto-switch --once --dry-run  # single detection cycle, no actions taken
 codex-auto-switch                   # watch loop (normally run by systemd)
 ```
@@ -136,11 +138,11 @@ prefix), account email, or provider name.
 | `notify` | `true` | Desktop notifications (waiting / recovered / paused). |
 | `selection` | `"lowest_five_hour"` | Candidate ranking: `lowest_five_hour`, `lowest_weekly`, `earliest_reset`, `combined` (0.7·5h+0.3·7d), `pool_order` (per-account `priority`, lower first). |
 | `pinned_account` | `null` | Account (id/email/name) tried first whenever usable. Set via `pool pin` or `switch --pin`. |
-| `min_five_hour_remaining` | `0` | Candidates need at least this % of the 5h quota remaining (0–100). |
-| `min_weekly_remaining` | `0` | Candidates need at least this % of the 7-day quota remaining (0–100). |
+| `min_five_hour_remaining` | `null` (off) | Candidates need at least this % of the 5h quota remaining (0–100); `null` = no floor. |
+| `min_weekly_remaining` | `null` (off) | Candidates need at least this % of the 7-day quota remaining (0–100); `null` = no floor. |
 | `max_switches_per_hour` | `3` | Anti-flap guard. |
 | `poll_sec` / `wait_poll_sec` / `trigger_cooldown_sec` / `quota_periodic_sec` | 15 / 120 / 600 / 300 | Detection loop, no-account recheck, per-pane trigger cooldown, periodic quota warning. |
-| `accounts.<id-or-email>` | — | Per-account overrides: `enabled` (false = never an auto-switch candidate; manual `switch` still allowed), `priority`, `min_five_hour_remaining`, `min_weekly_remaining`. |
+| `accounts.<id-or-email>` | — | Per-account overrides: `enabled` (false = never an auto-switch candidate; manual `switch` still allowed), `priority`, `min_five_hour_remaining`, `min_weekly_remaining` (explicit `null` = no floor for that account, overriding the global). |
 
 Example:
 
@@ -160,6 +162,26 @@ Example:
 Environment variables: `CC_SWITCH_DB`, `CODEX_STATE_DB`,
 `CC_SWITCH_OAUTH_JSON` (paths), `CODEX_AUTO_SWITCH_CONFIG` (config path),
 `CODEX_WATCH_DRYRUN=1` (preview mode).
+
+## TUI
+
+`codex-auto-switch tui` opens a full-screen curses UI (requires an
+interactive terminal): every official account with 5h/7d utilization and
+reset times on top, policy settings below. Keys:
+
+| Key | Action |
+|---|---|
+| `↑`/`↓` or `j`/`k` | select account or setting |
+| `Space` | account: enable/disable · bool setting: toggle |
+| `Enter` | account: manual switch (with confirmation) · bool: toggle · enum/int: cycle · prompt text: edit |
+| `p` | pin/unpin selected account |
+| `←`/`→` or `h`/`l` | adjust priority (account) · cycle strategy · step quota floor (includes `off`) |
+| `r` | refresh quotas |
+| `q` | quit |
+
+All changes write the config file immediately (the watcher hot-reloads it);
+a manual switch from the TUI goes through `cc-switch provider switch` plus
+the configured daemon restart.
 
 ## Limitations
 
