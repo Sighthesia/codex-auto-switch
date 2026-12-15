@@ -196,6 +196,7 @@ prefix), account email, or provider name.
 | `restart_daemon` | `true` | Restart `codex app-server daemon` after switching. |
 | `notify` | `true` | Desktop notifications (waiting / recovered / paused). |
 | `selection` | `"lowest_five_hour"` | Candidate ranking: `lowest_five_hour`, `lowest_weekly`, `earliest_reset`, `combined` (0.7·5h+0.3·7d), `pool_order` (per-account `priority`, lower first). |
+| `language` | `null` (auto) | UI language for `status`/TUI: `"zh"`, `"en"`, or `null` = auto-detect from locale (`en_*` → en, else zh). Switchable on the TUI Language row. Logs and desktop notifications remain Chinese. |
 | `pinned_account` | `null` | Account (id/email/name) tried first whenever usable. Set via `pool pin` or `switch --pin`. |
 | `min_five_hour_remaining` | `null` (off) | Candidates need at least this % of the 5h quota remaining (0–100); `null` = no floor. |
 | `min_weekly_remaining` | `null` (off) | Candidates need at least this % of the 7-day quota remaining (0–100); `null` = no floor. |
@@ -228,7 +229,9 @@ Environment variables: `CC_SWITCH_DB`, `CODEX_STATE_DB`,
 
 `codex-auto-switch tui` opens a full-screen curses UI (requires an
 interactive terminal): every official account with 5h/7d utilization and
-reset times on top, policy settings below. Keys:
+reset times on top, policy settings below. The UI is bilingual (中文/English
+via the `language` config or the Language row in the TUI; default follows
+your locale). Keys:
 
 | Key | Action |
 |---|---|

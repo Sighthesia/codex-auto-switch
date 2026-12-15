@@ -30,6 +30,9 @@ usage limit, restart the Codex app-server daemon, and resume Herdr panes.
 - Detection is event-first: rollout `task_complete` errors with
   `codex_error_info=usage_limit_exceeded`, corroborated by pane markers and
   quota confirmation. `logs_2.sqlite` carries no such events — don't use it.
+- UI strings (status/TUI) go through `_STR`/`s()`/`ui_lang()` with the
+  `language` config (`zh`/`en`/`null`=locale auto); logs and desktop
+  notifications intentionally remain Chinese.
 - Runtime state/logs: `~/.local/state/codex-auto-switch/`; user config:
   `~/.config/codex-auto-switch/config.json` (hot-reloaded each cycle).
 

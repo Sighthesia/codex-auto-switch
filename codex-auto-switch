@@ -62,6 +62,7 @@ DEFAULT_CONFIG = {
     "restart_daemon": True,
     "notify": True,
     "selection": "lowest_five_hour",
+    "language": None,  # null = auto-detect from locale (en_* -> en, else zh)
     "min_five_hour_remaining": None,  # None = off (no remaining-quota floor)
     "min_weekly_remaining": None,  # None = off
     "pinned_account": None,
@@ -207,6 +208,8 @@ def save_raw_config(raw):
     os.replace(tmp, CONFIG_FILE)
 
 def _valid_value(key, value):
+    if key == "language":
+        return value is None or value in ("zh", "en")
     if key in ("min_five_hour_remaining", "min_weekly_remaining") and value is None:
         return True  # explicitly off
     if key in BOOL_KEYS:
@@ -256,6 +259,102 @@ def load_config():
     else:
         cfg["accounts"] = {}
     return cfg
+
+_STR = {
+    "zh": {
+        "status_title": "CC Switch 官方账号额度",
+        "policy_summary": "策略: selection={selection} 门槛 5h剩≥{f5} 周剩≥{f7} 自动切换={sw} 续跑提示词={prompt}",
+        "col_account": "账号", "col_reset5": "5h 重置", "col_reset7": "7d 重置", "col_status": "状态",
+        "st_usable": "可用", "st_pinned": "可用·置顶", "st_current": "当前·可用",
+        "st_disabled": "停用(不自动切)", "st_full": "已满/低于门槛",
+        "st_unavail": "不可用(登录失效/无数据)", "st_loading": "查询中…",
+        "best_line": "最佳可切换: {email} (5h {five:.0f}%, 7d {seven:.0f}%)",
+        "best_none": "最佳可切换: 无（所有官方账号额度已满、低于门槛、停用或不可用）",
+        "watch_footer": "每 30 秒刷新 · Ctrl-C 退出",
+        "on": "开", "off": "关",
+        "tui_title": "codex-auto-switch TUI v{ver} · 当前: {cur}",
+        "loading_hint": "额度查询中…（可先修改配置）",
+        "loaded": "额度已加载", "refreshed": "额度已刷新",
+        "refreshing": "正在刷新额度…（可先修改配置）",
+        "load_failed": "额度查询失败: {err}",
+        "accounts_hint": "账号（↑↓选择 · 空格启用/停用 · p置顶 · Enter手动切换 · ←→调优先级）",
+        "pol_auto_switch": "自动切换", "pol_auto_continue": "自动续跑",
+        "pol_restart_daemon": "重启daemon", "pol_notify": "通知",
+        "pol_selection": "选择策略", "pol_five_floor": "5h剩门槛",
+        "pol_weekly_floor": "周剩门槛", "pol_continue_prompt": "续跑提示词",
+        "pol_language": "语言",
+        "row_version": "版本", "row_autostart": "自启动方案",
+        "row_check_update": "检查更新", "row_service_toggle": "服务启停",
+        "check_now": "按 Enter 检查", "running": "运行中", "stopped": "已停止",
+        "scheme_ondemand": "按需(timer)", "scheme_always": "常驻(service)", "scheme_manual": "手动",
+        "lang_auto": "auto(自动)",
+        "confirm_switch": "确认手动切换到 {email}？ y 确认 · n/Esc 取消",
+        "executing": "执行中：切换到 {email} …",
+        "switched": "已切换到 {email}", "switch_failed": "切换失败 rc={rc}",
+        "switch_cancelled": "已取消切换",
+        "footer_help": "↑↓ 选择 · 空格 开关/启用 · Enter 编辑/切换 · p 置顶 · ←→ 调节 · r 刷新 · q 退出",
+        "saved": "{label} 已保存", "edit_cancelled": "已取消编辑", "updated": "{label} 已更新",
+        "enabled_done": "{email} 已启用", "disabled_done": "{email} 已停用",
+        "pin_updated": "置顶已更新",
+        "checking_update": "正在检查更新…", "check_done": "检查完成（无结果）",
+        "enabled": "启用", "disabled": "停用",
+        "svc_started": "服务已启动", "svc_stopped": "服务已停止",
+        "svc_failed": "服务启停失败: {err}",
+        "autostart_applied": "自启动方案已应用: {scheme}",
+    },
+    "en": {
+        "status_title": "CC Switch official accounts quota",
+        "policy_summary": "Policy: selection={selection} floors 5h>={f5} weekly>={f7} auto-switch={sw} resume prompt={prompt}",
+        "col_account": "Account", "col_reset5": "5h reset", "col_reset7": "7d reset", "col_status": "Status",
+        "st_usable": "Available", "st_pinned": "Available·pinned", "st_current": "Current·available",
+        "st_disabled": "Disabled (not auto)", "st_full": "Full/below floor",
+        "st_unavail": "Unavailable (login expired/no data)", "st_loading": "Loading…",
+        "best_line": "Best candidate: {email} (5h {five:.0f}%, 7d {seven:.0f}%)",
+        "best_none": "Best candidate: none (all official accounts full, below floor, disabled, or unavailable)",
+        "watch_footer": "Refreshes every 30s · Ctrl-C to exit",
+        "on": "On", "off": "Off",
+        "tui_title": "codex-auto-switch TUI v{ver} · Current: {cur}",
+        "loading_hint": "Loading quotas… (you can edit config now)",
+        "loaded": "Quotas loaded", "refreshed": "Quotas refreshed",
+        "refreshing": "Refreshing quotas… (you can edit config now)",
+        "load_failed": "Quota load failed: {err}",
+        "accounts_hint": "Accounts (↑↓ select · Space enable/disable · p pin · Enter switch manually · ←→ priority)",
+        "pol_auto_switch": "Auto-switch", "pol_auto_continue": "Auto-continue",
+        "pol_restart_daemon": "Restart daemon", "pol_notify": "Notify",
+        "pol_selection": "Selection", "pol_five_floor": "5h floor",
+        "pol_weekly_floor": "Weekly floor", "pol_continue_prompt": "Resume prompt",
+        "pol_language": "Language",
+        "row_version": "Version", "row_autostart": "Autostart",
+        "row_check_update": "Check updates", "row_service_toggle": "Service",
+        "check_now": "Press Enter to check", "running": "Running", "stopped": "Stopped",
+        "scheme_ondemand": "On-demand (timer)", "scheme_always": "Always-on (service)", "scheme_manual": "Manual",
+        "lang_auto": "auto",
+        "confirm_switch": "Switch to {email}? y confirm · n/Esc cancel",
+        "executing": "Switching to {email}…",
+        "switched": "Switched to {email}", "switch_failed": "Switch failed rc={rc}",
+        "switch_cancelled": "Switch cancelled",
+        "footer_help": "↑↓ select · Space toggle · Enter edit/switch · p pin · ←→ adjust · r refresh · q quit",
+        "saved": "{label} saved", "edit_cancelled": "Edit cancelled", "updated": "{label} updated",
+        "enabled_done": "{email} enabled", "disabled_done": "{email} disabled",
+        "pin_updated": "Pin updated",
+        "checking_update": "Checking for updates…", "check_done": "Check finished (no result)",
+        "enabled": "Enabled", "disabled": "Disabled",
+        "svc_started": "Service started", "svc_stopped": "Service stopped",
+        "svc_failed": "Service toggle failed: {err}",
+        "autostart_applied": "Autostart applied: {scheme}",
+    },
+}
+
+def ui_lang(cfg=None):
+    lang = (cfg or CFG).get("language")
+    if lang in ("zh", "en"):
+        return lang
+    loc = (os.environ.get("LC_ALL") or os.environ.get("LANG") or "").lower()
+    return "en" if loc.startswith("en") else "zh"
+
+def s(key, cfg=None):
+    lang = ui_lang(cfg)
+    return _STR[lang].get(key) or _STR["zh"].get(key) or key
 
 def account_cfg_for(q, cfg):
     """Per-account overrides matched by provider id, email, or provider name."""
@@ -680,11 +779,13 @@ def print_status(cfg, json_only=False):
         print(json.dumps({"config": cfg, "results": results,
                           "candidates": [c["id"] for c in cands]}, indent=1, ensure_ascii=False))
         return
-    print(f"CC Switch 官方账号额度 · v{VERSION} · {time.strftime('%m-%d %H:%M:%S')}")
-    print(f"策略: selection={cfg.get('selection')} 门槛 5h剩≥{fmt_floor(cfg.get('min_five_hour_remaining'))} "
-          f"周剩≥{fmt_floor(cfg.get('min_weekly_remaining'))} 自动切换={'开' if cfg.get('auto_switch') else '关'} "
-          f"续跑提示词={cfg.get('continue_prompt')!r}")
-    print(f"{'':3} {'账号':38} {'5h':14} {'5h 重置':18} {'7d':14} {'7d 重置':18} 状态")
+    print(f"{s('status_title', cfg)} · v{VERSION} · {time.strftime('%m-%d %H:%M:%S')}")
+    print(s("policy_summary", cfg).format(
+        selection=cfg.get('selection'), f5=fmt_floor(cfg.get('min_five_hour_remaining'), cfg),
+        f7=fmt_floor(cfg.get('min_weekly_remaining'), cfg),
+        sw=s('on', cfg) if cfg.get('auto_switch') else s('off', cfg),
+        prompt=repr(cfg.get('continue_prompt'))))
+    print(f"{'':3} {s('col_account',cfg):38} {'5h':14} {s('col_reset5',cfg):18} {'7d':14} {s('col_reset7',cfg):18} {s('col_status',cfg)}")
     for q in results:
         mark = "▶" if q.get("current") else " "
         email = account_email(q["id"], q.get("name", ""))
@@ -694,31 +795,32 @@ def print_status(cfg, json_only=False):
             five = f"{bar(q['five'])} {q['five']:.0f}%"
             seven = f"{bar(q['seven'])} {q['seven']:.0f}%" if q.get("seven") is not None else "-"
             if disabled:
-                state = "停用(不自动切)"
+                state = s("st_disabled", cfg)
             elif q.get("current") and usable(q, cfg):
-                state = "当前·可用"
+                state = s("st_current", cfg)
             elif q in cands:
-                state = "可用"
+                state = s("st_usable", cfg)
                 if cfg.get("pinned_account") and matches_selector(q, cfg.get("pinned_account")):
-                    state = "可用·置顶"
+                    state = s("st_pinned", cfg)
             else:
-                state = "已满/低于门槛"
+                state = s("st_full", cfg)
             print(f"{mark:3} {email:38} {five:14} {fmt_reset(q.get('resets5')):18} "
                   f"{seven:14} {fmt_reset(q.get('resets7')):18} {state}")
         else:
-            print(f"{mark:3} {email:38} {'-':14} {'':18} {'-':14} {'':18} 不可用(登录失效/无数据)")
+            print(f"{mark:3} {email:38} {'-':14} {'':18} {'-':14} {'':18} {s('st_unavail', cfg)}")
     if cands:
-        print(f"最佳可切换: {account_email(cands[0]['id'], cands[0].get('name',''))}"
-              f" (5h {cands[0]['five']:.0f}%, 7d {cands[0]['seven']:.0f}%)")
+        print(s("best_line", cfg).format(
+            email=account_email(cands[0]['id'], cands[0].get('name','')),
+            five=cands[0]['five'], seven=cands[0]['seven'] if cands[0].get('seven') is not None else 0))
     else:
-        print("最佳可切换: 无（所有官方账号额度已满、低于门槛、停用或不可用）")
+        print(s("best_none", cfg))
 
 def status_watch(cfg):
     try:
         while True:
             print("\033[2J\033[H", end="")
             print_status(load_config())
-            print("\n每 30 秒刷新 · Ctrl-C 退出")
+            print("\n" + s("watch_footer", load_config()))
             time.sleep(30)
     except KeyboardInterrupt:
         pass
@@ -770,8 +872,8 @@ def cmd_pool(args):
             print(f"{'▶' if pid == cur else ' ':3} {email:38} "
                   f"{'是' if acfg.get('enabled', True) else '否':6} "
                   f"{acfg.get('priority', 0):8} "
-                  f"{fmt_floor(acfg.get('min_five_hour_remaining', cfg.get('min_five_hour_remaining'))):10} "
-                  f"{fmt_floor(acfg.get('min_weekly_remaining', cfg.get('min_weekly_remaining'))):10} "
+                  f"{fmt_floor(acfg.get('min_five_hour_remaining', cfg.get('min_five_hour_remaining')), cfg):10} "
+                  f"{fmt_floor(acfg.get('min_weekly_remaining', cfg.get('min_weekly_remaining')), cfg):10} "
                   f"{' '.join(marks)}  ({pid[:8]}…)")
         return 0
     cmd = args[0]
@@ -851,8 +953,8 @@ def cmd_switch(args):
     print("完成。已打开的 Codex 会话在下一轮请求起使用新账号。")
     return 0
 
-def fmt_floor(v):
-    return "关" if v is None else f"{v}%"
+def fmt_floor(v, cfg=None):
+    return s("off", cfg) if v is None else f"{v}%"
 
 def parse_config_value(text):
     if text in ("true", "false"):
@@ -989,7 +1091,7 @@ def ensure_service_started():
     except Exception:
         return False
 
-AUTOSTART_SCHEMES = (("ondemand", "按需(timer)"), ("always", "常驻(service)"), ("manual", "手动"))
+AUTOSTART_SCHEMES = ("ondemand", "always", "manual")
 
 def autostart_state():
     """Detect current autostart scheme: returns (key, label)."""
@@ -1015,14 +1117,14 @@ def autostart_state():
             ensure_on = enabled("codex-auto-switch.timer")
             watch_on = enabled("codex-auto-switch.service") and not ensure_on
         else:
-            return "manual", "手动"
+            return "manual"
     except Exception:
-        return "manual", "手动"
+        return "manual"
     if ensure_on:
-        return "ondemand", "按需(timer)"
+        return "ondemand"
     if watch_on:
-        return "always", "常驻(service)"
-    return "manual", "手动"
+        return "always"
+    return "manual"
 
 def service_active():
     try:
@@ -1079,7 +1181,7 @@ def apply_autostart(scheme):
                 task_delete("CodexAutoSwitchEnsure")
                 task_delete("CodexAutoSwitchWatch")
                 _save_top("exit_when_idle", False)
-            return True, f"自启动方案已应用: {dict(AUTOSTART_SCHEMES)[scheme]}"
+            return True, s("autostart_applied", load_config()).format(scheme=s("scheme_" + scheme, load_config()))
         if sys.platform == "darwin" and shutil.which("launchctl"):
             uid = os.getuid()
             base = Path.home() / "Library/LaunchAgents"
@@ -1103,7 +1205,7 @@ def apply_autostart(scheme):
                 bootout("com.sighthesia.codex-auto-switch-ensure")
                 bootout("com.sighthesia.codex-auto-switch")
                 _save_top("exit_when_idle", False)
-            return True, f"自启动方案已应用: {dict(AUTOSTART_SCHEMES)[scheme]}"
+            return True, s("autostart_applied", load_config()).format(scheme=s("scheme_" + scheme, load_config()))
         if shutil.which("systemctl"):
             def ctl(*a):
                 return run(["systemctl", "--user"] + list(a), timeout=60)
@@ -1121,7 +1223,7 @@ def apply_autostart(scheme):
                 ctl("disable", "codex-auto-switch.timer")
                 ctl("disable", "codex-auto-switch.service")
                 _save_top("exit_when_idle", False)
-            return True, f"自启动方案已应用: {dict(AUTOSTART_SCHEMES)[scheme]}"
+            return True, s("autostart_applied", load_config()).format(scheme=s("scheme_" + scheme, load_config()))
     except Exception as e:
         return False, f"应用自启动方案失败: {e}"
     return False, "当前平台无可用自启管理（见 README packaging 说明）"
@@ -1138,25 +1240,27 @@ def toggle_service():
                     pid = None
                 if pid:
                     subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True, timeout=20)
-                return True, "服务已停止"
+                return True, s("svc_stopped", load_config())
             ensure_service_started()
-            return True, "服务已启动"
+            return True, s("svc_started", load_config())
         if sys.platform == "darwin" and shutil.which("launchctl"):
             uid = os.getuid()
             if active:
                 run(["launchctl", "bootout", f"gui/{uid}/com.sighthesia.codex-auto-switch"], timeout=30)
-                return True, "服务已停止（下次 --ensure/登录可能再启）"
+                return True, s("svc_stopped", load_config())
             started = ensure_service_started()
-            return started, "服务已启动" if started else "启动失败（plist 未加载？见 README）"
+            return started, s("svc_started", load_config()) if started else s("svc_failed", load_config()).format(err="launchctl (plist loaded?)")
         if shutil.which("systemctl"):
             verb = "stop" if active else "start"
             r = run(["systemctl", "--user", verb, "codex-auto-switch.service"], timeout=60)
-            return r.returncode == 0, f"服务已{'停止' if active else '启动'}" if r.returncode == 0 else f"服务{verb}失败 rc={r.returncode}"
+            if r.returncode == 0:
+                return True, s("svc_stopped" if active else "svc_started", load_config())
+            return False, s("svc_failed", load_config()).format(err=f"rc={r.returncode}")
     except Exception as e:
-        return False, f"服务启停失败: {e}"
+        return False, s("svc_failed", load_config()).format(err=e)
     return False, "当前平台不支持服务启停（见 README packaging 说明）"
 
-def _check_update_worker(holder):
+def _check_update_worker(holder, lang="zh"):
     import urllib.request
     def get_json(url):
         req = urllib.request.Request(url, headers={
@@ -1167,8 +1271,12 @@ def _check_update_worker(holder):
         try:
             rel = get_json("https://api.github.com/repos/Sighthesia/codex-auto-switch/releases/latest")
             tag = str(rel.get("tag_name") or "?")
-            holder["result"] = (f"正式版 {tag}（当前 v{VERSION}）" +
-                                ("，已是最新" if tag.lstrip("v") == VERSION else "，有新版可更新"))
+            if lang == "en":
+                holder["result"] = (f"Release {tag} (current v{VERSION})" +
+                                    (" — up to date" if tag.lstrip("v") == VERSION else " — update available"))
+            else:
+                holder["result"] = (f"正式版 {tag}（当前 v{VERSION}）" +
+                                    ("，已是最新" if tag.lstrip("v") == VERSION else "，有新版可更新"))
             return
         except Exception:
             pass
@@ -1185,12 +1293,17 @@ def _check_update_worker(holder):
         except Exception:
             pass
         if local and str(commit.get("sha") or "").startswith(local):
-            holder["result"] = f"源码版已是最新 (main@{local})"
+            holder["result"] = (f"Source build is up to date (main@{local})" if lang == "en"
+                                else f"源码版已是最新 (main@{local})")
+        elif lang == "en":
+            holder["result"] = (f"Source v{VERSION}; latest main {sha} {date}" +
+                                (f", local @{local}" if local else ""))
         else:
             holder["result"] = (f"源码版 v{VERSION}；main 最新 {sha} {date}" +
                                 (f"，本机 @{local}" if local else ""))
     except Exception as e:
-        holder["result"] = f"检查更新失败: {e}"
+        holder["result"] = (f"Update check failed: {e}" if lang == "en"
+                            else f"检查更新失败: {e}")
 
 def run_tui():
     global _QUIET_LOG
@@ -1262,7 +1375,7 @@ def run_tui():
         except Exception:
             pass
         sel = 0
-        message = "额度查询中…（可先修改配置）"
+        message = s("loading_hint", cfg)
         pending = None  # account dict awaiting switch confirmation
         sys_state = {"autostart": autostart_state(), "active": service_active(), "check": None}
         update_worker = {"thread": None, "result": None}
@@ -1274,36 +1387,38 @@ def run_tui():
         def build_rows():
             rows = [{"kind": "account", "q": q} for q in results]
             rows.append({"kind": "sep"})
-            for key, label in (("auto_switch", "自动切换"), ("auto_continue", "自动续跑"),
-                               ("restart_daemon", "重启daemon"), ("notify", "通知")):
-                rows.append({"kind": "bool", "key": key, "label": label})
-            rows.append({"kind": "enum", "key": "selection", "label": "选择策略"})
-            rows.append({"kind": "int", "key": "min_five_hour_remaining", "label": "5h剩门槛"})
-            rows.append({"kind": "int", "key": "min_weekly_remaining", "label": "周剩门槛"})
-            rows.append({"kind": "text", "key": "continue_prompt", "label": "续跑提示词"})
-            rows.append({"kind": "info", "key": "version", "label": "版本", "value": f"v{VERSION}"})
-            rows.append({"kind": "autostart", "label": "自启动方案", "value": sys_state["autostart"][1]})
-            rows.append({"kind": "action", "key": "check_update", "label": "检查更新",
-                         "value": sys_state["check"] or "按 Enter 检查"})
-            rows.append({"kind": "action", "key": "service_toggle", "label": "服务启停",
-                         "value": "运行中" if sys_state["active"] else "已停止"})
+            for key, lkey in (("auto_switch", "pol_auto_switch"), ("auto_continue", "pol_auto_continue"),
+                              ("restart_daemon", "pol_restart_daemon"), ("notify", "pol_notify")):
+                rows.append({"kind": "bool", "key": key, "label": s(lkey, cfg)})
+            rows.append({"kind": "enum", "key": "selection", "label": s("pol_selection", cfg), "options": SELECTIONS})
+            rows.append({"kind": "int", "key": "min_five_hour_remaining", "label": s("pol_five_floor", cfg)})
+            rows.append({"kind": "int", "key": "min_weekly_remaining", "label": s("pol_weekly_floor", cfg)})
+            rows.append({"kind": "text", "key": "continue_prompt", "label": s("pol_continue_prompt", cfg)})
+            rows.append({"kind": "enum", "key": "language", "label": s("pol_language", cfg), "options": [None, "zh", "en"]})
+            rows.append({"kind": "info", "key": "version", "label": s("row_version", cfg), "value": f"v{VERSION}"})
+            rows.append({"kind": "autostart", "label": s("row_autostart", cfg),
+                         "value": s("scheme_" + sys_state["autostart"], cfg)})
+            rows.append({"kind": "action", "key": "check_update", "label": s("row_check_update", cfg),
+                         "value": sys_state["check"] or s("check_now", cfg)})
+            rows.append({"kind": "action", "key": "service_toggle", "label": s("row_service_toggle", cfg),
+                         "value": s("running", cfg) if sys_state["active"] else s("stopped", cfg)})
             return rows
 
         def account_state(q, cfg_now, cand_ids, cur):
             if q.get("_loading"):
-                return "查询中…", pair(3)
+                return s("st_loading", cfg_now), pair(3)
             acfg = account_cfg_for(q, cfg_now)
             if not q.get("ok"):
-                return "不可用", pair(2)
+                return s("st_unavail", cfg_now), pair(2)
             if not acfg.get("enabled", True):
-                return "停用(不自动切)", pair(3)
+                return s("st_disabled", cfg_now), pair(3)
             if q["id"] == cur and usable(q, cfg_now):
-                return "当前·可用", pair(3)
+                return s("st_current", cfg_now), pair(3)
             if q["id"] in cand_ids:
                 if cfg_now.get("pinned_account") and matches_selector(q, cfg_now.get("pinned_account")):
-                    return "可用·置顶", pair(1)
-                return "可用", pair(1)
-            return "已满/低于门槛", pair(2)
+                    return s("st_pinned", cfg_now), pair(1)
+                return s("st_usable", cfg_now), pair(1)
+            return s("st_full", cfg_now), pair(2)
 
         def draw():
             nonlocal cfg
@@ -1316,9 +1431,13 @@ def run_tui():
             for q in results:
                 if q["id"] == cur:
                     cur_email = account_email(q["id"], q.get("name", ""))
-            safe(0, 0, f"codex-auto-switch TUI v{VERSION} · 当前: {cur_email or cur or '?'}", pair(4))
-            safe(1, 0, f"selection={cfg.get('selection')}  门槛 5h剩≥{fmt_floor(cfg.get('min_five_hour_remaining'))} "
-                       f"周剩≥{fmt_floor(cfg.get('min_weekly_remaining'))}  自动切换={'开' if cfg.get('auto_switch') else '关'}")
+            safe(0, 0, s("tui_title", cfg).format(ver=VERSION, cur=cur_email or cur or "?"), pair(4))
+            safe(1, 0, s("policy_summary", cfg).format(
+                selection=cfg.get('selection'), f5=fmt_floor(cfg.get('min_five_hour_remaining'), cfg),
+                f7=fmt_floor(cfg.get('min_weekly_remaining'), cfg),
+                sw=s('on', cfg) if cfg.get('auto_switch') else s('off', cfg),
+                prompt=repr(cfg.get('continue_prompt'))))
+            safe(2, 0, s("accounts_hint", cfg))
             y = 3
             si = -1
             for row in build_rows():
@@ -1336,35 +1455,39 @@ def run_tui():
                     prio = acfg.get("priority", 0)
                     state, sattr = account_state(q, cfg, cand_ids, cur)
                     email = account_email(q["id"], q.get("name", ""))
+                    en_word = s("enabled", cfg) if en else s("disabled", cfg)
                     if q.get("ok"):
-                        line = (f"{cursor}{email:<36} {'启用' if en else '停用'} p{prio:<3} "
+                        line = (f"{cursor}{email:<36} {en_word} p{prio:<3} "
                                 f"5h {bar(q['five'])} {q['five']:.0f}% {fmt_reset(q.get('resets5')):<18} "
                                 f"7d {bar(q['seven']) if q.get('seven') is not None else '?':10} "
                                 f"{q['seven']:.0f}% {fmt_reset(q.get('resets7')):<18} {state}") \
                             if q.get("seven") is not None else \
-                            f"{cursor}{email:<36} {'启用' if en else '停用'} p{prio:<3} 5h {bar(q['five'])} {q['five']:.0f}% {state}"
+                            f"{cursor}{email:<36} {en_word} p{prio:<3} 5h {bar(q['five'])} {q['five']:.0f}% {state}"
                     elif q.get("_loading"):
-                        line = f"{cursor}{email:<36} {'启用' if en else '停用'} p{prio:<3} 额度查询中…"
+                        line = f"{cursor}{email:<36} {en_word} p{prio:<3} {s('loading_hint', cfg)}"
                     else:
-                        line = f"{cursor}{email:<36} {'启用' if en else '停用'} p{prio:<3} 不可用(登录失效/无数据)"
+                        line = f"{cursor}{email:<36} {en_word} p{prio:<3} {s('st_unavail', cfg)}"
                     safe(y, 0, line, attr if si == sel else sattr)
                 elif row["kind"] == "bool":
-                    val = "开" if cfg.get(row["key"]) else "关"
+                    val = s("on", cfg) if cfg.get(row["key"]) else s("off", cfg)
                     safe(y, 0, f"{cursor}{row['label']:<12} {val}", attr)
                 elif row["kind"] == "enum":
-                    safe(y, 0, f"{cursor}{row['label']:<12} {cfg.get(row['key'])}", attr)
+                    v = cfg.get(row["key"])
+                    disp = (s("lang_auto", cfg) if v is None else str(v).upper()) \
+                        if row["key"] == "language" else str(v)
+                    safe(y, 0, f"{cursor}{row['label']:<12} {disp}", attr)
                 elif row["kind"] == "int":
-                    safe(y, 0, f"{cursor}{row['label']:<12} {fmt_floor(cfg.get(row['key']))}", attr)
+                    safe(y, 0, f"{cursor}{row['label']:<12} {fmt_floor(cfg.get(row['key']), cfg)}", attr)
                 elif row["kind"] == "text":
                     safe(y, 0, f"{cursor}{row['label']:<12} {cfg.get(row['key'])!r}", attr)
                 elif row["kind"] in ("info", "autostart", "action"):
                     safe(y, 0, f"{cursor}{row['label']:<12} {row.get('value','')}", attr)
                 y += 1
             if pending is not None:
-                safe(h - 2, 0, f"确认手动切换到 {account_email(pending['id'], pending.get('name',''))}？ y 确认 · n/Esc 取消", pair(3))
+                    safe(h - 2, 0, s("confirm_switch", cfg).format(email=account_email(pending['id'], pending.get('name',''))), pair(3))
             elif message:
                 safe(h - 2, 0, message)
-            safe(h - 1, 0, "↑↓ 选择 · 空格 开关/启用 · Enter 编辑/手动切换 · p 置顶 · ←→ 调节 · r 刷新 · q 退出")
+            safe(h - 1, 0, s("footer_help", cfg))
             stdscr.refresh()
 
         def save_top(key, value):
@@ -1443,18 +1566,18 @@ def run_tui():
             if update_worker["thread"] is not None and not update_worker["thread"].is_alive():
                 update_worker["thread"].join()
                 update_worker["thread"] = None
-                sys_state["check"] = update_worker["result"] or "检查完成（无结果）"
+                sys_state["check"] = update_worker["result"] or s("check_done", load_config())
                 message = sys_state["check"]
             if worker["thread"] is not None and not worker["thread"].is_alive():
                 worker["thread"].join()
                 worker["thread"] = None
                 if worker["error"]:
-                    message = f"额度查询失败: {worker['error']}"
+                    message = s("load_failed", load_config()).format(err=worker['error'])
                     for q in results:
                         q.pop("_loading", None)
                 elif worker["results"] is not None:
                     results, cands = worker["results"], worker["cands"]
-                    message = "额度已加载" if worker["initial"] else "额度已刷新"
+                    message = s("loaded" if worker["initial"] else "refreshed", load_config())
                 worker["results"] = worker["cands"] = None
             rows = build_rows()
             selectable = [r for r in rows if r["kind"] != "sep"]
@@ -1468,7 +1591,7 @@ def run_tui():
                     q = pending
                     pending = None
                     h, w = stdscr.getmaxyx()
-                    safe(h - 2, 0, f"执行中：切换到 {account_email(q['id'], q.get('name',''))} …")
+                    safe(h - 2, 0, s("executing", load_config()).format(email=account_email(q['id'], q.get('name',''))))
                     stdscr.refresh()
                     r = run(["cc-switch", "-a", "codex", "provider", "switch", q["id"]], timeout=120)
                     if r.returncode == 0:
@@ -1477,12 +1600,12 @@ def run_tui():
                                 run(["codex", "app-server", "daemon", "restart"], timeout=300)
                             except Exception:
                                 pass
-                        message = f"已切换到 {account_email(q['id'], q.get('name',''))}"
+                        message = s("switched", load_config()).format(email=account_email(q['id'], q.get('name','')))
                     else:
-                        message = f"切换失败 rc={r.returncode}"
+                        message = s("switch_failed", load_config()).format(rc=r.returncode)
                 else:
                     pending = None
-                    message = "已取消切换"
+                    message = s("switch_cancelled", load_config())
                 continue
             if ch in (ord("q"), 27):
                 return 0
@@ -1495,10 +1618,10 @@ def run_tui():
             if ch == ord("r"):
                 refresh_sys_state()
                 if worker["thread"] is not None:
-                    message = "额度查询中…（可先修改配置）"
+                    message = s("loading_hint", cfg)
                 else:
                     start_load(initial=False)
-                    message = "正在刷新额度…（可先修改配置）"
+                    message = s("refreshing", cfg)
                 continue
             row = selectable[sel]
             cfg = load_config()
@@ -1507,12 +1630,13 @@ def run_tui():
                 acfg = account_cfg_for(q, cfg)
                 if ch in (32, ord("e")):  # space / e: toggle enabled
                     save_account_cfg(q["id"], {"enabled": not acfg.get("enabled", True)})
-                    message = f"{account_email(q['id'], q.get('name',''))} 已{'启用' if not acfg.get('enabled', True) else '停用'}"
+                    message = s("disabled_done" if acfg.get("enabled", True) else "enabled_done", cfg).format(
+                        email=account_email(q['id'], q.get('name','')))
                 elif ch == ord("p"):
                     raw = load_raw_config()
                     raw["pinned_account"] = None if (cfg.get("pinned_account") and matches_selector(q, cfg.get("pinned_account"))) else q["id"]
                     save_raw_config(raw)
-                    message = "置顶已更新"
+                    message = s("pin_updated", cfg)
                 elif ch in (curses.KEY_ENTER, 10, 13):
                     pending = q
                 elif ch in (curses.KEY_LEFT, ord("h")):
@@ -1522,38 +1646,39 @@ def run_tui():
             elif row["kind"] == "bool":
                 if ch in (32, curses.KEY_ENTER, 10, 13):
                     save_top(row["key"], not cfg.get(row["key"]))
-                    message = f"{row['label']} 已更新"
+                    message = s("updated", cfg).format(label=row['label'])
             elif row["kind"] == "enum":
                 if ch in (curses.KEY_LEFT, ord("h"), curses.KEY_RIGHT, ord("l"), 32, curses.KEY_ENTER, 10, 13):
+                    opts = row.get("options", SELECTIONS)
                     cur_val = cfg.get(row["key"])
-                    i = SELECTIONS.index(cur_val) if cur_val in SELECTIONS else 0
+                    i = opts.index(cur_val) if cur_val in opts else 0
                     step = -1 if ch in (curses.KEY_LEFT, ord("h")) else 1
-                    newv = SELECTIONS[(i + step) % len(SELECTIONS)]
+                    newv = opts[(i + step) % len(opts)]
                     save_top(row["key"], newv)
-                    message = f"选择策略 = {newv}"
+                    message = s("updated", cfg).format(label=row['label'])
             elif row["kind"] == "int":
                 if ch in (curses.KEY_LEFT, ord("h"), curses.KEY_RIGHT, ord("l")):
                     step = -1 if ch in (curses.KEY_LEFT, ord("h")) else 1
                     newv = cycle_floor(cfg.get(row["key"]), step)
                     save_top(row["key"], newv)
-                    message = f"{row['label']} = {fmt_floor(newv)}"
+                    message = f"{row['label']} = {fmt_floor(newv, cfg)}"
             elif row["kind"] == "text":
                 if ch in (curses.KEY_ENTER, 10, 13, 32):
                     h, w = stdscr.getmaxyx()
                     new_text = edit_text_line(h - 2, f"{row['label']}: ",
                                               str(cfg.get(row["key"], "")))
                     if new_text is None:
-                        message = "已取消编辑"
+                        message = s("edit_cancelled", cfg)
                     else:
                         save_top(row["key"], new_text)
-                        message = f"{row['label']} 已保存"
+                        message = s("saved", cfg).format(label=row['label'])
             elif row["kind"] == "info":
                 if ch in (curses.KEY_ENTER, 10, 13, 32):
                     message = f"{row['label']}: {row.get('value','')}"
             elif row["kind"] == "autostart":
                 if ch in (curses.KEY_ENTER, 10, 13, 32, curses.KEY_LEFT, ord("h"), curses.KEY_RIGHT, ord("l")):
-                    keys = [k for k, _ in AUTOSTART_SCHEMES]
-                    cur_key = sys_state["autostart"][0]
+                    keys = list(AUTOSTART_SCHEMES)
+                    cur_key = sys_state["autostart"]
                     idx = keys.index(cur_key) if cur_key in keys else 0
                     step = -1 if ch in (curses.KEY_LEFT, ord("h")) else 1
                     new_key = keys[(idx + step) % len(keys)]
@@ -1563,14 +1688,15 @@ def run_tui():
             elif row["kind"] == "action" and row.get("key") == "check_update":
                 if ch in (curses.KEY_ENTER, 10, 13, 32):
                     if update_worker["thread"] is not None:
-                        message = "正在检查更新…"
+                        message = s("checking_update", cfg)
                     else:
                         import threading as _th
                         update_worker["result"] = None
-                        t = _th.Thread(target=_check_update_worker, args=(update_worker,), daemon=True)
+                        t = _th.Thread(target=_check_update_worker,
+                                       args=(update_worker, ui_lang(load_config())), daemon=True)
                         update_worker["thread"] = t
                         t.start()
-                        message = "正在检查更新…"
+                        message = s("checking_update", cfg)
             elif row["kind"] == "action" and row.get("key") == "service_toggle":
                 if ch in (curses.KEY_ENTER, 10, 13, 32):
                     ok, msg = toggle_service()
