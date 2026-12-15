@@ -1,0 +1,278 @@
+# codex-auto-switch
+
+[English](README.md) | [简体中文](README.zh-CN.md)
+
+当 Codex 当前 ChatGPT 账号撞到用量上限时，自动在 [CC Switch](https://github.com/farion1231/cc-switch)
+里切换到其他官方账号，重启 Codex app-server daemon，并续跑被打断的会话——所有账号都没额度时还会通知并等待恢复。
+
+**自动切换才是核心。** 全部账号的额度视图（`status`）只是辅助功能，方便你看清为什么切、切到了谁。
+
+![codex-auto-switch TUI 演示](docs/tui-demo.png)
+
+*TUI 界面（演示用假账号，由 `tools/render_demo.py` 渲染）。*
+
+> 为什么要做这个工具？CC Switch 原生无法轮换官方 ChatGPT 账号：官方账号不进故障转移队列
+> （[文档](https://github.com/farion1231/cc-switch/blob/main/docs/user-manual/en/4-proxy/4.3-failover.md)，
+> [issue #8077](https://github.com/farion1231/cc-switch/issues/8077) 仍未关闭），其"额度保护"
+> （[PR #8395](https://github.com/farion1231/cc-switch/commit/aa42a93d52b2b18d26e58e9b7872a3966738f6e2)）
+> 只在本地代理路由官方请求时**暂停**请求，从不切换账号。本看门狗通过 CC Switch 自己的 CLI 驱动它，
+> 因此 CC Switch 仍是账号与额度的唯一数据源。
+
+## 功能
+
+- **事件驱动检测** — 监听已注册 Codex 会话是否有回合以 `usage_limit_exceeded` 失败结束
+  （rollout 文件里的 `event_msg` / `task_complete`），并与终端 pane 的限额对话框、
+  CC Switch 额度（当前账号确已 100%）交叉确认。没有盲目轮询、没有被聊天文本误触发。
+- **自动故障转移** — 选择最健康的官方账号（5 小时用量最低，其次 7 天用量最低），用
+  `cc-switch provider switch` 切换，重启 `codex app-server daemon`，关掉限额对话框，
+  并给每个受影响的 [Herdr](https://github.com/herdrdev/herdr) pane 发送 `continue`。
+  每次成功切换（自动或手动）都会发桌面通知，显示新账号及其额度（受 `notify` 开关控制）。
+- **无可用账号时等待** — 所有账号额度耗尽时只通知一次，并每 2 分钟复查；
+  任一账号恢复额度后自动切换并续跑。
+- **按需启动** — 默认不在登录时常驻：一个每分钟触发的 timer 在 Codex 启动时拉起它，
+  Codex 关闭一段时间后它自行退出。
+- **跨账号会话** — Codex 原生续聊列表只显示当前账号创建的会话。`codex-auto-switch sessions`
+  可列出并续聊所有账号的会话；`sessions merge` 可清除创建者标签（跳过打开中/刚活跃的
+  session、带备份账本与回滚），让原生列表重新显示全部会话。看门狗可在每次切换后自动执行
+  这个合并（`merge_sessions_on_switch`）。
+- **额度总览** — `codex-auto-switch status` 打印每个官方账号的 5 小时与 7 天用量及重置时间
+  （本地时区 + 倒计时）。`--watch` 原地刷新，`--json` 输出机读格式。
+  （CC Switch CLI 只能逐个查询单个 provider 的额度，这里补齐了全量视图。）
+- **守卫措施** — 单实例锁、每 pane 触发冷却、每小时最多切换 3 次、干跑模式。
+- **可配置** — 账号池启用/停用与置顶、每账号额度门槛、候选选择策略、自定义续跑提示词、
+  daemon 重启与通知开关。配置每轮热加载，改策略不用重启服务。交互式 `tui` 在一个界面里管理账号与策略。
+
+## 工作原理
+
+```
+rollout task_complete (usage_limit_exceeded) ─┐
+pane 显示限额对话框 ───────────────────────────┼─► 用 quota 复核确认
+                                                │   cc-switch quota = 100%
+                                                ▼
+                              扫描全部官方账号
+                               ├─ 有可用 ─► 切换 ─► 重启 daemon
+                               │                └─► 关对话框 ─► 发送 "continue"
+                               └─ 无可用 ─► 通知 ─► 等待 ─► 复查 ─► (循环)
+```
+
+## 依赖
+
+- Python 3.10+（仅标准库），支持 Linux、macOS、Windows
+- [CC Switch](https://github.com/farion1231/cc-switch) CLI 在 `PATH` 中
+  （开发与测试基于 5.13.0；账号在其授权中心 / Accounts 中管理）
+- Codex CLI（官方版，ChatGPT 登录）在 `PATH` 中
+- 可选：[Herdr](https://herdr.dev)（实现 pane 级自动续跑）；桌面通知
+  （Linux 用 `notify-send`、macOS 用 `osascript`、Windows 用 PowerShell 弹窗，均为尽力而为）
+
+## 平台支持
+
+核心逻辑（通过 CLI 查额度/切换、rollout 事件解析、status/TUI）与平台无关。
+只有服务管理、客户端进程检测、单实例锁和通知各平台不同：
+
+| 平台 | 服务管理 | 客户端检测 | 测试状态 |
+|---|---|---|---|
+| Linux | systemd 用户单元（`install.sh`） | `/proc` 扫描 | ✅ 参考平台，已实测 |
+| macOS | launchd 模板（`packaging/macos/`） | `pgrep`/`ps` | 代码已审查，未在真机验证 |
+| Windows | 任务计划（`packaging/windows/install.ps1`）+ 分离进程看门狗 | PowerShell CIM 进程查询 | 代码已审查，未在真机验证 |
+
+## 安装
+
+```bash
+git clone https://github.com/Sighthesia/codex-auto-switch.git
+cd codex-auto-switch
+./install.sh        # 安装脚本与单元，启用按需 timer
+```
+
+或不安装直接运行：`./codex-auto-switch status`
+
+### macOS
+
+```bash
+cp codex-auto-switch ~/.local/bin/codex-auto-switch && chmod +x ~/.local/bin/codex-auto-switch
+mkdir -p ~/.local/state/codex-auto-switch ~/Library/LaunchAgents
+printf '{\n "exit_when_idle": true\n}\n' > ~/.config/codex-auto-switch/config.json  # 先 mkdir -p 其目录
+for f in packaging/macos/com.sighthesia.codex-auto-switch*.plist; do
+  sed "s/REPLACE_ME/$USER/g" "$f" > ~/Library/LaunchAgents/"$(basename "$f")"
+done
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.sighthesia.codex-auto-switch.plist
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.sighthesia.codex-auto-switch-ensure.plist
+```
+
+（plist 里的 `/usr/bin/python3` 若你的 Python 在别处（例如 `/opt/homebrew/bin/python3`），请改掉。）
+
+### Windows
+
+```powershell
+powershell -ExecutionPolicy Bypass -File packaging\windows\install.ps1
+```
+
+它会把脚本复制到 `%LOCALAPPDATA%\Programs\codex-auto-switch\`，在
+`%APPDATA%\codex-auto-switch\config.json` 写入 `exit_when_idle: true`（如不存在），
+并注册一个每分钟运行 `--ensure` 的计划任务（Codex 在跑时才拉起分离进程看门狗）。
+
+## 用法
+
+```bash
+codex-auto-switch status            # 全部官方账号：5h/7d 用量 + 重置时间
+codex-auto-switch status --watch    # 每 30 秒原地刷新
+codex-auto-switch status --json     # 机读输出
+codex-auto-switch pool              # 账号池：启用/优先级/门槛
+codex-auto-switch pool disable <账号>   # 排除出自动切换候选
+codex-auto-switch pool enable <账号>
+codex-auto-switch pool pin <账号>       # 置顶为优先目标
+codex-auto-switch switch <账号>         # 手动立即激活（+重启 daemon）
+codex-auto-switch config show       # 当前生效配置
+codex-auto-switch config set <键> <值>
+codex-auto-switch sessions          # 全部账号会话（可搜索）
+codex-auto-switch sessions --search pixhawk
+codex-auto-switch sessions resume <id或标题>
+codex-auto-switch sessions merge    # 清除创建者标签，让原生列表显示全部（带备份与回滚）
+codex-auto-switch tui               # 交互式 TUI：账号与策略同屏管理（S 打开会话列表）
+codex-auto-switch                   # 裸命令：终端里开 TUI，否则跑看门狗循环
+codex-auto-switch watch             # 看门狗循环（systemd 单元即运行此命令）
+codex-auto-switch --once --dry-run  # 单次检测周期，不执行任何动作
+```
+
+管理服务：
+
+```bash
+systemctl --user status codex-auto-switch
+journalctl --user -u codex-auto-switch -f
+systemctl --user disable --now codex-auto-switch   # 停止
+```
+
+状态与日志位于 `~/.local/state/codex-auto-switch/`。
+
+### 按需启动（默认）
+
+`install.sh` **不会**在登录时启用看门狗服务：
+
+1. `codex-auto-switch.timer` 每分钟触发一次并运行 `--ensure`。
+2. `--ensure` 只在检测到 Codex 客户端进程（或 Herdr 已注册的 Codex pane）时才启动服务。
+3. 看门狗在无 Codex 客户端持续 `idle_grace_sec`（默认 300 秒）后自行退出
+   （`exit_when_idle`，已安装的默认配置开启）。
+
+所以看门狗只在你真正用 Codex 时存在——没有常驻 daemon，也不用手动启动。
+想改常驻？`systemctl --user enable --now codex-auto-switch.service`，并把配置设为
+`"exit_when_idle": false`。
+
+### Herdr pane 注册
+
+自动续跑面向 Herdr 认知为 Codex 智能体且已绑定 session 的 pane。若某个 pane 的 session
+未绑定，续跑后注册一次：
+
+```bash
+herdr pane report-agent-session $HERDR_PANE_ID \
+  --source herdr:codex --agent codex --agent-session-id <session-uuid>
+```
+
+没有 Herdr 时，看门狗仍会切换账号并重启 daemon，只是跳过自动发送 `continue`。
+
+### 跨账号会话
+
+Codex 给每个新会话打上创建者账号标签，原生续聊列表只显示当前账号的会话。三种绕行方式：
+
+1. **找到并续聊任意会话**——`codex-auto-switch sessions` 列出全部会话及所属账号
+   （支持 `--search`、`--account`、`--json`）；`sessions resume <id或标题>` 直接续聊。
+   在 TUI 里按 `S` 打开同一列表，回车即在此终端续聊。
+2. **合并原生列表**——`codex-auto-switch sessions merge` 清除会话索引与 rollout 头里的
+   创建者标签（对话正文不动），原生列表重新显示所有账号的会话。pane 中打开、
+   writer-lock 锁定、或最近 2 分钟内修改过的会话会被跳过。改动前先备份
+   （state 库副本 + 原始头部账本），`sessions rollback <备份目录>` 可一行还原
+   （需先关闭全部 Codex 客户端）。
+3. **自动化**——`"merge_sessions_on_switch": true` 让每次自动/手动切换后都执行安全合并，
+   上一个账号已关闭的会话会自动回到原生列表。**此项默认关闭**（有些用户偏好严格的
+   每账号隔离），可在 TUI 策略区开关；关闭时 TUI 与 `status` 会显示一行引导提示。
+   对大多数多账号用户推荐开启。
+
+## 配置
+
+可选 JSON 文件 `~/.config/codex-auto-switch/config.json`
+（可用 `CODEX_AUTO_SWITCH_CONFIG` 覆盖）。文件不存在时使用下表默认值。
+编辑后下一轮自动生效，无需重启。用 `codex-auto-switch config show|set <键> <值>|path`
+和 `pool` 命令管理；<账号> 选择器接受 provider id（或唯一前缀）、邮箱或 provider 名称。
+
+| 键 | 默认值 | 说明 |
+|---|---|---|
+| `auto_switch` | `true` | 总开关。关 = 只检测 + 通知，永不切换。 |
+| `auto_continue` | `true` | 切换后向恢复的 pane 发送续跑提示词。 |
+| `continue_prompt` | `"continue"` | 切换后发送的提示词。占位符：`{account}`、`{previous_account}`、`{pane}`。空字符串 = 不发送。 |
+| `restart_daemon` | `true` | 切换后重启 `codex app-server daemon`。 |
+| `merge_sessions_on_switch` | `false` | 每次切换后合并已关闭会话的创建者标签，让原生列表跨账号可见（打开中的跳过；备份账本保留）。 |
+| `notify` | `true` | 桌面通知（等待/恢复/暂停/切号成功）。 |
+| `selection` | `"lowest_five_hour"` | 候选排序：`lowest_five_hour`、`lowest_weekly`、`earliest_reset`、`combined`（0.7·5h+0.3·7d）、`pool_order`（每账号 `priority`，越小越优先）。 |
+| `language` | `null`（自动） | `status`/TUI 的界面语言：`"zh"`、`"en"` 或 `null` = 按 locale 自动（`en_*` → 英文，其余中文）。TUI 语言行可切换。日志与桌面通知保持中文。 |
+| `pinned_account` | `null` | 置顶账号（id/邮箱/名称），可用时优先选择。用 `pool pin` 或 `switch --pin` 设置。 |
+| `min_five_hour_remaining` | `null`（关） | 候选账号的 5 小时剩余额度须 ≥ 此百分比（0–100）；`null` = 无下限。 |
+| `min_weekly_remaining` | `null`（关） | 候选账号的 7 天剩余额度须 ≥ 此百分比（0–100）；`null` = 无下限。 |
+| `max_switches_per_hour` | `3` | 防抖守卫。 |
+| `poll_sec` / `wait_poll_sec` / `trigger_cooldown_sec` / `quota_periodic_sec` | 15 / 120 / 600 / 300 | 检测循环、无账号复查、每 pane 触发冷却、周期额度警告。 |
+| `exit_when_idle` | 代码默认 `false`，已安装配置默认 `true` | 无 Codex 客户端时退出看门狗循环（与 timer 配合实现按需启动）。 |
+| `idle_grace_sec` | `300` | 最后一个 Codex 客户端消失后继续存活的宽限期。 |
+| `accounts.<id或邮箱>` | — | 每账号覆盖：`enabled`（false = 永不作为自动切换候选；手动 `switch` 仍可）、`priority`、`min_five_hour_remaining`、`min_weekly_remaining`（显式 `null` = 该账号无下限，覆盖全局）。 |
+
+示例：
+
+```json
+{
+  "continue_prompt": "继续刚才的工作，先汇报进度",
+  "selection": "combined",
+  "min_five_hour_remaining": 20,
+  "min_weekly_remaining": 10,
+  "accounts": {
+    "you@example.com": { "enabled": true, "priority": 1 },
+    "reserve@example.com": { "enabled": false }
+  }
+}
+```
+
+环境变量：`CC_SWITCH_DB`、`CODEX_STATE_DB`、`CC_SWITCH_OAUTH_JSON`（路径），
+`CODEX_AUTO_SWITCH_CONFIG`（配置路径）、`CODEX_AUTO_SWITCH_STATE_DIR`（状态目录），
+`CODEX_WATCH_DRYRUN=1`（预览模式）。
+
+## TUI
+
+`codex-auto-switch tui` 打开全屏 curses 界面（需交互终端）：上方是全部官方账号的 5h/7d
+用量与重置时间，下方是策略设置。额度数据在后台线程异步加载，界面立即渲染
+（账号行先显示"查询中…"），加载期间所有配置修改照常可用；`r` 刷新同样不冻结输入。
+
+| 按键 | 功能 |
+|---|---|
+| `↑`/`↓` 或 `j`/`k` | 选择账号或设置项 |
+| `空格` | 账号：启用/停用 · 布尔设置：切换 |
+| `Enter` | 账号：手动切换（需确认）· 布尔：切换 · 枚举/整数：循环/步进 · 文本：编辑 |
+| `p` | 置顶/取消置顶选中账号 |
+| `←`/`→` 或 `h`/`l` | 调整优先级（账号）· 循环策略 · 步进门槛（含"关"档） |
+| `S` | 打开跨账号会话列表（回车在此终端续聊，Esc 返回） |
+| `r` | 刷新额度 |
+| `q` | 退出 |
+
+所有修改即时写入配置文件（看门狗热加载）；TUI 内的手动切换走
+`cc-switch provider switch` 加配置的 daemon 重启。界面为中英双语
+（见 `language` 配置），自启动方案、检查更新与服务启停也在策略区同屏管理。
+
+## 局限
+
+- 尽力而为检测：事件读取本地 Codex 写的 rollout 文件；若 session 从未写出完成记录，
+  仍有 pane 标记与额度确认路径兜底。
+- 设计面向 CC Switch **直连（direct）模式**。Routing/聚合模式的请求路径不同，与本看门狗
+  的组合未经测试。
+- 某些经特定 CC Switch 流程创建的官方卡缺少 `meta.providerType`，
+  `cc-switch provider quota` 对它们返回 `not_available`（账号实际已登录且有额度）。
+  此时看门狗 fallback 到直查 `backend-api/wham/usage`：用存储的 refresh token 换取
+  短期 access token（仅在内存中、不打日志），并把轮换得到的新 refresh token 回写存储
+  （OpenAI 会作废旧令牌，不回写会把所有副本都顶失效）。若 refresh token 本身已过期，
+  该账号会显示不可用，需在 CC Switch 里重新登录。
+- CC Switch GUI 可能比存储真实状态更"健康"：进程内缓存 access token（约 1 小时），
+  存储里的 refresh token 已失效后界面仍显示数字；而 CLI/工具必须用 refresh token 换取
+  access token，会正确报 `登录失效`。本工具的账号标签按卡绑定的 OAuth 账号解析，
+  从不采信卡面名称。重新登录 CC Switch 即可同步存储。本工具通过 CC Switch CLI 实时查询
+  （与 GUI 共用同一后端与落盘存储），每次视图都标注数据来源与查询时间
+  （`数据来源 … 更新于 HH:MM:SS`），GUI 与工具不一致时可据此判断是哪侧缓存；
+  GUI 内存里的 access token/结果缓存没有可共享的文件或 API，因此在那个约 1 小时窗口内
+  从外部进程无法做到完全同源。
+- 单机、自己的账号。切换自己的多个 ChatGPT 账号由你自行承担合规责任。
+
+## 许可证
+
+MIT

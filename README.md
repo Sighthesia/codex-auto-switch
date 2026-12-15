@@ -1,5 +1,7 @@
 # codex-auto-switch
 
+[English](README.md) | [简体中文](README.zh-CN.md)
+
 Automatically switch Codex (ChatGPT OAuth) accounts in [CC Switch](https://github.com/farion1231/cc-switch)
 when the current account hits its usage limit, restart the Codex app-server
 daemon, and resume the interrupted session(s) — including the case where no
@@ -7,6 +9,10 @@ account has quota left yet.
 
 **Auto-switching is the point.** The all-accounts quota view (`status`) is a
 supporting feature so you can see why a switch happened (and to whom).
+
+![codex-auto-switch TUI with demo accounts](docs/tui-demo.png)
+
+*TUI with demo (fake) accounts, rendered by `tools/render_demo.py`.*
 
 > Why a separate tool? CC Switch has no native way to rotate official
 > ChatGPT accounts: official accounts do not join the failover queue
