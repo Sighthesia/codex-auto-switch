@@ -205,7 +205,7 @@ Codex 给每个新会话打上创建者账号标签，原生续聊列表只显�
 | `merge_sessions_on_switch` | `false` | 每次切换后合并已关闭会话的创建者标签，让原生列表跨账号可见（打开中的跳过；备份账本保留）。 |
 | `resume_backend` | `"auto"` | 恢复会话的续跑方式：`auto`（Herdr pane 原地续跑；无 pane 会话无头续跑）、`herdr`（仅原地）、`exec`（终结该会话的 TUI 后台 `codex exec resume`，在 daemon 释放 writer 锁期间自动重试；用 `codex resume <id>` 重开查看）、`none`（仅切号）。 |
 | `exec_resume_window_sec` | `600` | DB 扫描检测无 pane 会话的时效窗口（仅认该窗口内更新的 thread 中的新鲜撞额事件）。 |
-| `quota_cache_ttl_sec` | `120` | `status`/TUI 显示用的落盘额度快照 TTL：TTL 内重开直接显示快照、不产生新查询（也不旋转 token）；过期后第一次打开才实时查询。`0` = 始终实时查询。watcher 的决策路径始终实时查询。 |
+| `quota_cache_ttl_sec` | `120` | `status`/TUI 显示用的落盘额度快照的回退 TTL：快照实际有效至下一次额度重置（查询时刻起最近的 5h/7d 重置时间）；仅当没有可用的未来重置时间时才用此回退值。边界前重开零查询（不旋转 token）；watcher 启动时种子查询一次，WAITING 复查改为在重置时刻触发而非轮询。`0` = 禁用快照（始终实时查询）。watcher 决策路径始终实时查询。 |
 | `notify` | `true` | 桌面通知（等待/恢复/暂停/切号成功）。 |
 | `selection` | `"lowest_five_hour"` | 候选排序：`lowest_five_hour`、`lowest_weekly`、`earliest_reset`、`combined`（0.7·5h+0.3·7d）、`pool_order`（每账号 `priority`，越小越优先）。 |
 | `language` | `null`（自动） | `status`/TUI 的界面语言：`"zh"`、`"en"` 或 `null` = 按 locale 自动（`en_*` → 英文，其余中文）。TUI 语言行可切换。日志与桌面通知保持中文。 |
