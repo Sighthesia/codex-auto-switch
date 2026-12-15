@@ -44,6 +44,7 @@ def _default_config_file():
 
 STATE_DIR = _default_state_dir()
 STATE_FILE = STATE_DIR / "state.json"
+QUOTA_CACHE_FILE = STATE_DIR / "quota-cache.json"
 LOG_FILE = STATE_DIR / "watch.log"
 CC_DB = Path(os.environ.get("CC_SWITCH_DB", Path.home() / ".cc-switch/cc-switch.db"))
 STATE_DB = Path(os.environ.get("CODEX_STATE_DB", Path.home() / ".codex/state_5.sqlite"))
@@ -68,6 +69,7 @@ DEFAULT_CONFIG = {
     "merge_sessions_on_switch": False,
     "resume_backend": "auto",  # auto | herdr | exec | none (see exec_resume_session)
     "exec_resume_window_sec": 600,  # DB-scan detection recency window
+    "quota_cache_ttl_sec": 120,  # display-path snapshot TTL; 0 = always query live
     "notify": True,
     "selection": "lowest_five_hour",
     "language": None,  # null = auto-detect from locale (en_* -> en, else zh)
@@ -96,6 +98,7 @@ INT_RANGES = {
     "wait_poll_sec": (30, 86400), "trigger_cooldown_sec": (0, 86400),
     "quota_periodic_sec": (30, 86400), "idle_grace_sec": (0, 86400),
     "exec_resume_window_sec": (60, 86400),
+    "quota_cache_ttl_sec": (0, 3600),
 }
 STR_KEYS = ("continue_prompt", "pinned_account")
 
@@ -322,6 +325,7 @@ _STR = {
         "sess_account": "账号", "sess_title": "标题", "sess_merged": "无主/已合并",
         "sess_hint": "↑↓ 选择 · Enter 在此终端续聊 · Esc 返回",
         "src_line": "数据来源: cc-switch CLI 实时查询{fb} · 更新于 {time}",
+        "cached_suffix": "（缓存，未重新查询）",
         "pol_merge_sessions": "自动合并会话",
         "sec_accounts": "账号", "sec_policy": "策略", "reset_past": "已过",
         "tip_merge_off": "提示：多账号 session 在原生列表中按账号隔离；开启「自动合并会话」可在切号后自动合并（或按 S 跨账号查找）。",
@@ -376,6 +380,7 @@ _STR = {
         "sess_account": "Account", "sess_title": "Title", "sess_merged": "merged",
         "sess_hint": "↑↓ select · Enter resume here · Esc back",
         "src_line": "Data source: live cc-switch CLI query{fb} · updated {time}",
+        "cached_suffix": " (cached — not re-queried)",
         "pol_merge_sessions": "Auto-merge sessions",
         "sec_accounts": "Accounts", "sec_policy": "Policy", "reset_past": "past",
         "tip_merge_off": "Tip: sessions are isolated per account in the native picker; enable Auto-merge sessions in the TUI to merge them after switching (or press S to browse all).",
@@ -699,6 +704,52 @@ def scan_candidates(cfg):
     cands = [q for q in results if usable(q, cfg) and not q["current"]]
     sort_candidates(cands, cfg)
     return results, cands
+
+def _load_quota_snapshot():
+    """(saved_at, results, cands) from the on-disk snapshot, or None.
+    The current-account flag is refreshed from the DB at load."""
+    try:
+        d = json.loads(QUOTA_CACHE_FILE.read_text(encoding="utf-8"))
+        saved_at = float(d.get("saved_at") or 0)
+        results = d.get("results") or []
+        cand_ids = d.get("candidates") or []
+        if not isinstance(results, list) or not results:
+            return None
+        by_id = {q.get("id"): q for q in results if isinstance(q, dict)}
+        cands = [by_id[cid] for cid in cand_ids if cid in by_id]
+        cur = current_provider_id()
+        for q in results:
+            if isinstance(q, dict):
+                q["current"] = q.get("id") == cur
+        return saved_at, results, cands
+    except Exception:
+        return None
+
+def _save_quota_snapshot(results, cands):
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        payload = {"saved_at": time.time(), "results": results,
+                   "candidates": [c.get("id") for c in cands]}
+        tmp = QUOTA_CACHE_FILE.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, QUOTA_CACHE_FILE)
+    except Exception:
+        pass
+
+def scan_candidates_cached(cfg, force=False):
+    """Display-path scan with an on-disk snapshot: within
+    quota_cache_ttl_sec of the last successful query, return the snapshot
+    without querying — reopening status/TUI then performs no quota query
+    and rotates no tokens. Decision paths keep using scan_candidates."""
+    ttl = cfg.get("quota_cache_ttl_sec", 120) or 0
+    if not force and ttl > 0:
+        snap = _load_quota_snapshot()
+        if snap and time.time() - snap[0] < ttl:
+            return snap[1], snap[2], True
+    results, cands = scan_candidates(cfg)
+    if ttl > 0:
+        _save_quota_snapshot(results, cands)
+    return results, cands, False
 
 # ---------------- Herdr ----------------
 
@@ -1937,10 +1988,10 @@ def short_reset(iso, cfg=None, date_only=False):
         rel = f"{secs // 86400}d{(secs % 86400) // 3600}h"
     return f"{local.strftime('%H:%M')}({rel})"
 
-def print_status(cfg, json_only=False):
-    results, cands = scan_candidates(cfg)
+def print_status(cfg, json_only=False, force=False):
+    results, cands, from_cache = scan_candidates_cached(cfg, force=force)
     if json_only:
-        print(json.dumps({"config": cfg, "results": results,
+        print(json.dumps({"config": cfg, "results": results, "from_cache": from_cache,
                           "candidates": [c["id"] for c in cands]}, indent=1, ensure_ascii=False))
         return
     print(f"{s('status_title', cfg)} · v{VERSION} · {time.strftime('%m-%d %H:%M:%S')}")
@@ -1984,13 +2035,16 @@ def print_status(cfg, json_only=False):
     fb_n = sum(1 for q in results if q.get("source") == "wham")
     fb_txt = f" (+wham fallback x{fb_n})" if fb_n else ""
     when = time.strftime("%H:%M:%S", time.localtime(max(queried))) if queried else "--:--:--"
-    print(s("src_line", cfg).format(fb=fb_txt, time=when))
+    src = s("src_line", cfg).format(fb=fb_txt, time=when)
+    if from_cache:
+        src += s("cached_suffix", cfg)
+    print(src)
 
 def status_watch(cfg):
     try:
         while True:
             print("\033[2J\033[H", end="")
-            print_status(load_config())
+            print_status(load_config(), force=True)  # explicit watch: always live
             print("\n" + s("watch_footer", load_config()))
             time.sleep(30)
     except KeyboardInterrupt:
@@ -2527,34 +2581,43 @@ def run_tui():
         # up results without blocking input.
         import threading
         cur0 = current_provider_id()
-        results = [{"id": pid, "name": name, "ok": False, "five": None, "seven": None,
-                    "resets5": None, "resets7": None, "current": pid == cur0, "_loading": True}
-                   for pid, name in official_providers()]
-        cands = []
+        _ttl = cfg.get("quota_cache_ttl_sec", 120) or 0
+        _snap = _load_quota_snapshot() if _ttl > 0 else None
+        _snap_fresh = bool(_snap and time.time() - _snap[0] < _ttl)
+        if _snap_fresh:
+            results, cands = _snap[1], _snap[2]
+        else:
+            results = [{"id": pid, "name": name, "ok": False, "five": None, "seven": None,
+                        "resets5": None, "resets7": None, "current": pid == cur0, "_loading": True}
+                       for pid, name in official_providers()]
+            cands = []
         worker = {"thread": None, "results": None, "cands": None, "error": None, "initial": True}
 
-        def _load_worker():
+        def _load_worker(force=False):
             try:
-                r, c = scan_candidates(load_config())
+                r, c, _from_cache = scan_candidates_cached(load_config(), force=force)
                 worker["results"], worker["cands"] = r, c
             except Exception as e:  # noqa: BLE001 - surfaced in UI message
                 worker["error"] = str(e)
 
-        def start_load(initial=False):
+        def start_load(initial=False, force=False):
             worker["initial"] = initial
             worker["error"] = None
-            t = threading.Thread(target=_load_worker, daemon=True)
+            t = threading.Thread(target=_load_worker, args=(force,), daemon=True)
             worker["thread"] = t
             t.start()
 
-        start_load(initial=True)
-        last_load_at = time.time()
+        if _snap_fresh:
+            last_load_at = _snap[0]  # TTL anchor: auto-refresh queries only after expiry
+        else:
+            start_load(initial=True)
+            last_load_at = time.time()
         try:
             stdscr.timeout(250)
         except Exception:
             pass
         sel = 0
-        message = s("loading_hint", cfg)
+        message = s("loaded" if _snap_fresh else "loading_hint", cfg)
         pending = None  # account dict awaiting switch confirmation
         overlay = False
         sess_rows = []
@@ -2879,7 +2942,7 @@ def run_tui():
                 if worker["thread"] is not None:
                     message = s("loading_hint", cfg)
                 else:
-                    start_load(initial=False)
+                    start_load(initial=False, force=True)
                     message = s("refreshing", cfg)
                 continue
             if ch == ord("S"):
