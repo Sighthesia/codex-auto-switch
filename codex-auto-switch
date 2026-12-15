@@ -16,7 +16,7 @@ an interactive terminal opens the TUI; non-TTY (e.g. systemd) runs the watch
 loop. The explicit `watch` subcommand always runs the loop. Subcommands:
 status, tui, config, pool, switch. See README "Configuration".
 """
-import argparse, json, os, re, shutil, sqlite3, subprocess, sys, time
+import argparse, json, os, re, shutil, sqlite3, subprocess, sys, time, unicodedata
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
@@ -311,6 +311,7 @@ _STR = {
         "sess_hint": "↑↓ 选择 · Enter 在此终端续聊 · Esc 返回",
         "src_line": "数据来源: cc-switch CLI 实时查询{fb} · 更新于 {time}",
         "pol_merge_sessions": "自动合并会话",
+        "sec_accounts": "账号", "sec_policy": "策略", "reset_past": "已过",
         "tip_merge_off": "提示：多账号 session 在原生列表中按账号隔离；开启「自动合并会话」可在切号后自动合并（或按 S 跨账号查找）。",
         "merge_on_msg": "自动合并已开启：下次切号后自动合并已关闭的会话（打开中的跳过）。",
     },
@@ -360,6 +361,7 @@ _STR = {
         "sess_hint": "↑↓ select · Enter resume here · Esc back",
         "src_line": "Data source: live cc-switch CLI query{fb} · updated {time}",
         "pol_merge_sessions": "Auto-merge sessions",
+        "sec_accounts": "Accounts", "sec_policy": "Policy", "reset_past": "past",
         "tip_merge_off": "Tip: sessions are isolated per account in the native picker; enable Auto-merge sessions in the TUI to merge them after switching (or press S to browse all).",
         "merge_on_msg": "Auto-merge on: closed sessions will merge after the next switch (open ones skipped).",
     },
@@ -1259,6 +1261,46 @@ def bar(pct):
     filled = max(0, min(10, int(round(pct / 10))))
     return "█" * filled + "░" * (10 - filled)
 
+def _disp_width(text):
+    return sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in str(text))
+
+def pad_disp(text, width):
+    text = str(text)
+    return text + " " * max(0, width - _disp_width(text))
+
+def trunc_disp(text, width):
+    text = str(text)
+    if _disp_width(text) <= width:
+        return text
+    out, cur = "", 0
+    for ch in text:
+        cw = 2 if unicodedata.east_asian_width(ch) in "WF" else 1
+        if cur + cw > width - 1:
+            break
+        out += ch
+        cur += cw
+    return out + ("…" if width >= 1 else "")
+
+def short_reset(iso, cfg=None, date_only=False):
+    if not iso:
+        return "--:--"
+    dt = parse_iso(iso)
+    if dt is None:
+        return str(iso)[:11]
+    local = dt.astimezone()
+    if date_only:
+        return local.strftime("%m-%d %H:%M")
+    secs = int((local - datetime.now().astimezone()).total_seconds())
+    if secs <= 0:
+        rel = s("reset_past", cfg)
+    elif secs < 3600:
+        rel = f"{secs // 60}m"
+    elif secs < 86400:
+        rel = f"{secs // 3600}h{(secs % 3600) // 60:02d}m"
+    else:
+        rel = f"{secs // 86400}d{(secs % 86400) // 3600}h"
+    return f"{local.strftime('%H:%M')}({rel})"
+
 def print_status(cfg, json_only=False):
     results, cands = scan_candidates(cfg)
     if json_only:
@@ -1935,18 +1977,36 @@ def run_tui():
             _qwhen = time.strftime("%H:%M:%S", time.localtime(max(_qt))) if _qt else "--:--:--"
             safe(0, 0, s("tui_title", cfg).format(ver=VERSION, cur=cur_email or cur or "?")
                  + f" · {_qwhen}", pair(4))
-            safe(1, 0, s("policy_summary", cfg).format(
-                selection=cfg.get('selection'), f5=fmt_floor(cfg.get('min_five_hour_remaining'), cfg),
-                f7=fmt_floor(cfg.get('min_weekly_remaining'), cfg),
-                sw=s('on', cfg) if cfg.get('auto_switch') else s('off', cfg),
-                prompt=repr(cfg.get('continue_prompt'))))
-            safe(2, 0, s("accounts_hint", cfg))
-            y = 3
+
+            def section(y, label_key):
+                txt = f"── {s(label_key, cfg)} "
+                safe(y, 0, txt + "─" * max(0, w - 1 - _disp_width(txt)), pair(4))
+                return y + 1
+
+            wide = w >= 112
+            y = section(2, "sec_accounts")
             si = -1
-            for row in build_rows():
+            rows_list = build_rows()
+            i = 0
+            while i < len(rows_list):
+                row = rows_list[i]
                 if row["kind"] == "sep":
-                    safe(y, 0, "─" * max(10, w - 1))
+                    y = section(y, "sec_policy")
+                    i += 1
+                    continue
+                if row["kind"] == "bool":
+                    cells = [row]
+                    if i + 1 < len(rows_list) and rows_list[i + 1]["kind"] == "bool":
+                        cells.append(rows_list[i + 1])
+                    cellw = max(24, (w - 2) // 2) if len(cells) == 2 else w
+                    for ci, crow in enumerate(cells):
+                        si += 1
+                        cattr = curses.A_REVERSE if si == sel else 0
+                        cur_mark = "› " if si == sel else "  "
+                        val = s("on", cfg) if cfg.get(crow["key"]) else s("off", cfg)
+                        safe(y, ci * cellw, f"{cur_mark}{pad_disp(crow['label'], 14)} {val}", cattr)
                     y += 1
+                    i += len(cells)
                     continue
                 si += 1
                 attr = curses.A_REVERSE if si == sel else 0
@@ -1958,38 +2018,36 @@ def run_tui():
                     prio = acfg.get("priority", 0)
                     state, sattr = account_state(q, cfg, cand_ids, cur)
                     email = account_email(q["id"], q.get("name", ""))
-                    en_word = s("enabled", cfg) if en else s("disabled", cfg)
+                    marker = "●" if q["id"] == cur else ("○" if en else "·")
+                    left = f"{cursor}{marker} {pad_disp(trunc_disp(email, 30), 30)}"
+                    mid = f"{pad_disp(state, 12)} p{prio:<2}"
                     if q.get("ok"):
-                        line = (f"{cursor}{email:<36} {en_word} p{prio:<3} "
-                                f"5h {bar(q['five'])} {q['five']:.0f}% {fmt_reset(q.get('resets5')):<18} "
-                                f"7d {bar(q['seven']) if q.get('seven') is not None else '?':10} "
-                                f"{q['seven']:.0f}% {fmt_reset(q.get('resets7')):<18} {state}") \
-                            if q.get("seven") is not None else \
-                            f"{cursor}{email:<36} {en_word} p{prio:<3} 5h {bar(q['five'])} {q['five']:.0f}% {state}"
+                        five_s = f"5h {bar(q['five'])} {q['five']:3.0f}% {short_reset(q.get('resets5'), cfg)}"
+                        line = f"{left} {mid} {five_s}"
+                        if wide and q.get("seven") is not None:
+                            line += f"  7d {bar(q['seven'])} {q['seven']:3.0f}% {short_reset(q.get('resets7'), cfg, date_only=True)}"
                     elif q.get("_loading"):
-                        line = f"{cursor}{email:<36} {en_word} p{prio:<3} {s('loading_hint', cfg)}"
+                        line = f"{left} {mid} {s('loading_hint', cfg)}"
                     else:
-                        line = f"{cursor}{email:<36} {en_word} p{prio:<3} {_unavail_label(q, cfg)}"
+                        line = f"{left} {mid} {_unavail_label(q, cfg)}"
                     safe(y, 0, line, attr if si == sel else sattr)
-                elif row["kind"] == "bool":
-                    val = s("on", cfg) if cfg.get(row["key"]) else s("off", cfg)
-                    safe(y, 0, f"{cursor}{row['label']:<12} {val}", attr)
                 elif row["kind"] == "enum":
                     v = cfg.get(row["key"])
                     disp = (s("lang_auto", cfg) if v is None else str(v).upper()) \
                         if row["key"] == "language" else str(v)
-                    safe(y, 0, f"{cursor}{row['label']:<12} {disp}", attr)
+                    safe(y, 0, f"{cursor}{pad_disp(row['label'], 14)} {disp}", attr)
                 elif row["kind"] == "int":
-                    safe(y, 0, f"{cursor}{row['label']:<12} {fmt_floor(cfg.get(row['key']), cfg)}", attr)
+                    safe(y, 0, f"{cursor}{pad_disp(row['label'], 14)} {fmt_floor(cfg.get(row['key']), cfg)}", attr)
                 elif row["kind"] == "text":
-                    safe(y, 0, f"{cursor}{row['label']:<12} {cfg.get(row['key'])!r}", attr)
+                    safe(y, 0, f"{cursor}{pad_disp(row['label'], 14)} {cfg.get(row['key'])!r}", attr)
                 elif row["kind"] in ("info", "autostart", "action"):
-                    safe(y, 0, f"{cursor}{row['label']:<12} {row.get('value','')}", attr)
+                    safe(y, 0, f"{cursor}{pad_disp(row['label'], 14)} {row.get('value','')}", attr)
                 y += 1
+                i += 1
             if not cfg.get("merge_sessions_on_switch"):
                 safe(h - 3, 0, s("tip_merge_off", cfg), pair(3))
             if pending is not None:
-                    safe(h - 2, 0, s("confirm_switch", cfg).format(email=account_email(pending['id'], pending.get('name',''))), pair(3))
+                safe(h - 2, 0, s("confirm_switch", cfg).format(email=account_email(pending['id'], pending.get('name',''))), pair(3))
             elif message:
                 safe(h - 2, 0, message)
             safe(h - 1, 0, s("footer_help", cfg))
@@ -2030,7 +2088,8 @@ def run_tui():
                 except Exception:
                     when = "-"
                 acct = r["account"] if r["account"] is not None else s("sess_merged", cfg)
-                line = f"{when:14} {acct[:34]:34} {(r['title'] or '-')[:64]}  [{r['id'][:8]}]"
+                title_w = max(10, w - 14 - 32 - 11)
+                line = f"{when:14} {pad_disp(trunc_disp(acct, 30), 30)} {trunc_disp(r['title'] or '-', title_w)} [{r['id'][:8]}]"
                 safe(3 + i, 0, line, curses.A_REVERSE if (sess_start + i) == sess_sel else 0)
             safe(h - 1, 0, f"{sess_sel + 1}/{len(sess_rows)}" if sess_rows else "0/0")
             stdscr.refresh()
