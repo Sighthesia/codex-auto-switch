@@ -88,6 +88,7 @@ INT_RANGES = {
 }
 STR_KEYS = ("continue_prompt", "pinned_account")
 
+VERSION = "0.2.0"
 DRY_RUN = False
 CFG = dict(DEFAULT_CONFIG)
 _WARNED_CONFIG = set()
@@ -679,7 +680,7 @@ def print_status(cfg, json_only=False):
         print(json.dumps({"config": cfg, "results": results,
                           "candidates": [c["id"] for c in cands]}, indent=1, ensure_ascii=False))
         return
-    print(f"CC Switch 官方账号额度 · {time.strftime('%m-%d %H:%M:%S')}")
+    print(f"CC Switch 官方账号额度 · v{VERSION} · {time.strftime('%m-%d %H:%M:%S')}")
     print(f"策略: selection={cfg.get('selection')} 门槛 5h剩≥{fmt_floor(cfg.get('min_five_hour_remaining'))} "
           f"周剩≥{fmt_floor(cfg.get('min_weekly_remaining'))} 自动切换={'开' if cfg.get('auto_switch') else '关'} "
           f"续跑提示词={cfg.get('continue_prompt')!r}")
@@ -988,6 +989,209 @@ def ensure_service_started():
     except Exception:
         return False
 
+AUTOSTART_SCHEMES = (("ondemand", "按需(timer)"), ("always", "常驻(service)"), ("manual", "手动"))
+
+def autostart_state():
+    """Detect current autostart scheme: returns (key, label)."""
+    try:
+        if sys.platform.startswith("win"):
+            def task_exists(name):
+                return subprocess.run(["schtasks", "/query", "/tn", name],
+                                      capture_output=True, timeout=20).returncode == 0
+            ensure_on = task_exists("CodexAutoSwitchEnsure")
+            watch_on = task_exists("CodexAutoSwitchWatch")
+        elif sys.platform == "darwin":
+            r = run(["launchctl", "list"], timeout=20)
+            out = r.stdout or ""
+            ensure_on = "com.sighthesia.codex-auto-switch-ensure" in out
+            watch_on = "com.sighthesia.codex-auto-switch" in out and not ensure_on
+            # watch label loaded without ensure job counts as always-on
+            if "com.sighthesia.codex-auto-switch\n" in out or "com.sighthesia.codex-auto-switch " in out:
+                watch_on = True
+        elif shutil.which("systemctl"):
+            def enabled(unit):
+                r = run(["systemctl", "--user", "is-enabled", unit], timeout=20)
+                return (r.stdout or "").strip() == "enabled"
+            ensure_on = enabled("codex-auto-switch.timer")
+            watch_on = enabled("codex-auto-switch.service") and not ensure_on
+        else:
+            return "manual", "手动"
+    except Exception:
+        return "manual", "手动"
+    if ensure_on:
+        return "ondemand", "按需(timer)"
+    if watch_on:
+        return "always", "常驻(service)"
+    return "manual", "手动"
+
+def service_active():
+    try:
+        if sys.platform.startswith("win"):
+            try:
+                pid = int((STATE_DIR / "watch.pid").read_text().strip())
+            except Exception:
+                return False
+            return _pid_alive(pid)
+        if sys.platform == "darwin" and shutil.which("launchctl"):
+            r = run(["launchctl", "list", "com.sighthesia.codex-auto-switch"], timeout=20)
+            return '"PID" =' in (r.stdout or "")
+        if shutil.which("systemctl"):
+            r = run(["systemctl", "--user", "is-active", "codex-auto-switch.service"], timeout=20)
+            return (r.stdout or "").strip() == "active"
+    except Exception:
+        pass
+    return False
+
+def _save_top(key, value):
+    raw = load_raw_config()
+    raw[key] = value
+    save_raw_config(raw)
+
+def apply_autostart(scheme):
+    """Apply autostart scheme ('ondemand'|'always'|'manual'). Returns (ok, message)."""
+    try:
+        if sys.platform.startswith("win"):
+            def task_exists(name):
+                return subprocess.run(["schtasks", "/query", "/tn", name],
+                                      capture_output=True, timeout=20).returncode == 0
+            def task_delete(name):
+                if task_exists(name):
+                    subprocess.run(["schtasks", "/delete", "/tn", name, "/f"],
+                                   capture_output=True, timeout=20)
+            script = str(Path(__file__).resolve())
+            def task_create(name, trigger_args, action):
+                subprocess.run(["schtasks", "/create", "/tn", name] + trigger_args +
+                               ["/tr", action, "/rl", "LIMITED", "/f"],
+                               capture_output=True, timeout=30)
+            if scheme == "ondemand":
+                task_delete("CodexAutoSwitchWatch")
+                task_create("CodexAutoSwitchEnsure", ["/sc", "minute", "/mo", "1"],
+                            f'"{sys.executable}" "{script}" --ensure')
+                _save_top("exit_when_idle", True)
+                ensure_service_started()
+            elif scheme == "always":
+                task_delete("CodexAutoSwitchEnsure")
+                task_create("CodexAutoSwitchWatch", ["/sc", "onlogon"],
+                            f'"{sys.executable}" "{script}" watch')
+                _save_top("exit_when_idle", False)
+                ensure_service_started()
+            else:
+                task_delete("CodexAutoSwitchEnsure")
+                task_delete("CodexAutoSwitchWatch")
+                _save_top("exit_when_idle", False)
+            return True, f"自启动方案已应用: {dict(AUTOSTART_SCHEMES)[scheme]}"
+        if sys.platform == "darwin" and shutil.which("launchctl"):
+            uid = os.getuid()
+            base = Path.home() / "Library/LaunchAgents"
+            watch_plist = base / "com.sighthesia.codex-auto-switch.plist"
+            ensure_plist = base / "com.sighthesia.codex-auto-switch-ensure.plist"
+            def boot(pl):
+                if pl.exists():
+                    run(["launchctl", "bootstrap", f"gui/{uid}", str(pl)], timeout=30)
+            def bootout(label):
+                run(["launchctl", "bootout", f"gui/{uid}/{label}"], timeout=30)
+            if scheme == "ondemand":
+                boot(watch_plist); boot(ensure_plist)
+                _save_top("exit_when_idle", True)
+                ensure_service_started()
+            elif scheme == "always":
+                bootout("com.sighthesia.codex-auto-switch-ensure")
+                boot(watch_plist)
+                _save_top("exit_when_idle", False)
+                run(["launchctl", "kickstart", "-k", f"gui/{uid}/com.sighthesia.codex-auto-switch"], timeout=60)
+            else:
+                bootout("com.sighthesia.codex-auto-switch-ensure")
+                bootout("com.sighthesia.codex-auto-switch")
+                _save_top("exit_when_idle", False)
+            return True, f"自启动方案已应用: {dict(AUTOSTART_SCHEMES)[scheme]}"
+        if shutil.which("systemctl"):
+            def ctl(*a):
+                return run(["systemctl", "--user"] + list(a), timeout=60)
+            if scheme == "ondemand":
+                ctl("enable", "codex-auto-switch.timer")
+                ctl("disable", "codex-auto-switch.service")
+                _save_top("exit_when_idle", True)
+                ctl("start", "codex-auto-switch.service")
+            elif scheme == "always":
+                ctl("disable", "codex-auto-switch.timer")
+                ctl("enable", "codex-auto-switch.service")
+                _save_top("exit_when_idle", False)
+                ctl("start", "codex-auto-switch.service")
+            else:
+                ctl("disable", "codex-auto-switch.timer")
+                ctl("disable", "codex-auto-switch.service")
+                _save_top("exit_when_idle", False)
+            return True, f"自启动方案已应用: {dict(AUTOSTART_SCHEMES)[scheme]}"
+    except Exception as e:
+        return False, f"应用自启动方案失败: {e}"
+    return False, "当前平台无可用自启管理（见 README packaging 说明）"
+
+def toggle_service():
+    """Start/stop the watch service. Returns (ok, message)."""
+    try:
+        active = service_active()
+        if sys.platform.startswith("win"):
+            if active:
+                try:
+                    pid = int((STATE_DIR / "watch.pid").read_text().strip())
+                except Exception:
+                    pid = None
+                if pid:
+                    subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True, timeout=20)
+                return True, "服务已停止"
+            ensure_service_started()
+            return True, "服务已启动"
+        if sys.platform == "darwin" and shutil.which("launchctl"):
+            uid = os.getuid()
+            if active:
+                run(["launchctl", "bootout", f"gui/{uid}/com.sighthesia.codex-auto-switch"], timeout=30)
+                return True, "服务已停止（下次 --ensure/登录可能再启）"
+            started = ensure_service_started()
+            return started, "服务已启动" if started else "启动失败（plist 未加载？见 README）"
+        if shutil.which("systemctl"):
+            verb = "stop" if active else "start"
+            r = run(["systemctl", "--user", verb, "codex-auto-switch.service"], timeout=60)
+            return r.returncode == 0, f"服务已{'停止' if active else '启动'}" if r.returncode == 0 else f"服务{verb}失败 rc={r.returncode}"
+    except Exception as e:
+        return False, f"服务启停失败: {e}"
+    return False, "当前平台不支持服务启停（见 README packaging 说明）"
+
+def _check_update_worker(holder):
+    import urllib.request
+    def get_json(url):
+        req = urllib.request.Request(url, headers={
+            "User-Agent": "codex-auto-switch", "Accept": "application/vnd.github+json"})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return json.load(resp)
+    try:
+        try:
+            rel = get_json("https://api.github.com/repos/Sighthesia/codex-auto-switch/releases/latest")
+            tag = str(rel.get("tag_name") or "?")
+            holder["result"] = (f"正式版 {tag}（当前 v{VERSION}）" +
+                                ("，已是最新" if tag.lstrip("v") == VERSION else "，有新版可更新"))
+            return
+        except Exception:
+            pass
+        commit = get_json("https://api.github.com/repos/Sighthesia/codex-auto-switch/commits/main")
+        sha = str(commit.get("sha") or "")[:7]
+        date = str((commit.get("commit") or {}).get("committer", {}).get("date") or "")[:10]
+        local = ""
+        try:
+            r = subprocess.run(["git", "rev-parse", "--short", "HEAD"],
+                               cwd=str(Path(__file__).resolve().parent),
+                               capture_output=True, text=True, timeout=10)
+            if r.returncode == 0:
+                local = r.stdout.strip()
+        except Exception:
+            pass
+        if local and str(commit.get("sha") or "").startswith(local):
+            holder["result"] = f"源码版已是最新 (main@{local})"
+        else:
+            holder["result"] = (f"源码版 v{VERSION}；main 最新 {sha} {date}" +
+                                (f"，本机 @{local}" if local else ""))
+    except Exception as e:
+        holder["result"] = f"检查更新失败: {e}"
+
 def run_tui():
     global _QUIET_LOG
     if not sys.stdout.isatty() or not sys.stdin.isatty():
@@ -1060,6 +1264,12 @@ def run_tui():
         sel = 0
         message = "额度查询中…（可先修改配置）"
         pending = None  # account dict awaiting switch confirmation
+        sys_state = {"autostart": autostart_state(), "active": service_active(), "check": None}
+        update_worker = {"thread": None, "result": None}
+
+        def refresh_sys_state():
+            sys_state["autostart"] = autostart_state()
+            sys_state["active"] = service_active()
 
         def build_rows():
             rows = [{"kind": "account", "q": q} for q in results]
@@ -1071,6 +1281,12 @@ def run_tui():
             rows.append({"kind": "int", "key": "min_five_hour_remaining", "label": "5h剩门槛"})
             rows.append({"kind": "int", "key": "min_weekly_remaining", "label": "周剩门槛"})
             rows.append({"kind": "text", "key": "continue_prompt", "label": "续跑提示词"})
+            rows.append({"kind": "info", "key": "version", "label": "版本", "value": f"v{VERSION}"})
+            rows.append({"kind": "autostart", "label": "自启动方案", "value": sys_state["autostart"][1]})
+            rows.append({"kind": "action", "key": "check_update", "label": "检查更新",
+                         "value": sys_state["check"] or "按 Enter 检查"})
+            rows.append({"kind": "action", "key": "service_toggle", "label": "服务启停",
+                         "value": "运行中" if sys_state["active"] else "已停止"})
             return rows
 
         def account_state(q, cfg_now, cand_ids, cur):
@@ -1100,7 +1316,7 @@ def run_tui():
             for q in results:
                 if q["id"] == cur:
                     cur_email = account_email(q["id"], q.get("name", ""))
-            safe(0, 0, f"codex-auto-switch TUI · 当前: {cur_email or cur or '?'}", pair(4))
+            safe(0, 0, f"codex-auto-switch TUI v{VERSION} · 当前: {cur_email or cur or '?'}", pair(4))
             safe(1, 0, f"selection={cfg.get('selection')}  门槛 5h剩≥{fmt_floor(cfg.get('min_five_hour_remaining'))} "
                        f"周剩≥{fmt_floor(cfg.get('min_weekly_remaining'))}  自动切换={'开' if cfg.get('auto_switch') else '关'}")
             y = 3
@@ -1141,6 +1357,8 @@ def run_tui():
                     safe(y, 0, f"{cursor}{row['label']:<12} {fmt_floor(cfg.get(row['key']))}", attr)
                 elif row["kind"] == "text":
                     safe(y, 0, f"{cursor}{row['label']:<12} {cfg.get(row['key'])!r}", attr)
+                elif row["kind"] in ("info", "autostart", "action"):
+                    safe(y, 0, f"{cursor}{row['label']:<12} {row.get('value','')}", attr)
                 y += 1
             if pending is not None:
                 safe(h - 2, 0, f"确认手动切换到 {account_email(pending['id'], pending.get('name',''))}？ y 确认 · n/Esc 取消", pair(3))
@@ -1165,7 +1383,68 @@ def run_tui():
             i = max(0, min(len(vals) - 1, i + step))
             return vals[i]
 
+        def edit_text_line(y, label, initial):
+            # Prefilled single-line editor: Enter confirms the current buffer
+            # (never blank unless the user actually cleared it), Esc cancels.
+            import unicodedata
+            def dwidth(s):
+                return sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in s)
+            buf = list(initial or "")
+            pos = len(buf)
+            try:
+                stdscr.timeout(-1)
+            except Exception:
+                pass
+            try:
+                while True:
+                    h, w = stdscr.getmaxyx()
+                    safe(y, 0, " " * (w - 1))
+                    txt = "".join(buf)
+                    safe(y, 0, label + txt)
+                    try:
+                        stdscr.move(y, min(w - 1, dwidth(label) + dwidth(txt[:pos])))
+                    except Exception:
+                        pass
+                    stdscr.refresh()
+                    try:
+                        ch = stdscr.get_wch()
+                    except Exception:
+                        break
+                    if ch in (10, 13, "\n", "\r") or ch == curses.KEY_ENTER:
+                        return "".join(buf)
+                    if ch in (27, 3, "\x1b", "\x03"):
+                        return None
+                    if ch in (curses.KEY_BACKSPACE, 127, 8, "\x7f", "\x08", "\b"):
+                        if pos > 0:
+                            del buf[pos - 1]
+                            pos -= 1
+                    elif ch == curses.KEY_DC:
+                        if pos < len(buf):
+                            del buf[pos]
+                    elif ch == curses.KEY_LEFT:
+                        pos = max(0, pos - 1)
+                    elif ch == curses.KEY_RIGHT:
+                        pos = min(len(buf), pos + 1)
+                    elif ch == curses.KEY_HOME:
+                        pos = 0
+                    elif ch == curses.KEY_END:
+                        pos = len(buf)
+                    elif isinstance(ch, str) and len(ch) == 1 and ch.isprintable():
+                        buf.insert(pos, ch)
+                        pos += 1
+            finally:
+                try:
+                    stdscr.timeout(250)
+                except Exception:
+                    pass
+            return None
+
         while True:
+            if update_worker["thread"] is not None and not update_worker["thread"].is_alive():
+                update_worker["thread"].join()
+                update_worker["thread"] = None
+                sys_state["check"] = update_worker["result"] or "检查完成（无结果）"
+                message = sys_state["check"]
             if worker["thread"] is not None and not worker["thread"].is_alive():
                 worker["thread"].join()
                 worker["thread"] = None
@@ -1214,6 +1493,7 @@ def run_tui():
                 sel = max(0, sel - 1)
                 continue
             if ch == ord("r"):
+                refresh_sys_state()
                 if worker["thread"] is not None:
                     message = "额度查询中…（可先修改配置）"
                 else:
@@ -1260,23 +1540,42 @@ def run_tui():
             elif row["kind"] == "text":
                 if ch in (curses.KEY_ENTER, 10, 13, 32):
                     h, w = stdscr.getmaxyx()
-                    label = f"{row['label']}: "
-                    safe(h - 2, 0, label + str(cfg.get(row["key"], "")))
-                    try:
-                        stdscr.move(h - 2, min(w - 1, len(label) + len(str(cfg.get(row["key"], "")))))
-                    except Exception:
-                        pass
-                    curses.echo()
-                    try:
-                        data = stdscr.getstr(h - 2, len(label), max(10, w - len(label) - 2))
-                    finally:
-                        curses.noecho()
-                    try:
-                        text = data.decode("utf-8", "ignore").strip() if isinstance(data, (bytes, bytearray)) else str(data)
-                    except Exception:
-                        text = ""
-                    save_top(row["key"], text)
-                    message = f"{row['label']} 已保存"
+                    new_text = edit_text_line(h - 2, f"{row['label']}: ",
+                                              str(cfg.get(row["key"], "")))
+                    if new_text is None:
+                        message = "已取消编辑"
+                    else:
+                        save_top(row["key"], new_text)
+                        message = f"{row['label']} 已保存"
+            elif row["kind"] == "info":
+                if ch in (curses.KEY_ENTER, 10, 13, 32):
+                    message = f"{row['label']}: {row.get('value','')}"
+            elif row["kind"] == "autostart":
+                if ch in (curses.KEY_ENTER, 10, 13, 32, curses.KEY_LEFT, ord("h"), curses.KEY_RIGHT, ord("l")):
+                    keys = [k for k, _ in AUTOSTART_SCHEMES]
+                    cur_key = sys_state["autostart"][0]
+                    idx = keys.index(cur_key) if cur_key in keys else 0
+                    step = -1 if ch in (curses.KEY_LEFT, ord("h")) else 1
+                    new_key = keys[(idx + step) % len(keys)]
+                    ok, msg = apply_autostart(new_key)
+                    message = msg
+                    refresh_sys_state()
+            elif row["kind"] == "action" and row.get("key") == "check_update":
+                if ch in (curses.KEY_ENTER, 10, 13, 32):
+                    if update_worker["thread"] is not None:
+                        message = "正在检查更新…"
+                    else:
+                        import threading as _th
+                        update_worker["result"] = None
+                        t = _th.Thread(target=_check_update_worker, args=(update_worker,), daemon=True)
+                        update_worker["thread"] = t
+                        t.start()
+                        message = "正在检查更新…"
+            elif row["kind"] == "action" and row.get("key") == "service_toggle":
+                if ch in (curses.KEY_ENTER, 10, 13, 32):
+                    ok, msg = toggle_service()
+                    message = msg
+                    refresh_sys_state()
             draw()
 
     _QUIET_LOG = True  # worker-thread log lines must not corrupt the curses screen
