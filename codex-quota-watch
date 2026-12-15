@@ -1,0 +1,520 @@
+#!/usr/bin/env python3
+"""Codex quota watcher.
+
+Trigger: a registered Herdr Codex session finishes a turn with a usage-limit
+error (rollout event_msg/task_complete error.codex_error_info), corroborated
+by the pane's detection buffer and by CC Switch quota (current account at
+100%). Then: switch to the healthiest official account, restart the Codex
+app-server daemon, and prompt the affected pane(s) with "continue".
+
+If no account has quota left: notify once and poll until one frees up, then
+switch and resume automatically.
+
+Modes: (default) loop forever; --once single cycle; --scan print all quotas;
+--dry-run log intended actions without switching/prompting.
+"""
+import argparse, fcntl, json, os, re, shutil, sqlite3, subprocess, sys, time
+from datetime import datetime
+from pathlib import Path
+
+STATE_DIR = Path.home() / ".local/state/codex-quota-watch"
+STATE_FILE = STATE_DIR / "state.json"
+LOG_FILE = STATE_DIR / "watch.log"
+CC_DB = Path(os.environ.get("CC_SWITCH_DB", Path.home() / ".cc-switch/cc-switch.db"))
+STATE_DB = Path(os.environ.get("CODEX_STATE_DB", Path.home() / ".codex/state_5.sqlite"))
+OAUTH_DB = Path(os.environ.get("CC_SWITCH_OAUTH_JSON", Path.home() / ".cc-switch/codex_oauth_auth.json"))
+# Official provider IDs are discovered from the CC Switch database at
+# runtime; no account-specific IDs are baked into this tool.
+FALLBACK_OFFICIAL = []
+USAGE_CODES = ("usage_limit_exceeded", "subscription_sharing_usage_limit_exceeded",
+               "subscription_sharing_usage_unavailable")
+PANE_MARKERS = ("hit your usage limit", "usage limit exceeded", "usage_limit_exceeded",
+                "rate limit exceeded", "out of credits", "try again at", "limit reached")
+POLL_SEC = 15
+WAIT_POLL_SEC = 120
+QUOTA_PERIODIC_SEC = 300
+TRIGGER_COOLDOWN_SEC = 600
+MAX_SWITCHES_PER_HOUR = 3
+
+DRY_RUN = False
+
+def log(msg):
+    line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}"
+    print(line, flush=True)
+    try:
+        with open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
+
+def notify(title, body, urgency="critical"):
+    exe = shutil.which("notify-send")
+    if not exe:
+        return
+    try:
+        subprocess.run([exe, "-u", urgency, "-a", "codex-quota-watch", title, body],
+                       timeout=10, capture_output=True)
+    except Exception:
+        pass
+
+def run(cmd, timeout=60):
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+
+def load_state():
+    try:
+        return json.loads(STATE_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+def save_state(st):
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = STATE_FILE.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(st, indent=1, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, STATE_FILE)
+
+# ---------------- CC Switch ----------------
+
+def official_providers():
+    try:
+        con = sqlite3.connect(f"file:{CC_DB}?mode=ro", uri=True)
+        rows = con.execute(
+            "SELECT id, name FROM providers WHERE app_type='codex' AND category='official'").fetchall()
+        con.close()
+        if rows:
+            return rows
+    except Exception as e:
+        log(f"WARN official_providers db: {e}")
+    return [(i, i) for i in FALLBACK_OFFICIAL]
+
+def current_provider_id():
+    con = sqlite3.connect(f"file:{CC_DB}?mode=ro", uri=True)
+    row = con.execute(
+        "SELECT id FROM providers WHERE app_type='codex' AND is_current=1").fetchone()
+    con.close()
+    return row[0] if row else None
+
+def cc_quota(provider_id):
+    """Return dict(name, five, seven, resets5, resets7, ok) or None."""
+    try:
+        r = run(["cc-switch", "-a", "codex", "provider", "quota", provider_id, "--json"], timeout=90)
+        d = json.loads(r.stdout)
+    except Exception as e:
+        log(f"WARN quota {provider_id}: {e}")
+        return None
+    if d.get("status") != "ok" or not d.get("available"):
+        return {"id": provider_id, "name": d.get("providerName", provider_id),
+                "ok": False, "five": None, "seven": None, "resets5": None, "resets7": None}
+    tiers = (d.get("result") or {}).get("quota", {}).get("tiers", [])
+    by = {t.get("name"): t for t in tiers}
+    five = by.get("five_hour") or {}
+    seven = by.get("seven_day") or {}
+    return {"id": provider_id, "name": d.get("providerName", provider_id), "ok": True,
+            "five": five.get("utilization"), "seven": seven.get("utilization"),
+            "resets5": five.get("resetsAt"), "resets7": seven.get("resetsAt")}
+
+def usable(q):
+    return bool(q and q.get("ok") and q.get("five") is not None
+                and q["five"] < 100 and (q.get("seven") is None or q["seven"] < 100))
+
+def scan_candidates():
+    cur = current_provider_id()
+    results = []
+    for pid, _name in official_providers():
+        q = cc_quota(pid)
+        if q:
+            q["current"] = (pid == cur)
+            results.append(q)
+    cands = [q for q in results if usable(q) and not q["current"]]
+    cands.sort(key=lambda q: (q["five"], q["seven"] if q["seven"] is not None else 0))
+    return results, cands
+
+# ---------------- Herdr ----------------
+
+def herdr_json(args, timeout=30):
+    r = run(["herdr"] + args, timeout=timeout)
+    return json.loads(r.stdout)
+
+def registered_codex_panes():
+    try:
+        d = herdr_json(["agent", "list"])
+    except Exception as e:
+        log(f"WARN herdr agent list: {e}")
+        return []
+    out = []
+    for a in d.get("result", {}).get("agents", []):
+        sess = a.get("agent_session") or {}
+        if a.get("agent") == "codex" and sess.get("value"):
+            out.append({"pane": a["pane_id"], "session": sess["value"],
+                        "status": a.get("agent_status")})
+    return out
+
+def pane_status(pane):
+    try:
+        return herdr_json(["agent", "get", pane]).get("result", {}).get("agent", {})
+    except Exception:
+        return {}
+
+def pane_marker_hit(pane):
+    try:
+        r = run(["herdr", "pane", "read", pane, "--source", "detection"], timeout=20)
+        text = r.stdout
+        try:
+            parsed = json.loads(text)
+            text = parsed.get("result", {}).get("text", "") if isinstance(parsed, dict) else text
+        except Exception:
+            pass
+    except Exception:
+        return False
+    low = text.lower()
+    return any(m in low for m in PANE_MARKERS)
+
+# ---------------- Rollout events ----------------
+
+def rollout_paths(session_ids):
+    paths = {}
+    try:
+        con = sqlite3.connect(f"file:{STATE_DB}?mode=ro", uri=True)
+        for sid in session_ids:
+            row = con.execute("SELECT rollout_path FROM threads WHERE id=?", (sid,)).fetchone()
+            if row and row[0]:
+                paths[sid] = row[0]
+        con.close()
+    except Exception as e:
+        log(f"WARN threads lookup: {e}")
+    return paths
+
+def scan_rollouts(st, session_ids, from_start=False):
+    """Advance offsets; return set of session ids with new usage-limit completions."""
+    offsets = st.setdefault("rollout_offsets", {})
+    paths = rollout_paths(session_ids)
+    hit = set()
+    for sid in session_ids:
+        path = paths.get(sid)
+        if not path or not os.path.exists(path):
+            continue
+        size = os.path.getsize(path)
+        if sid not in offsets or from_start:
+            offsets[sid] = 0 if from_start else size
+            continue
+        off = offsets[sid]
+        if size < off:
+            off = 0
+        if size == off:
+            continue
+        try:
+            with open(path, "rb") as f:
+                f.seek(off)
+                data = f.read()
+            offsets[sid] = size
+        except OSError as e:
+            log(f"WARN rollout read {sid[:8]}: {e}")
+            continue
+        for raw in data.splitlines():
+            if b"codex_error_info" not in raw:
+                continue
+            try:
+                obj = json.loads(raw)
+            except Exception:
+                continue
+            if obj.get("type") != "event_msg":
+                continue
+            payload = obj.get("payload") or {}
+            if payload.get("type") != "task_complete":
+                continue
+            code = ((payload.get("error") or {}).get("codex_error_info") or "")
+            if code in USAGE_CODES or ("usage" in code and "limit" in code):
+                hit.add(sid)
+                log(f"EVENT usage-limit completion session={sid} code={code}")
+    return hit
+
+# ---------------- Actions ----------------
+
+def switch_and_resume(candidate, pane_ids, st):
+    now = time.time()
+    recent = [t for t in st.get("switch_times", []) if now - t < 3600]
+    st["switch_times"] = recent
+    if len(recent) >= MAX_SWITCHES_PER_HOUR:
+        log("GUARD too many switches in last hour; pausing")
+        notify("Codex 切号暂停", "一小时内切号次数过多，已暂停自动切换，请人工检查。")
+        return False
+    log(f"ACTION switch -> {candidate['name']} ({candidate['id']}) five={candidate['five']} seven={candidate['seven']}")
+    if DRY_RUN:
+        log(f"DRY-RUN would prompt continue to panes: {pane_ids}")
+        return True
+    r = run(["cc-switch", "-a", "codex", "provider", "switch", candidate["id"]], timeout=120)
+    if r.returncode != 0:
+        log(f"ERROR switch failed rc={r.returncode} out={r.stdout[:200]} err={r.stderr[:200]}")
+        return False
+    recent.append(now)
+    st["switch_times"] = recent
+    log("ACTION daemon restart")
+    try:
+        r = run(["codex", "app-server", "daemon", "restart"], timeout=300)
+        log(f"daemon restart rc={r.returncode} tail={r.stdout.strip()[-200:]}")
+    except Exception as e:
+        log(f"WARN daemon restart: {e}")
+    for _ in range(10):
+        try:
+            v = run(["codex", "app-server", "daemon", "version"], timeout=30)
+            if '"running"' in v.stdout:
+                break
+        except Exception:
+            pass
+        time.sleep(5)
+    for pane in pane_ids:
+        # Pane may transiently report "working" right after daemon restart;
+        # wait for it to settle (the usage-limit dialog also needs dismissing).
+        status = None
+        for _ in range(18):
+            status = pane_status(pane).get("agent_status")
+            if status in ("idle", "done", "blocked"):
+                break
+            time.sleep(5)
+        try:
+            r = run(["herdr", "pane", "read", pane, "--source", "visible"], timeout=20)
+            vis = r.stdout
+            try:
+                vis = json.loads(vis).get("result", {}).get("text", vis)
+            except Exception:
+                pass
+            if "Request a limit increase" in vis or "Usage limit reached" in vis:
+                log(f"ACTION dismiss limit dialog pane={pane} (n + enter = No)")
+                run(["herdr", "agent", "send-keys", pane, "n"], timeout=20)
+                time.sleep(2)
+                run(["herdr", "agent", "send-keys", pane, "enter"], timeout=20)
+                time.sleep(3)
+                status = pane_status(pane).get("agent_status")
+        except Exception as e:
+            log(f"WARN dialog dismiss pane={pane}: {e}")
+        if status not in ("idle", "done", None):
+            log(f"SKIP continue pane={pane} status={status}")
+            continue
+        log(f"ACTION continue -> pane={pane}")
+        try:
+            r = run(["herdr", "agent", "prompt", pane, "continue", "--wait", "--timeout", "300000"],
+                    timeout=330)
+            log(f"continue pane={pane} rc={r.returncode}")
+        except Exception as e:
+            log(f"WARN continue pane={pane}: {e}")
+    return True
+
+def handle_exhausted(st, affected):
+    """affected: dict pane_id -> session_id"""
+    pane_ids = sorted(affected.keys())
+    results, cands = scan_candidates()
+    for q in results:
+        log(f"scan {q['name']} ok={q['ok']} five={q['five']} seven={q['seven']} cur={q['current']}")
+    if cands:
+        if st.get("waiting"):
+            notify("Codex 额度已恢复", f"已找到可用账号 {cands[0]['name']}，正在切换并恢复会话。", "normal")
+        st["waiting"] = None
+        save_state(st)
+        return switch_and_resume(cands[0], pane_ids, st)
+    earliest = None
+    for q in results:
+        if q.get("resets5"):
+            earliest = q["resets5"] if earliest is None else min(earliest, q["resets5"])
+    if not st.get("waiting"):
+        st["waiting"] = {"since": time.time(), "panes": pane_ids,
+                         "sessions": affected, "earliest_reset": earliest}
+        save_state(st)
+        log(f"WAITING no usable account; earliest_reset={earliest}; panes={pane_ids}")
+        notify("Codex 所有账号额度用尽",
+               f"没有可切换的账号，最早恢复时间 {earliest}。有额度恢复后将自动切换并继续会话。")
+    else:
+        st["waiting"]["panes"] = pane_ids
+        st["waiting"]["sessions"] = affected
+        st["waiting"]["earliest_reset"] = earliest
+        save_state(st)
+    return False
+
+# ---------------- Status display ----------------
+
+def account_email(provider_id, provider_name):
+    m = re.search(r"\(([^)]+@[^)]+)\)", provider_name or "")
+    if m:
+        return m.group(1)
+    try:
+        con = sqlite3.connect(f"file:{CC_DB}?mode=ro", uri=True)
+        row = con.execute("SELECT meta FROM providers WHERE id=? AND app_type='codex'",
+                          (provider_id,)).fetchone()
+        con.close()
+        if row and row[0]:
+            meta = json.loads(row[0])
+            acct = (meta.get("authBinding") or {}).get("accountId")
+            if acct and OAUTH_DB.exists():
+                oauth = json.loads(OAUTH_DB.read_text(encoding="utf-8"))
+                email = ((oauth.get("accounts") or {}).get(acct) or {}).get("email")
+                if email:
+                    return email
+    except Exception:
+        pass
+    return provider_name or provider_id
+
+def fmt_reset(iso):
+    if not iso:
+        return "?"
+    try:
+        dt = datetime.fromisoformat(str(iso).replace("Z", "+00:00"))
+        local = dt.astimezone()
+        secs = int((local - datetime.now().astimezone()).total_seconds())
+        if secs <= 0:
+            rel = "已过去"
+        elif secs < 3600:
+            rel = f"+{secs // 60}m"
+        elif secs < 86400:
+            rel = f"+{secs // 3600}h{(secs % 3600) // 60:02d}m"
+        else:
+            rel = f"+{secs // 86400}d{(secs % 86400) // 3600}h"
+        return local.strftime("%m-%d %H:%M") + f" ({rel})"
+    except Exception:
+        return str(iso)
+
+def bar(pct):
+    if pct is None:
+        return "?" * 10
+    filled = max(0, min(10, int(round(pct / 10))))
+    return "█" * filled + "░" * (10 - filled)
+
+def print_status(json_only=False):
+    results, cands = scan_candidates()
+    if json_only:
+        print(json.dumps({"results": results, "candidates": [c["id"] for c in cands]},
+                         indent=1, ensure_ascii=False))
+        return
+    print(f"CC Switch 官方账号额度 · {time.strftime('%m-%d %H:%M:%S')}")
+    print(f"{'':3} {'账号':38} {'5h':14} {'5h 重置':18} {'7d':14} {'7d 重置':18} 状态")
+    for q in results:
+        mark = "▶" if q.get("current") else " "
+        email = account_email(q["id"], q.get("name", ""))
+        if q.get("ok"):
+            five = f"{bar(q['five'])} {q['five']:.0f}%"
+            seven = f"{bar(q['seven'])} {q['seven']:.0f}%" if q.get("seven") is not None else "-"
+            state = "可用" if usable(q) else "已满"
+            print(f"{mark:3} {email:38} {five:14} {fmt_reset(q.get('resets5')):18} "
+                  f"{seven:14} {fmt_reset(q.get('resets7')):18} {state}")
+        else:
+            print(f"{mark:3} {email:38} {'-':14} {'':18} {'-':14} {'':18} 不可用(登录失效/无数据)")
+    if cands:
+        print(f"最佳可切换: {account_email(cands[0]['id'], cands[0].get('name',''))}"
+              f" (5h {cands[0]['five']:.0f}%, 7d {cands[0]['seven']:.0f}%)")
+    else:
+        print("最佳可切换: 无（所有官方账号额度已满或不可用）")
+
+def status_watch():
+    try:
+        while True:
+            print("\033[2J\033[H", end="")
+            print_status()
+            print("\n每 30 秒刷新 · Ctrl-C 退出")
+            time.sleep(30)
+    except KeyboardInterrupt:
+        pass
+
+# ---------------- Main loop ----------------
+
+def cycle(st, from_start=False):
+    panes = registered_codex_panes()
+    by_session = {p["session"]: p for p in panes}
+    hit_sessions = scan_rollouts(st, [p["session"] for p in panes], from_start=from_start)
+    affected = {}
+    now = time.time()
+    cooldowns = st.setdefault("trigger_cooldown", {})
+    for sid in hit_sessions:
+        p = by_session.get(sid)
+        if p:
+            affected[p["pane"]] = sid
+    for p in panes:
+        if p["pane"] in affected:
+            continue
+        if now - cooldowns.get(p["pane"], 0) < TRIGGER_COOLDOWN_SEC:
+            continue
+        if p.get("status") in ("idle", "done") and pane_marker_hit(p["pane"]):
+            log(f"EVENT pane marker pane={p['pane']} session={p['session']}")
+            affected[p["pane"]] = p["session"]
+    if affected:
+        for pane in affected:
+            cooldowns[pane] = now
+        cur = current_provider_id()
+        q = cc_quota(cur) if cur else None
+        log(f"trigger affected={affected} current={cur} quota={q}")
+        confirmed = bool(q and q.get("ok") and ((q.get("five") or 0) >= 100 or (q.get("seven") or 0) >= 100))
+        save_state(st)
+        if not confirmed:
+            log("IGNORE trigger: current account quota not exhausted (false marker)")
+            return
+        handle_exhausted(st, affected)
+        save_state(st)
+        return
+    waiting = st.get("waiting")
+    if waiting:
+        last = st.get("last_wait_scan", 0)
+        if now - last >= WAIT_POLL_SEC:
+            st["last_wait_scan"] = now
+            save_state(st)
+            panes_now = {p["pane"]: p["session"] for p in panes}
+            aff = {pane: sess for pane, sess in waiting.get("sessions", {}).items()
+                   if pane in panes_now}
+            if aff:
+                log(f"WAITING recheck panes={sorted(aff.keys())}")
+                handle_exhausted(st, aff)
+                save_state(st)
+    if now - st.get("last_periodic_quota", 0) >= QUOTA_PERIODIC_SEC:
+        st["last_periodic_quota"] = now
+        save_state(st)
+        cur = current_provider_id()
+        q = cc_quota(cur) if cur else None
+        if q and q.get("ok") and ((q.get("five") or 0) >= 100 or (q.get("seven") or 0) >= 100):
+            last_warn = st.get("last_quota_warn", 0)
+            if now - last_warn > 6 * 3600:
+                st["last_quota_warn"] = now
+                save_state(st)
+                log(f"WARN current account quota exhausted but no limit event seen: {q}")
+                notify("Codex 当前账号额度已满",
+                       "当前账号 5h/周额度已用尽，未检测到耗尽事件。请检查 session 后手动继续。", "normal")
+
+def main():
+    global DRY_RUN
+    if len(sys.argv) > 1 and sys.argv[1] == "status":
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        rest = sys.argv[2:]
+        if "--watch" in rest:
+            status_watch()
+        elif "--json" in rest:
+            print_status(json_only=True)
+        else:
+            print_status()
+        return 0
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--once", action="store_true")
+    ap.add_argument("--scan", action="store_true")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--from-start", action="store_true")
+    args = ap.parse_args()
+    DRY_RUN = args.dry_run or os.environ.get("CODEX_WATCH_DRYRUN") == "1"
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    lock_f = open(STATE_DIR / "watch.lock", "w")
+    try:
+        fcntl.flock(lock_f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print("another instance is running", file=sys.stderr)
+        return 2
+    if args.scan:
+        results, cands = scan_candidates()
+        print(json.dumps({"results": results, "candidates": [c["id"] for c in cands]}, indent=1, ensure_ascii=False))
+        return 0
+    st = load_state()
+    log(f"start once={args.once} dry_run={DRY_RUN} waiting={bool(st.get('waiting'))}")
+    while True:
+        try:
+            cycle(st, from_start=args.from_start)
+            save_state(st)
+        except Exception as e:
+            log(f"ERROR cycle: {type(e).__name__}: {e}")
+        if args.once:
+            break
+        time.sleep(POLL_SEC)
+    return 0
+
+if __name__ == "__main__":
+    sys.exit(main())
