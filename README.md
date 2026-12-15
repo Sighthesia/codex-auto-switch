@@ -306,6 +306,13 @@ the configured daemon restart.
 
 ## Limitations
 
+- Every account switch restarts the app-server daemon. TUIs that were idle
+  at restart time cache the previous daemon socket path and their
+  auto-reconnect times out forever (the long-lived pid-update-loop still
+  accepts on the stale path). The watcher now unlinks stale-generation
+  sockets after each restart and sends Ctrl+R to panes showing the
+  reconnect-failed banner, so they rediscover the current socket with
+  drafts intact; busy TUIs recover on their own.
 - Best-effort detection: events are read from rollout files written by your
   local Codex; if a session never wrote a completion record, the pane-marker
   and quota-confirm paths still apply.

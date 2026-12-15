@@ -259,6 +259,11 @@ Codex 给每个新会话打上创建者账号标签，原生续聊列表只显�
 
 ## 局限
 
+- 每次切号都会重启 app-server daemon。重启时正空闲的 TUI 会缓存旧一代 socket
+  路径，其自动重连连到仍在旧路径监听的 pid-update-loop 上而永远超时（Ctrl+R
+  也一样）。watcher 现在在每次重启后清理旧代 socket，并对显示重连失败的 pane
+  自动按 Ctrl+R，TUI 随即改走 symlink 重新发现当前 socket，草稿保留；正在忙的
+  TUI 则能自行恢复。
 - 尽力而为检测：事件读取本地 Codex 写的 rollout 文件；若 session 从未写出完成记录，
   仍有 pane 标记与额度确认路径兜底。
 - 设计面向 CC Switch **直连（direct）模式**。Routing/聚合模式的请求路径不同，与本看门狗
