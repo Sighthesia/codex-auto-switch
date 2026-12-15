@@ -40,6 +40,9 @@ supporting feature so you can see why a switch happened (and to whom).
   aggregate-view gap.)
 - **Guards** — single-instance lock, per-pane trigger cooldown, max
   3 switches/hour, dry-run mode.
+- **On-demand** — by default the watcher is not resident at login: a
+  minutely timer starts it when Codex launches, and it exits once no Codex
+  client has been seen for a grace period.
 - **Configurable** — account pool enable/disable and pinning, per-account
   quota floors, candidate selection strategy, custom resume prompt,
   daemon-restart and notification toggles. Config hot-reloads each cycle;
@@ -74,7 +77,7 @@ pane shows usage-limit dialog ────────────────�
 ```bash
 git clone https://github.com/Sighthesia/codex-auto-switch.git
 cd codex-auto-switch
-./install.sh        # copies the script + systemd user unit, enables the service
+./install.sh        # installs script + units, enables the on-demand timer
 ```
 
 Or run it without installing: `./codex-auto-switch status`
@@ -93,8 +96,9 @@ codex-auto-switch switch <account>         # manual activate now (+daemon restar
 codex-auto-switch config show       # effective configuration
 codex-auto-switch config set <key> <value>
 codex-auto-switch tui               # interactive TUI: accounts + policy on one screen
+codex-auto-switch                   # bare: TUI in a terminal, watch loop otherwise
+codex-auto-switch watch             # watch loop (what the systemd service runs)
 codex-auto-switch --once --dry-run  # single detection cycle, no actions taken
-codex-auto-switch                   # watch loop (normally run by systemd)
 ```
 
 Manage the service:
@@ -106,6 +110,21 @@ systemctl --user disable --now codex-auto-switch   # stop
 ```
 
 State and logs live in `~/.local/state/codex-auto-switch/`.
+
+### On-demand startup (default)
+
+`install.sh` does **not** enable the watch service at login. Instead:
+
+1. `codex-auto-switch.timer` fires every minute and runs `--ensure`.
+2. `--ensure` starts `codex-auto-switch.service` only if a Codex client
+   process (or a Herdr-registered Codex pane) is present.
+3. The watcher exits itself (`exit_when_idle`, default on in the installed
+   config) after `idle_grace_sec` (default 300s) with no Codex client.
+
+So the watcher exists only while you actually use Codex — no always-on
+daemon, nothing to start by hand. Prefer always-on instead?
+`systemctl --user enable --now codex-auto-switch.service` and set
+`"exit_when_idle": false`.
 
 ### Herdr pane registration
 
@@ -142,6 +161,8 @@ prefix), account email, or provider name.
 | `min_weekly_remaining` | `null` (off) | Candidates need at least this % of the 7-day quota remaining (0–100); `null` = no floor. |
 | `max_switches_per_hour` | `3` | Anti-flap guard. |
 | `poll_sec` / `wait_poll_sec` / `trigger_cooldown_sec` / `quota_periodic_sec` | 15 / 120 / 600 / 300 | Detection loop, no-account recheck, per-pane trigger cooldown, periodic quota warning. |
+| `exit_when_idle` | `false` in code, `true` in the installed default config | Exit the watch loop when no Codex client is present (paired with the timer for on-demand startup). |
+| `idle_grace_sec` | `300` | How long to stay alive after the last Codex client disappears. |
 | `accounts.<id-or-email>` | — | Per-account overrides: `enabled` (false = never an auto-switch candidate; manual `switch` still allowed), `priority`, `min_five_hour_remaining`, `min_weekly_remaining` (explicit `null` = no floor for that account, overriding the global). |
 
 Example:

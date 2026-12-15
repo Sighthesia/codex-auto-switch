@@ -11,7 +11,9 @@ If no account has quota left: notify once and poll until one frees up, then
 switch and resume automatically.
 
 Modes: (default) loop forever; --once single cycle; --scan print all quotas;
---dry-run log intended actions without switching/prompting. Subcommands:
+--dry-run log intended actions without switching/prompting. Bare command in
+an interactive terminal opens the TUI; non-TTY (e.g. systemd) runs the watch
+loop. The explicit `watch` subcommand always runs the loop. Subcommands:
 status, tui, config, pool, switch. See README "Configuration".
 """
 import argparse, fcntl, json, os, re, shutil, sqlite3, subprocess, sys, time
@@ -51,6 +53,8 @@ DEFAULT_CONFIG = {
     "wait_poll_sec": 120,
     "trigger_cooldown_sec": 600,
     "quota_periodic_sec": 300,
+    "exit_when_idle": False,
+    "idle_grace_sec": 300,
     "accounts": {},
 }
 # Fallback aliases (config values always take precedence).
@@ -58,12 +62,12 @@ POLL_SEC = DEFAULT_CONFIG["poll_sec"]
 WAIT_POLL_SEC = DEFAULT_CONFIG["wait_poll_sec"]
 TRIGGER_COOLDOWN_SEC = DEFAULT_CONFIG["trigger_cooldown_sec"]
 QUOTA_PERIODIC_SEC = DEFAULT_CONFIG["quota_periodic_sec"]
-BOOL_KEYS = ("auto_switch", "auto_continue", "restart_daemon", "notify")
+BOOL_KEYS = ("auto_switch", "auto_continue", "restart_daemon", "notify", "exit_when_idle")
 INT_RANGES = {
     "min_five_hour_remaining": (0, 100), "min_weekly_remaining": (0, 100),
     "max_switches_per_hour": (0, 100), "poll_sec": (5, 3600),
     "wait_poll_sec": (30, 86400), "trigger_cooldown_sec": (0, 86400),
-    "quota_periodic_sec": (30, 86400),
+    "quota_periodic_sec": (30, 86400), "idle_grace_sec": (0, 86400),
 }
 STR_KEYS = ("continue_prompt", "pinned_account")
 
@@ -800,8 +804,30 @@ def cmd_config(args):
 
 # ---------------- TUI ----------------
 
+def codex_client_present():
+    """True if any interactive/exec Codex client process is running (/proc scan)."""
+    try:
+        pids = [p for p in os.listdir("/proc") if p.isdigit()]
+    except OSError:
+        return False
+    for pid in pids:
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                raw = f.read()
+        except OSError:
+            continue
+        if not raw:
+            continue
+        args = [a.decode("utf-8", "ignore") for a in raw.split(b"\0") if a]
+        if not args or os.path.basename(args[0]) not in ("codex", "codex.exe"):
+            continue
+        if "app-server" in args or "--managed-daemon" in args:
+            continue
+        return True
+    return False
+
 def run_tui():
-    if not sys.stdout.isatty():
+    if not sys.stdout.isatty() or not sys.stdin.isatty():
         print("tui 需要交互终端；非交互环境请用 `codex-auto-switch status` 查看额度。", file=sys.stderr)
         return 2
     import curses
@@ -1078,10 +1104,10 @@ def cycle(st, cfg, from_start=False):
         save_state(st)
         if not confirmed:
             log("IGNORE trigger: current account quota not exhausted (false marker)")
-            return
+            return bool(panes)
         handle_exhausted(st, affected, cfg)
         save_state(st)
-        return
+        return bool(panes)
     waiting = st.get("waiting")
     if waiting:
         last = st.get("last_wait_scan", 0)
@@ -1108,6 +1134,7 @@ def cycle(st, cfg, from_start=False):
                 log(f"WARN current account quota exhausted but no limit event seen: {q}")
                 notify("Codex 当前账号额度已满",
                        "当前账号 5h/周额度已用尽，未检测到耗尽事件。请检查 session 后手动继续。", "normal")
+    return bool(panes)
 
 def main():
     global DRY_RUN, CFG
@@ -1131,14 +1158,32 @@ def main():
         return cmd_config(argv[1:])
     if argv and argv[0] == "tui":
         return run_tui()
+    if not argv and sys.stdin.isatty() and sys.stdout.isatty():
+        return run_tui()
+    watch_argv = argv[1:] if argv and argv[0] == "watch" else argv
     ap = argparse.ArgumentParser()
     ap.add_argument("--once", action="store_true")
     ap.add_argument("--scan", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--from-start", action="store_true")
-    args = ap.parse_args()
+    ap.add_argument("--ensure", action="store_true",
+                    help="oneshot: start the service if Codex clients are running (for timer-triggered on-demand startup)")
+    args = ap.parse_args(watch_argv)
     DRY_RUN = args.dry_run or os.environ.get("CODEX_WATCH_DRYRUN") == "1"
     STATE_DIR.mkdir(parents=True, exist_ok=True)
+    if args.ensure:
+        present = codex_client_present()
+        if not present and shutil.which("herdr"):
+            try:
+                present = bool(registered_codex_panes())
+            except Exception:
+                present = False
+        if present:
+            r = run(["systemctl", "--user", "start", "codex-auto-switch.service"], timeout=60)
+            log(f"ensure: codex present, service start rc={r.returncode}")
+        else:
+            log("ensure: no codex clients, not starting service")
+        return 0
     lock_f = open(STATE_DIR / "watch.lock", "w")
     try:
         fcntl.flock(lock_f, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1155,15 +1200,27 @@ def main():
     log(f"start once={args.once} dry_run={DRY_RUN} waiting={bool(st.get('waiting'))} "
         f"auto_switch={CFG.get('auto_switch')} selection={CFG.get('selection')} "
         f"continue_prompt={CFG.get('continue_prompt')!r}")
+    idle_since = None
     while True:
+        present = True
         try:
             CFG = load_config()  # hot-reload: config edits apply next cycle
-            cycle(st, CFG, from_start=args.from_start)
+            present = cycle(st, CFG, from_start=args.from_start) or codex_client_present()
             save_state(st)
         except Exception as e:
             log(f"ERROR cycle: {type(e).__name__}: {e}")
+            present = True  # never idle-exit on error
         if args.once:
             break
+        if CFG.get("exit_when_idle"):
+            if present:
+                idle_since = None
+            else:
+                idle_since = idle_since or time.time()
+                if time.time() - idle_since >= int(CFG.get("idle_grace_sec", 300)):
+                    log("idle: no Codex clients for grace period, exiting (timer/ensure will restart on next Codex launch)")
+                    save_state(st)
+                    return 0
         time.sleep(max(5, int(CFG.get("poll_sec", POLL_SEC))))
     return 0
 

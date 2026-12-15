@@ -2,10 +2,20 @@
 set -eu
 cd "$(dirname "$0")"
 install -m 0755 codex-auto-switch "$HOME/.local/bin/codex-auto-switch"
-mkdir -p "$HOME/.config/systemd/user"
+mkdir -p "$HOME/.config/systemd/user" "$HOME/.config/codex-auto-switch"
 install -m 0644 codex-auto-switch.service "$HOME/.config/systemd/user/codex-auto-switch.service"
+install -m 0644 codex-auto-switch.timer "$HOME/.config/systemd/user/codex-auto-switch.timer"
+install -m 0644 codex-auto-switch-ensure.service "$HOME/.config/systemd/user/codex-auto-switch-ensure.service"
+# On-demand by default: the watcher exits when no Codex client is running,
+# and the minutely timer starts it again when Codex launches. The watch
+# service itself is NOT enabled at login.
+if [ ! -f "$HOME/.config/codex-auto-switch/config.json" ]; then
+  printf '{\n "exit_when_idle": true\n}\n' > "$HOME/.config/codex-auto-switch/config.json"
+fi
 systemctl --user daemon-reload
-systemctl --user enable --now codex-auto-switch.service
-echo "codex-auto-switch installed and started."
-echo "Check quota overview with: codex-auto-switch status"
-echo "Logs: journalctl --user -u codex-auto-switch -f"
+systemctl --user enable --now codex-auto-switch.timer
+echo "codex-auto-switch installed (on-demand)."
+echo "It starts automatically within a minute of launching Codex, and exits when Codex is closed."
+echo "Quota overview / TUI:  codex-auto-switch status   |   codex-auto-switch tui"
+echo "Always-on instead:     systemctl --user enable --now codex-auto-switch.service"
+echo "Logs:                  journalctl --user -u codex-auto-switch -f"

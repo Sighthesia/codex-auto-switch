@@ -4,7 +4,7 @@ After=default.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/python3 %h/.local/bin/codex-auto-switch
+ExecStart=/usr/bin/python3 %h/.local/bin/codex-auto-switch watch
 Restart=on-failure
 RestartSec=10
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin

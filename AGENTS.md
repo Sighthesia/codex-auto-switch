@@ -7,8 +7,13 @@ usage limit, restart the Codex app-server daemon, and resume Herdr panes.
 
 - `codex-auto-switch` — single-file Python 3 program (stdlib only):
   watch loop, `status` quota view, `config`/`pool`/`switch` commands.
-- `codex-auto-switch.service` — systemd user unit (`%h/.local/bin/...`).
-- `install.sh` — installs both and enables the service.
+- `codex-auto-switch.service` — systemd user unit (`%h/.local/bin/...`,
+  runs `watch`). Bare command on a TTY opens the TUI; non-TTY runs the loop.
+- `codex-auto-switch.timer` + `-ensure.service` — on-demand startup: the
+  timer runs `--ensure` minutely, which starts the service only while a
+  Codex client exists; the watcher exits when idle (`exit_when_idle`).
+- `install.sh` — installs everything, enables the timer (not the service),
+  and seeds `exit_when_idle: true` config if absent.
 
 ## Invariants
 

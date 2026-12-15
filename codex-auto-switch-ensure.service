@@ -1,0 +1,7 @@
+[Unit]
+Description=Ensure codex-auto-switch service runs while Codex is active
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/.local/bin/codex-auto-switch --ensure
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin

@@ -1,0 +1,10 @@
+[Unit]
+Description=Start codex-auto-switch when Codex is running (on-demand)
+
+[Timer]
+OnCalendar=minutely
+Unit=codex-auto-switch-ensure.service
+Persistent=true
+
+[Install]
+WantedBy=timers.target
