@@ -273,6 +273,8 @@ _STR = {
         "st_disabled": "停用(不自动切)", "st_full": "已满/低于门槛",
         "st_unavail": "不可用(登录失效/无数据)", "st_loading": "查询中…",
         "st_unavail_expired": "不可用(登录失效)", "st_unavail_nodata": "不可用(无数据)",
+        "reason_five_full": "5h已满", "reason_seven_full": "周已满", "reason_both_full": "5h·周已满",
+        "reason_five_floor": "5h低于门槛", "reason_seven_floor": "周低于门槛", "reason_both_floor": "5h·周低于门槛",
         "best_line": "最佳可切换: {email} (5h {five:.0f}%, 7d {seven:.0f}%)",
         "best_none": "最佳可切换: 无（所有官方账号额度已满、低于门槛、停用或不可用）",
         "watch_footer": "每 30 秒刷新 · Ctrl-C 退出",
@@ -323,6 +325,8 @@ _STR = {
         "st_disabled": "Disabled (not auto)", "st_full": "Full/below floor",
         "st_unavail": "Unavailable (login expired/no data)", "st_loading": "Loading…",
         "st_unavail_expired": "Unavailable (login expired)", "st_unavail_nodata": "Unavailable (no data)",
+        "reason_five_full": "5h full", "reason_seven_full": "Weekly full", "reason_both_full": "Both full",
+        "reason_five_floor": "5h<floor", "reason_seven_floor": "Weekly<floor", "reason_both_floor": "Both<floor",
         "best_line": "Best candidate: {email} (5h {five:.0f}%, 7d {seven:.0f}%)",
         "best_none": "Best candidate: none (all official accounts full, below floor, disabled, or unavailable)",
         "watch_footer": "Refreshes every 30s · Ctrl-C to exit",
@@ -1236,6 +1240,28 @@ def _unavail_label(q, cfg):
         return s("st_unavail_expired", cfg)
     return s("st_unavail_nodata", cfg)
 
+def _ineligible_reason(q, cfg):
+    """Specific reason an otherwise-usable account is not a candidate."""
+    five, seven = q.get("five"), q.get("seven")
+    five_full = five is not None and five >= 100
+    seven_full = seven is not None and seven >= 100
+    if five_full and seven_full:
+        return s("reason_both_full", cfg)
+    if five_full:
+        return s("reason_five_full", cfg)
+    if seven_full:
+        return s("reason_seven_full", cfg)
+    five_min, seven_min = effective_thresholds(q, cfg)
+    f_fail = five_min is not None and five is not None and (100 - five) < five_min
+    s_fail = seven_min is not None and seven is not None and (100 - seven) < seven_min
+    if f_fail and s_fail:
+        return s("reason_both_floor", cfg)
+    if f_fail:
+        return s("reason_five_floor", cfg)
+    if s_fail:
+        return s("reason_seven_floor", cfg)
+    return s("st_full", cfg)
+
 def fmt_reset(iso):
     if not iso:
         return "?"
@@ -1315,7 +1341,7 @@ def print_status(cfg, json_only=False):
         prompt=repr(cfg.get('continue_prompt'))))
     print(f"{'':3} {s('col_account',cfg):38} {'5h':14} {s('col_reset5',cfg):18} {'7d':14} {s('col_reset7',cfg):18} {s('col_status',cfg)}")
     for q in results:
-        mark = "▶" if q.get("current") else " "
+        mark = "✕" if not q.get("ok") else ("▶" if q.get("current") else " ")
         email = account_email(q["id"], q.get("name", ""))
         acfg = account_cfg_for(q, cfg)
         disabled = not acfg.get("enabled", True)
@@ -1331,7 +1357,7 @@ def print_status(cfg, json_only=False):
                 if cfg.get("pinned_account") and matches_selector(q, cfg.get("pinned_account")):
                     state = s("st_pinned", cfg)
             else:
-                state = s("st_full", cfg)
+                state = _ineligible_reason(q, cfg)
             print(f"{mark:3} {email:38} {five:14} {fmt_reset(q.get('resets5')):18} "
                   f"{seven:14} {fmt_reset(q.get('resets7')):18} {state}")
         else:
@@ -1960,7 +1986,7 @@ def run_tui():
                 if cfg_now.get("pinned_account") and matches_selector(q, cfg_now.get("pinned_account")):
                     return s("st_pinned", cfg_now), pair(1)
                 return s("st_usable", cfg_now), pair(1)
-            return s("st_full", cfg_now), pair(2)
+            return _ineligible_reason(q, cfg_now), pair(2)
 
         def draw():
             nonlocal cfg
@@ -2018,18 +2044,24 @@ def run_tui():
                     prio = acfg.get("priority", 0)
                     state, sattr = account_state(q, cfg, cand_ids, cur)
                     email = account_email(q["id"], q.get("name", ""))
-                    marker = "●" if q["id"] == cur else ("○" if en else "·")
+                    if not q.get("ok") and not q.get("_loading"):
+                        marker = "✕"
+                    elif q["id"] == cur:
+                        marker = "●"
+                    elif en:
+                        marker = "○"
+                    else:
+                        marker = "·"
                     left = f"{cursor}{marker} {pad_disp(trunc_disp(email, 30), 30)}"
-                    mid = f"{pad_disp(state, 12)} p{prio:<2}"
+                    mid = f"{pad_disp(state, 14)} p{prio:<2}"
                     if q.get("ok"):
                         five_s = f"5h {bar(q['five'])} {q['five']:3.0f}% {short_reset(q.get('resets5'), cfg)}"
                         line = f"{left} {mid} {five_s}"
                         if wide and q.get("seven") is not None:
                             line += f"  7d {bar(q['seven'])} {q['seven']:3.0f}% {short_reset(q.get('resets7'), cfg, date_only=True)}"
-                    elif q.get("_loading"):
-                        line = f"{left} {mid} {s('loading_hint', cfg)}"
                     else:
-                        line = f"{left} {mid} {_unavail_label(q, cfg)}"
+                        # Loading/unavailable state already shown once in `mid`.
+                        line = f"{left} {mid}"
                     safe(y, 0, line, attr if si == sel else sattr)
                 elif row["kind"] == "enum":
                     v = cfg.get(row["key"])
