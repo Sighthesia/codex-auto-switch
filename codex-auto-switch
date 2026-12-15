@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Codex quota watcher.
+"""Codex auto-switch: switch ChatGPT accounts on usage-limit events.
 
 Trigger: a registered Herdr Codex session finishes a turn with a usage-limit
 error (rollout event_msg/task_complete error.codex_error_info), corroborated
@@ -17,7 +17,7 @@ import argparse, fcntl, json, os, re, shutil, sqlite3, subprocess, sys, time
 from datetime import datetime
 from pathlib import Path
 
-STATE_DIR = Path.home() / ".local/state/codex-quota-watch"
+STATE_DIR = Path.home() / ".local/state/codex-auto-switch"
 STATE_FILE = STATE_DIR / "state.json"
 LOG_FILE = STATE_DIR / "watch.log"
 CC_DB = Path(os.environ.get("CC_SWITCH_DB", Path.home() / ".cc-switch/cc-switch.db"))
@@ -52,7 +52,7 @@ def notify(title, body, urgency="critical"):
     if not exe:
         return
     try:
-        subprocess.run([exe, "-u", urgency, "-a", "codex-quota-watch", title, body],
+        subprocess.run([exe, "-u", urgency, "-a", "codex-auto-switch", title, body],
                        timeout=10, capture_output=True)
     except Exception:
         pass

@@ -1,9 +1,12 @@
-# codex-quota-watch
+# codex-auto-switch
 
 Automatically switch Codex (ChatGPT OAuth) accounts in [CC Switch](https://github.com/farion1231/cc-switch)
 when the current account hits its usage limit, restart the Codex app-server
 daemon, and resume the interrupted session(s) — including the case where no
 account has quota left yet.
+
+**Auto-switching is the point.** The all-accounts quota view (`status`) is a
+supporting feature so you can see why a switch happened (and to whom).
 
 > Why a separate tool? CC Switch has no native way to rotate official
 > ChatGPT accounts: official accounts do not join the failover queue
@@ -30,7 +33,7 @@ account has quota left yet.
 - **No-account waiting** — if every account is exhausted, it notifies once
   (desktop notification) and re-checks every 2 minutes; as soon as any
   account's quota frees up it switches and resumes automatically.
-- **Quota overview** — `codex-quota-watch status` prints every official
+- **Quota overview** — `codex-auto-switch status` prints every official
   account's 5-hour and 7-day utilization with reset times (local time +
   countdown). `--watch` refreshes it in place; `--json` is machine-readable.
   (The CC Switch CLI only offers per-provider quota queries; this fills the
@@ -64,32 +67,32 @@ pane shows usage-limit dialog ────────────────�
 ## Install
 
 ```bash
-git clone https://github.com/Sighthesia/codex-quota-watch.git
-cd codex-quota-watch
+git clone https://github.com/Sighthesia/codex-auto-switch.git
+cd codex-auto-switch
 ./install.sh        # copies the script + systemd user unit, enables the service
 ```
 
-Or run it without installing: `./codex-quota-watch status`
+Or run it without installing: `./codex-auto-switch status`
 
 ## Usage
 
 ```bash
-codex-quota-watch status            # all official accounts: 5h/7d usage + reset times
-codex-quota-watch status --watch    # refresh every 30s in place
-codex-quota-watch status --json     # machine-readable
-codex-quota-watch --once --dry-run  # single detection cycle, no actions taken
-codex-quota-watch                   # watch loop (normally run by systemd)
+codex-auto-switch status            # all official accounts: 5h/7d usage + reset times
+codex-auto-switch status --watch    # refresh every 30s in place
+codex-auto-switch status --json     # machine-readable
+codex-auto-switch --once --dry-run  # single detection cycle, no actions taken
+codex-auto-switch                   # watch loop (normally run by systemd)
 ```
 
 Manage the service:
 
 ```bash
-systemctl --user status codex-quota-watch
-journalctl --user -u codex-quota-watch -f
-systemctl --user disable --now codex-quota-watch   # stop
+systemctl --user status codex-auto-switch
+journalctl --user -u codex-auto-switch -f
+systemctl --user disable --now codex-auto-switch   # stop
 ```
 
-State and logs live in `~/.local/state/codex-quota-watch/`.
+State and logs live in `~/.local/state/codex-auto-switch/`.
 
 ### Herdr pane registration
 

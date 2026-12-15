@@ -1,11 +1,11 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")"
-install -m 0755 codex-quota-watch "$HOME/.local/bin/codex-quota-watch"
+install -m 0755 codex-auto-switch "$HOME/.local/bin/codex-auto-switch"
 mkdir -p "$HOME/.config/systemd/user"
-install -m 0644 codex-quota-watch.service "$HOME/.config/systemd/user/codex-quota-watch.service"
+install -m 0644 codex-auto-switch.service "$HOME/.config/systemd/user/codex-auto-switch.service"
 systemctl --user daemon-reload
-systemctl --user enable --now codex-quota-watch.service
-echo "codex-quota-watch installed and started."
-echo "Check quota overview with: codex-quota-watch status"
-echo "Logs: journalctl --user -u codex-quota-watch -f"
+systemctl --user enable --now codex-auto-switch.service
+echo "codex-auto-switch installed and started."
+echo "Check quota overview with: codex-auto-switch status"
+echo "Logs: journalctl --user -u codex-auto-switch -f"
