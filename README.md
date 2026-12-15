@@ -29,7 +29,9 @@ supporting feature so you can see why a switch happened (and to whom).
   (lowest 5-hour, then lowest 7-day utilization), switches with
   `cc-switch provider switch`, restarts `codex app-server daemon`, then
   dismisses the limit dialog and sends `continue` to each affected
-  [Herdr](https://github.com/herdrdev/herdr) pane.
+  [Herdr](https://github.com/herdrdev/herdr) pane. Every successful switch
+  (automatic or manual) also fires a desktop notification naming the new
+  account and its quota, subject to the `notify` toggle.
 - **No-account waiting** — if every account is exhausted, it notifies once
   (desktop notification) and re-checks every 2 minutes; as soon as any
   account's quota frees up it switches and resumes automatically.

@@ -308,6 +308,8 @@ _STR = {
         "svc_started": "服务已启动", "svc_stopped": "服务已停止",
         "svc_failed": "服务启停失败: {err}",
         "autostart_applied": "自启动方案已应用: {scheme}",
+        "notify_switch_title": "Codex 已切换账号",
+        "notify_switch_body": "已切换到 {email}（5h {five} · 周 {seven}）",
         "sess_header": "Codex 会话（全部账号）", "sess_updated": "更新",
         "sess_account": "账号", "sess_title": "标题", "sess_merged": "无主/已合并",
         "sess_hint": "↑↓ 选择 · Enter 在此终端续聊 · Esc 返回",
@@ -360,6 +362,8 @@ _STR = {
         "svc_started": "Service started", "svc_stopped": "Service stopped",
         "svc_failed": "Service toggle failed: {err}",
         "autostart_applied": "Autostart applied: {scheme}",
+        "notify_switch_title": "Codex account switched",
+        "notify_switch_body": "Switched to {email} (5h {five} · weekly {seven})",
         "sess_header": "Codex sessions (all accounts)", "sess_updated": "Updated",
         "sess_account": "Account", "sess_title": "Title", "sess_merged": "merged",
         "sess_hint": "↑↓ select · Enter resume here · Esc back",
@@ -1078,6 +1082,18 @@ def cmd_sessions(args):
 
 # ---------------- Actions ----------------
 
+def notify_switch(candidate, cfg):
+    """Desktop notification showing the account just switched to (with quota)."""
+    if not cfg or not cfg.get("notify", True):
+        return
+    email = account_email(candidate["id"], candidate.get("name", ""))
+    def pct(v):
+        return f"{v:.0f}%" if isinstance(v, (int, float)) else "-"
+    notify(s("notify_switch_title", cfg),
+           s("notify_switch_body", cfg).format(
+               email=email, five=pct(candidate.get("five")), seven=pct(candidate.get("seven"))),
+           "normal")
+
 def render_prompt(template, candidate, previous_email, pane):
     text = template or ""
     text = text.replace("{account}", account_email(candidate["id"], candidate.get("name", "")))
@@ -1103,6 +1119,7 @@ def switch_and_resume(candidate, pane_ids, st, cfg, previous_email=""):
         return False
     recent.append(now)
     st["switch_times"] = recent
+    notify_switch(candidate, cfg)
     if cfg.get("restart_daemon", True):
         log("ACTION daemon restart")
         try:
@@ -1500,6 +1517,8 @@ def cmd_switch(args):
     if r.returncode != 0:
         print(f"切换失败 rc={r.returncode}: {r.stdout[:300]} {r.stderr[:300]}", file=sys.stderr)
         return 1
+    quota_now = cc_quota(pid)
+    notify_switch(quota_now if quota_now and quota_now.get("ok") else candidate, cfg)
     if pin:
         raw = load_raw_config()
         raw["pinned_account"] = pid
@@ -2241,6 +2260,7 @@ def run_tui():
                                 run(["codex", "app-server", "daemon", "restart"], timeout=300)
                             except Exception:
                                 pass
+                        notify_switch(q, load_config())
                         message = s("switched", load_config()).format(email=account_email(q['id'], q.get('name','')))
                     else:
                         message = s("switch_failed", load_config()).format(rc=r.returncode)
