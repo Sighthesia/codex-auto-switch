@@ -1671,24 +1671,44 @@ def handle_exhausted(st, affected, cfg):
     results, cands = scan_candidates(cfg)
     for q in results:
         log(f"scan {q['name']} ok={q['ok']} five={q['five']} seven={q['seven']} cur={q['current']}")
+
+    def _usage_brief(q):
+        parts = []
+        if isinstance(q.get("five"), (int, float)):
+            parts.append(f"5h已用{q['five']:.0f}%")
+        if isinstance(q.get("seven"), (int, float)):
+            parts.append(f"周已用{q['seven']:.0f}%")
+        return "·".join(parts)
+
     if cands:
         if st.get("waiting"):
-            notify("Codex 额度已恢复", f"已找到可用账号 {cands[0]['name']}，正在切换并恢复会话。", "normal")
+            cand = cands[0]
+            email = account_email(cand["id"], cand.get("name", ""))
+            usage = _usage_brief(cand)
+            notify("Codex 额度已恢复",
+                   f"已找到可用账号 {email}" + (f"（{usage}）" if usage else "") + "，正在切换并恢复会话。",
+                   "normal")
         st["waiting"] = None
         save_state(st)
         return switch_and_resume(cands[0], pane_ids_for_switch, st, cfg, previous_email,
                                  exec_sessions=exec_sessions)
     earliest = None
+    earliest_q = None
     for q in results:
-        if q.get("resets5"):
-            earliest = q["resets5"] if earliest is None else min(earliest, q["resets5"])
+        if q.get("resets5") and (earliest is None or q["resets5"] < earliest):
+            earliest = q["resets5"]
+            earliest_q = q
     if not st.get("waiting"):
         st["waiting"] = {"since": time.time(), "panes": pane_ids,
                          "sessions": affected, "earliest_reset": earliest}
         save_state(st)
-        log(f"WAITING no usable account; earliest_reset={earliest}; panes={pane_ids}")
+        who = account_email(earliest_q["id"], earliest_q.get("name", "")) if earliest_q else ""
+        when = short_reset(earliest, cfg, date_only=True)
+        usage = _usage_brief(earliest_q) if earliest_q else ""
+        log(f"WAITING no usable account; earliest_reset={when} account={who}; panes={pane_ids}")
         notify("Codex 所有账号额度用尽",
-               f"没有可切换的账号，最早恢复时间 {earliest}。有额度恢复后将自动切换并继续会话。")
+               f"没有可切换的账号。最早恢复：{who} 于 {when}" + (f"（{usage}）" if usage else "") +
+               "。有额度恢复后将自动切换并继续会话。")
     else:
         # Union, don't replace: a second pane hitting the limit while
         # already waiting must not drop the first pane from the list.
