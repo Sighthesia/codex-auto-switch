@@ -33,6 +33,10 @@ usage limit, restart the Codex app-server daemon, and resume Herdr panes.
 - UI strings (status/TUI) go through `_STR`/`s()`/`ui_lang()` with the
   `language` config (`zh`/`en`/`null`=locale auto); logs and desktop
   notifications intentionally remain Chinese.
+- Session merge touches only creator tags (rollout meta lines +
+  `threads.creator_*`), skips open/locked/recently-modified sessions,
+  backs up state DB + original meta lines before writing, and rollback
+  requires no Codex clients. Never merge a file an open TUI is writing.
 - Runtime state/logs: `~/.local/state/codex-auto-switch/`; user config:
   `~/.config/codex-auto-switch/config.json` (hot-reloaded each cycle).
 

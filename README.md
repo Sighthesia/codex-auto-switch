@@ -33,6 +33,12 @@ supporting feature so you can see why a switch happened (and to whom).
 - **No-account waiting** — if every account is exhausted, it notifies once
   (desktop notification) and re-checks every 2 minutes; as soon as any
   account's quota frees up it switches and resumes automatically.
+- **Cross-account sessions** — Codex's native picker only shows sessions
+  created by the current account. `codex-auto-switch sessions` lists and
+  resumes sessions across all accounts, and `sessions merge` clears the
+  creator tags (skipping open/recent sessions, with a backup ledger and
+  rollback) so the native picker shows everything again. The watcher can
+  do this automatically after every switch (`merge_sessions_on_switch`).
 - **Quota overview** — `codex-auto-switch status` prints every official
   account's 5-hour and 7-day utilization with reset times (local time +
   countdown). `--watch` refreshes it in place; `--json` is machine-readable.
@@ -135,7 +141,11 @@ codex-auto-switch pool pin <account>       # preferred target whenever usable
 codex-auto-switch switch <account>         # manual activate now (+daemon restart)
 codex-auto-switch config show       # effective configuration
 codex-auto-switch config set <key> <value>
-codex-auto-switch tui               # interactive TUI: accounts + policy on one screen
+codex-auto-switch tui               # interactive TUI: accounts + policy on one screen (S = sessions)
+codex-auto-switch sessions          # all Codex sessions across accounts (searchable)
+codex-auto-switch sessions --search pixhawk
+codex-auto-switch sessions resume <id-or-title>
+codex-auto-switch sessions merge    # clear creator tags so the native picker shows all (backup + rollback)
 codex-auto-switch                   # bare: TUI in a terminal, watch loop otherwise
 codex-auto-switch watch             # watch loop (what the systemd service runs)
 codex-auto-switch --once --dry-run  # single detection cycle, no actions taken
@@ -179,6 +189,26 @@ herdr pane report-agent-session $HERDR_PANE_ID \
 Without Herdr the watcher still switches accounts and restarts the daemon;
 only the automatic `continue` is skipped.
 
+### Sessions across accounts
+
+Codex tags each new session with its creator account and its native resume
+picker only lists the current account's sessions. Three ways around it:
+
+1. **Find/resume any session** — `codex-auto-switch sessions` lists all
+   sessions with their owning account (`--search`, `--account`, `--json`
+   supported); `sessions resume <id-or-title>` continues one directly.
+   In the TUI, press `S` for the same list and Enter to resume there.
+2. **Merge the picker** — `codex-auto-switch sessions merge` clears the
+   creator tags in the session index and rollout headers (conversation
+   bodies untouched), so the native picker shows every account's sessions.
+   Sessions open in a pane, writer-locked, or modified in the last 2
+   minutes are skipped. A backup (state DB copy + original header ledger)
+   is written first; `sessions rollback <backup-dir>` restores it (with
+   all Codex clients closed).
+3. **Make it automatic** — `"merge_sessions_on_switch": true` runs the
+   safe merge pass after every automatic/manual switch, so closed
+   sessions from the previous account reappear in the picker on their own.
+
 ## Configuration
 
 Optional JSON file at `~/.config/codex-auto-switch/config.json`
@@ -194,6 +224,7 @@ prefix), account email, or provider name.
 | `auto_continue` | `true` | Send the resume prompt to restored panes after a switch. |
 | `continue_prompt` | `"continue"` | Prompt text sent after switching. Placeholders: `{account}`, `{previous_account}`, `{pane}`. Empty string disables prompting. |
 | `restart_daemon` | `true` | Restart `codex app-server daemon` after switching. |
+| `merge_sessions_on_switch` | `false` | After each switch, clear creator tags on closed sessions so Codex's native picker lists sessions across accounts (open sessions skipped; backup ledger kept). |
 | `notify` | `true` | Desktop notifications (waiting / recovered / paused). |
 | `selection` | `"lowest_five_hour"` | Candidate ranking: `lowest_five_hour`, `lowest_weekly`, `earliest_reset`, `combined` (0.7·5h+0.3·7d), `pool_order` (per-account `priority`, lower first). |
 | `language` | `null` (auto) | UI language for `status`/TUI: `"zh"`, `"en"`, or `null` = auto-detect from locale (`en_*` → en, else zh). Switchable on the TUI Language row. Logs and desktop notifications remain Chinese. |
@@ -240,6 +271,7 @@ your locale). Keys:
 | `Enter` | account: manual switch (with confirmation) · bool: toggle · enum/int: cycle · prompt text: edit |
 | `p` | pin/unpin selected account |
 | `←`/`→` or `h`/`l` | adjust priority (account) · cycle strategy · step quota floor (includes `off`) |
+| `S` | open cross-account sessions list (Enter resumes there, Esc back) |
 | `r` | refresh quotas |
 | `q` | quit |
 

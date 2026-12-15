@@ -62,6 +62,7 @@ DEFAULT_CONFIG = {
     "auto_continue": True,
     "continue_prompt": "continue",
     "restart_daemon": True,
+    "merge_sessions_on_switch": False,
     "notify": True,
     "selection": "lowest_five_hour",
     "language": None,  # null = auto-detect from locale (en_* -> en, else zh)
@@ -82,7 +83,8 @@ POLL_SEC = DEFAULT_CONFIG["poll_sec"]
 WAIT_POLL_SEC = DEFAULT_CONFIG["wait_poll_sec"]
 TRIGGER_COOLDOWN_SEC = DEFAULT_CONFIG["trigger_cooldown_sec"]
 QUOTA_PERIODIC_SEC = DEFAULT_CONFIG["quota_periodic_sec"]
-BOOL_KEYS = ("auto_switch", "auto_continue", "restart_daemon", "notify", "exit_when_idle")
+BOOL_KEYS = ("auto_switch", "auto_continue", "restart_daemon", "notify", "exit_when_idle",
+             "merge_sessions_on_switch")
 INT_RANGES = {
     "min_five_hour_remaining": (0, 100), "min_weekly_remaining": (0, 100),
     "max_switches_per_hour": (0, 100), "poll_sec": (5, 3600),
@@ -294,7 +296,7 @@ _STR = {
         "executing": "执行中：切换到 {email} …",
         "switched": "已切换到 {email}", "switch_failed": "切换失败 rc={rc}",
         "switch_cancelled": "已取消切换",
-        "footer_help": "↑↓ 选择 · 空格 开关/启用 · Enter 编辑/切换 · p 置顶 · ←→ 调节 · r 刷新 · q 退出",
+        "footer_help": "↑↓ 选择 · 空格 开关/启用 · Enter 编辑/切换 · p 置顶 · ←→ 调节 · S 会话 · r 刷新 · q 退出",
         "saved": "{label} 已保存", "edit_cancelled": "已取消编辑", "updated": "{label} 已更新",
         "enabled_done": "{email} 已启用", "disabled_done": "{email} 已停用",
         "pin_updated": "置顶已更新",
@@ -303,6 +305,9 @@ _STR = {
         "svc_started": "服务已启动", "svc_stopped": "服务已停止",
         "svc_failed": "服务启停失败: {err}",
         "autostart_applied": "自启动方案已应用: {scheme}",
+        "sess_header": "Codex 会话（全部账号）", "sess_updated": "更新",
+        "sess_account": "账号", "sess_title": "标题", "sess_merged": "无主/已合并",
+        "sess_hint": "↑↓ 选择 · Enter 在此终端续聊 · Esc 返回",
     },
     "en": {
         "status_title": "CC Switch official accounts quota",
@@ -335,7 +340,7 @@ _STR = {
         "executing": "Switching to {email}…",
         "switched": "Switched to {email}", "switch_failed": "Switch failed rc={rc}",
         "switch_cancelled": "Switch cancelled",
-        "footer_help": "↑↓ select · Space toggle · Enter edit/switch · p pin · ←→ adjust · r refresh · q quit",
+        "footer_help": "↑↓ select · Space toggle · Enter edit/switch · p pin · ←→ adjust · S sessions · r refresh · q quit",
         "saved": "{label} saved", "edit_cancelled": "Edit cancelled", "updated": "{label} updated",
         "enabled_done": "{email} enabled", "disabled_done": "{email} disabled",
         "pin_updated": "Pin updated",
@@ -344,6 +349,9 @@ _STR = {
         "svc_started": "Service started", "svc_stopped": "Service stopped",
         "svc_failed": "Service toggle failed: {err}",
         "autostart_applied": "Autostart applied: {scheme}",
+        "sess_header": "Codex sessions (all accounts)", "sess_updated": "Updated",
+        "sess_account": "Account", "sess_title": "Title", "sess_merged": "merged",
+        "sess_hint": "↑↓ select · Enter resume here · Esc back",
     },
 }
 
@@ -668,6 +676,338 @@ def scan_rollouts(st, session_ids, from_start=False):
                 log(f"EVENT usage-limit completion session={sid} code={code}")
     return hit
 
+# ---------------- Sessions (cross-account) ----------------
+
+SESSION_CREATOR_KEYS = ("creator_account_id", "creator_user_id", "account_scoped")
+
+def _oauth_by_chatgpt_id():
+    try:
+        oauth = json.loads(OAUTH_DB.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    out = {}
+    for acc in (oauth.get("accounts") or {}).values():
+        if isinstance(acc, dict) and acc.get("chatgpt_account_id"):
+            out[acc["chatgpt_account_id"]] = acc.get("email") or ""
+    return out
+
+def list_sessions(search=None, account_selector=None, limit=30):
+    """All Codex threads across accounts (the native picker filters by creator)."""
+    by_chatgpt = _oauth_by_chatgpt_id()
+    want_chatgpt = None
+    want_merged = False
+    if account_selector:
+        sel = str(account_selector)
+        if sel.lower() in ("null", "merged", "无主", "-"):
+            want_merged = True
+        else:
+            for cid, email in by_chatgpt.items():
+                if sel == cid or sel == email or cid.startswith(sel) or email.lower().startswith(sel.lower()):
+                    want_chatgpt = cid
+                    break
+            if want_chatgpt is None:
+                return None  # unknown account selector
+    rows = []
+    try:
+        con = sqlite3.connect(f"file:{STATE_DB}?mode=ro", uri=True)
+        q = ("SELECT id, title, first_user_message, cwd, model_provider, creator_account_id, "
+             "updated_at_ms, updated_at, archived FROM threads WHERE archived=0 "
+             "ORDER BY COALESCE(updated_at_ms, updated_at*1000) DESC")
+        for tid, title, fum, cwd, prov, creator, upd_ms, upd, _arch in con.execute(q):
+            if want_merged and creator is not None:
+                continue
+            if want_chatgpt is not None and creator != want_chatgpt:
+                continue
+            title_txt = (title or fum or "").splitlines()[0] if (title or fum) else ""
+            if search and search.lower() not in f"{title_txt} {cwd} {tid}".lower():
+                continue
+            rows.append({
+                "id": tid,
+                "title": title_txt,
+                "cwd": cwd or "",
+                "provider": prov or "",
+                "creator_account_id": creator,
+                "account": by_chatgpt.get(creator or "", "") if creator else None,
+                "updated_ms": upd_ms or (upd * 1000 if upd else 0),
+            })
+        con.close()
+    except Exception as e:
+        log(f"WARN list_sessions: {e}")
+        return []
+    if limit and limit > 0:
+        rows = rows[:limit]
+    return rows
+
+def print_sessions(rows, cfg):
+    print(f"{s('sess_header', cfg)} · {time.strftime('%m-%d %H:%M:%S')}")
+    print(f"{s('sess_updated', cfg):14} {s('sess_account', cfg):34} {s('sess_title', cfg)}")
+    for r in rows:
+        try:
+            when = datetime.fromtimestamp(r["updated_ms"] / 1000).strftime("%m-%d %H:%M")
+        except Exception:
+            when = "-"
+        acct = r["account"] if r["account"] is not None else s("sess_merged", cfg)
+        title = (r["title"] or "-")[:44]
+        print(f"{when:14} {acct[:34]:34} {title}  [{r['id'][:8]}…]")
+
+def _open_session_ids():
+    skip = set()
+    try:
+        skip |= {p["session"] for p in registered_codex_panes() if p.get("session")}
+    except Exception:
+        pass
+    lock_dir = STATE_DB.parent / "thread-writer-locks"
+    try:
+        for f in lock_dir.glob("*.lock"):
+            skip.add(f.name[:-5] if f.name.endswith(".lock") else f.name)
+    except Exception:
+        pass
+    return skip
+
+def merge_sessions(cfg, skip_sessions=(), dry_run=False):
+    """Clear creator tags so the native picker shows sessions across accounts.
+
+    Only meta lines of rollout files and threads.creator_* columns change;
+    conversation bodies are copied byte-for-byte. Files belonging to open
+    sessions (Herdr-registered, writer-locked, or modified in the last
+    120s) plus any caller-supplied skip ids are left untouched. A backup
+    (state DB copy + original meta-line ledger) is written before changes.
+    """
+    skip = set(skip_sessions or ())
+    sessions_dir = STATE_DB.parent / "sessions"
+    now = time.time()
+    plan = []          # (path, [(line_idx, obj)], thread_ids)
+    skipped = 0
+    scanned_clean_ids = set()
+    for path in sorted(sessions_dir.rglob("*.jsonl")):
+        metas = []
+        try:
+            with open(path, "rb") as fh:
+                for idx, raw in enumerate(fh):
+                    if idx >= 5:
+                        break
+                    try:
+                        obj = json.loads(raw.decode("utf-8", "ignore"))
+                    except Exception:
+                        break
+                    if obj.get("type") != "session_meta":
+                        break
+                    metas.append((idx, obj))
+        except OSError:
+            continue
+        if not metas:
+            continue
+        tids = {str((o.get("payload") or {}).get("id")) for _, o in metas
+                if (o.get("payload") or {}).get("id")}
+        if tids & skip:
+            skipped += 1
+            continue
+        try:
+            if now - path.stat().st_mtime < 120:
+                skipped += 1
+                continue
+        except OSError:
+            continue
+        changed = [(i, o) for i, o in metas
+                   if any(k in (o.get("payload") or {}) for k in SESSION_CREATOR_KEYS)]
+        if not changed:
+            scanned_clean_ids |= tids
+            continue
+        plan.append((path, metas, tids))
+    # DB candidates: tagged threads not skipped, whose file is being cleaned,
+    # already clean, or missing.
+    cleaned_ids = set()
+    for _p, _m, tids in plan:
+        cleaned_ids |= tids
+    db_ids = []
+    try:
+        con = sqlite3.connect(f"file:{STATE_DB}?mode=ro", uri=True)
+        for tid, rpath in con.execute(
+                "SELECT id, rollout_path FROM threads WHERE creator_account_id IS NOT NULL "
+                "OR creator_user_id IS NOT NULL"):
+            if tid in skip:
+                continue
+            if tid in cleaned_ids or tid in scanned_clean_ids or not rpath or not os.path.exists(rpath):
+                db_ids.append(tid)
+        con.close()
+    except Exception as e:
+        log(f"WARN merge db plan: {e}")
+    lines_changed = sum(1 for _p, metas, _t in plan for _i, o in metas
+                        if any(k in (o.get("payload") or {}) for k in SESSION_CREATOR_KEYS))
+    stats = {"files": len(plan), "lines": lines_changed, "db_rows": len(db_ids),
+             "skipped": skipped, "backup_dir": None, "dry_run": dry_run}
+    if dry_run or not plan and not db_ids:
+        return stats
+    backup_dir = STATE_DIR / "backups" / f"sessions-merge-{time.strftime('%Y%m%d-%H%M%S')}"
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        src = sqlite3.connect(f"file:{STATE_DB}?mode=ro", uri=True)
+        dst = sqlite3.connect(str(backup_dir / "state_5-backup.sqlite"))
+        src.backup(dst)
+        dst.close(); src.close()
+    except Exception as e:
+        log(f"WARN merge backup db: {e}")
+    ledger = []
+    for path, metas, _tids in plan:
+        meta_idx = {i for i, o in metas if any(k in (o.get("payload") or {}) for k in SESSION_CREATOR_KEYS)}
+        orig_lines = []
+        tmp = path.with_name(f".merge-tmp-{os.getpid()}-{path.name}")
+        st = path.stat()
+        with open(path, "rb") as fin, open(tmp, "wb") as fout:
+            for idx, raw in enumerate(fin):
+                if idx in meta_idx:
+                    text = raw.decode("utf-8", "ignore")
+                    orig_lines.append(text.rstrip("\n"))
+                    obj = json.loads(text)
+                    for k in SESSION_CREATOR_KEYS:
+                        obj.get("payload", {}).pop(k, None)
+                    fout.write((json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n").encode())
+                else:
+                    fout.write(raw)
+            fout.flush(); os.fsync(fout.fileno())
+        os.chmod(tmp, st.st_mode)
+        os.replace(tmp, path)
+        os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+        ledger.append({"path": str(path), "meta_lines": orig_lines})
+    with open(backup_dir / "meta-ledger.jsonl", "w", encoding="utf-8") as lf:
+        for entry in ledger:
+            lf.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    if db_ids:
+        con = sqlite3.connect(str(STATE_DB))
+        con.execute("BEGIN IMMEDIATE")
+        con.executemany("UPDATE threads SET creator_account_id=NULL, creator_user_id=NULL WHERE id=?",
+                        [(t,) for t in db_ids])
+        con.commit(); con.close()
+    stats["backup_dir"] = str(backup_dir)
+    return stats
+
+def run_merge_after_switch(cfg):
+    if not cfg.get("merge_sessions_on_switch"):
+        return None
+    try:
+        stats = merge_sessions(cfg, skip_sessions=_open_session_ids())
+        log(f"session merge after switch: files={stats['files']} lines={stats['lines']} "
+            f"db={stats['db_rows']} skipped={stats['skipped']} backup={stats['backup_dir']}")
+        return stats
+    except Exception as e:
+        log(f"WARN session merge after switch: {e}")
+        return None
+
+def rollback_sessions(backup_dir):
+    if codex_client_present():
+        print("拒绝回滚：仍有 Codex 客户端在运行，请先关掉全部 Codex 窗口并停 daemon。", file=sys.stderr)
+        return 2
+    bdir = Path(backup_dir)
+    db_backup = bdir / "state_5-backup.sqlite"
+    ledger_file = bdir / "meta-ledger.jsonl"
+    if not db_backup.exists() or not ledger_file.exists():
+        print(f"备份不完整: {bdir}", file=sys.stderr)
+        return 2
+    shutil.copyfile(db_backup, STATE_DB)
+    for suffix in ("-wal", "-shm"):
+        try:
+            Path(str(STATE_DB) + suffix).unlink(missing_ok=True)
+        except OSError:
+            pass
+    restored = 0
+    for line in ledger_file.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        entry = json.loads(line)
+        path = Path(entry["path"])
+        if not path.exists():
+            continue
+        originals = entry["meta_lines"]
+        lines = path.read_bytes().splitlines(keepends=True)
+        ok = True
+        for i in range(min(len(originals), len(lines))):
+            try:
+                if json.loads(lines[i].decode("utf-8", "ignore")).get("type") != "session_meta":
+                    ok = False
+                    break
+            except Exception:
+                ok = False
+                break
+        if not ok:
+            continue
+        for i, orig in enumerate(originals):
+            lines[i] = (orig + "\n").encode()
+        st = path.stat()
+        tmp = path.with_name(f".rollback-tmp-{os.getpid()}-{path.name}")
+        tmp.write_bytes(b"".join(lines))
+        os.chmod(tmp, st.st_mode)
+        os.replace(tmp, path)
+        os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+        restored += 1
+    print(f"回滚完成: 恢复 {restored} 个文件、state 库已还原（{backup_dir}）。重启 Codex 后生效。")
+    return 0
+
+def cmd_sessions(args):
+    cfg = load_config()
+    if not args or args[0] == "list" or args[0].startswith("--"):
+        search = account = None
+        limit = 30
+        json_out = False
+        rest = list(args[1:]) if args and args[0] == "list" else list(args)
+        i = 0
+        while i < len(rest):
+            a = rest[i]
+            if a == "--search" and i + 1 < len(rest):
+                search = rest[i + 1]; i += 2
+            elif a == "--account" and i + 1 < len(rest):
+                account = rest[i + 1]; i += 2
+            elif a == "--limit" and i + 1 < len(rest):
+                try: limit = int(rest[i + 1])
+                except ValueError: limit = 30
+                i += 2
+            elif a == "--json":
+                json_out = True; i += 1
+            else:
+                i += 1
+        rows = list_sessions(search=search, account_selector=account, limit=limit)
+        if rows is None:
+            print(f"未知账号选择器: {account}", file=sys.stderr)
+            return 2
+        if json_out:
+            print(json.dumps(rows, indent=1, ensure_ascii=False))
+        else:
+            print_sessions(rows, cfg)
+        return 0
+    if args[0] == "resume" and len(args) >= 2:
+        sel = args[1]
+        dry = "--dry-run" in args
+        rows = list_sessions(limit=0) or []
+        matches = [r for r in rows if r["id"] == sel or r["id"].startswith(sel)
+                   or sel.lower() in (r["title"] or "").lower()]
+        if not matches:
+            print(f"未找到 session: {sel}（先用 sessions list 搜索）", file=sys.stderr)
+            return 2
+        if len(matches) > 1:
+            print("匹配不唯一，缩小范围:", file=sys.stderr)
+            for r in matches[:10]:
+                print(f"  {r['id']}  {(r['title'] or '')[:50]}", file=sys.stderr)
+            return 2
+        tid = matches[0]["id"]
+        print(f"codex resume {tid}" + ("" if dry else ""))
+        if dry:
+            return 0
+        os.execvp("codex", ["codex", "resume", tid])
+        return 0
+    if args[0] == "merge":
+        dry = "--dry-run" in args
+        stats = merge_sessions(cfg, skip_sessions=_open_session_ids(), dry_run=dry)
+        print(json.dumps(stats, indent=1, ensure_ascii=False))
+        if not dry and stats["backup_dir"]:
+            print(f"备份/回滚账本: {stats['backup_dir']} (sessions rollback <dir> 还原)")
+        return 0
+    if args[0] == "rollback" and len(args) >= 2:
+        return rollback_sessions(args[1])
+    print("用法: codex-auto-switch sessions [list] [--search 文本] [--account 选择器] [--limit N] [--json]\n"
+          "      codex-auto-switch sessions resume <id或标题> [--dry-run]\n"
+          "      codex-auto-switch sessions merge [--dry-run]\n"
+          "      codex-auto-switch sessions rollback <备份目录>", file=sys.stderr)
+    return 2
+
 # ---------------- Actions ----------------
 
 def render_prompt(template, candidate, previous_email, pane):
@@ -712,6 +1052,7 @@ def switch_and_resume(candidate, pane_ids, st, cfg, previous_email=""):
             time.sleep(5)
     else:
         log("SKIP daemon restart (restart_daemon=false)")
+    run_merge_after_switch(cfg)
     if not cfg.get("auto_continue", True):
         log("SKIP continue prompts (auto_continue=false)")
         return True
@@ -1024,6 +1365,7 @@ def cmd_switch(args):
             run(["codex", "app-server", "daemon", "restart"], timeout=300)
         except Exception as e:
             log(f"WARN manual daemon restart: {e}")
+    run_merge_after_switch(cfg)
     print("完成。已打开的 Codex 会话在下一轮请求起使用新账号。")
     return 0
 
@@ -1451,6 +1793,10 @@ def run_tui():
         sel = 0
         message = s("loading_hint", cfg)
         pending = None  # account dict awaiting switch confirmation
+        overlay = False
+        sess_rows = []
+        sess_sel = 0
+        sess_start = 0
         sys_state = {"autostart": autostart_state(), "active": service_active(), "check": None}
         update_worker = {"thread": None, "result": None}
 
@@ -1580,6 +1926,29 @@ def run_tui():
             i = max(0, min(len(vals) - 1, i + step))
             return vals[i]
 
+        def draw_sessions():
+            nonlocal sess_start
+            h, w = stdscr.getmaxyx()
+            stdscr.erase()
+            safe(0, 0, s("sess_header", cfg), pair(4))
+            safe(1, 0, s("sess_hint", cfg))
+            safe(2, 0, f"{s('sess_updated', cfg):14} {s('sess_account', cfg):34} {s('sess_title', cfg)}")
+            page = max(1, h - 6)
+            if sess_sel < sess_start:
+                sess_start = sess_sel
+            if sess_sel >= sess_start + page:
+                sess_start = sess_sel - page + 1
+            for i, r in enumerate(sess_rows[sess_start:sess_start + page]):
+                try:
+                    when = datetime.fromtimestamp(r["updated_ms"] / 1000).strftime("%m-%d %H:%M")
+                except Exception:
+                    when = "-"
+                acct = r["account"] if r["account"] is not None else s("sess_merged", cfg)
+                line = f"{when:14} {acct[:34]:34} {(r['title'] or '-')[:64]}  [{r['id'][:8]}]"
+                safe(3 + i, 0, line, curses.A_REVERSE if (sess_start + i) == sess_sel else 0)
+            safe(h - 1, 0, f"{sess_sel + 1}/{len(sess_rows)}" if sess_rows else "0/0")
+            stdscr.refresh()
+
         def edit_text_line(y, label, initial):
             # Prefilled single-line editor: Enter confirms the current buffer
             # (never blank unless the user actually cleared it), Esc cancels.
@@ -1653,6 +2022,22 @@ def run_tui():
                     results, cands = worker["results"], worker["cands"]
                     message = s("loaded" if worker["initial"] else "refreshed", load_config())
                 worker["results"] = worker["cands"] = None
+            if overlay:
+                draw_sessions()
+                ch = stdscr.getch()
+                if ch == -1:
+                    continue
+                if ch in (27, ord("q")):
+                    overlay = False
+                    continue
+                if ch in (curses.KEY_DOWN, ord("j")):
+                    if sess_rows:
+                        sess_sel = min(len(sess_rows) - 1, sess_sel + 1)
+                elif ch in (curses.KEY_UP, ord("k")):
+                    sess_sel = max(0, sess_sel - 1)
+                elif ch in (curses.KEY_ENTER, 10, 13) and sess_rows:
+                    return ("resume", sess_rows[sess_sel]["id"])
+                continue
             rows = build_rows()
             selectable = [r for r in rows if r["kind"] != "sep"]
             sel = max(0, min(sel, len(selectable) - 1))
@@ -1696,6 +2081,12 @@ def run_tui():
                 else:
                     start_load(initial=False)
                     message = s("refreshing", cfg)
+                continue
+            if ch == ord("S"):
+                sess_rows = list_sessions(limit=0) or []
+                sess_sel = 0
+                sess_start = 0
+                overlay = True
                 continue
             row = selectable[sel]
             cfg = load_config()
@@ -1780,9 +2171,12 @@ def run_tui():
 
     _QUIET_LOG = True  # worker-thread log lines must not corrupt the curses screen
     try:
-        return curses.wrapper(_main)
+        result = curses.wrapper(_main)
     finally:
         _QUIET_LOG = False
+    if isinstance(result, tuple) and len(result) == 2 and result[0] == "resume":
+        os.execvp("codex", ["codex", "resume", result[1]])
+    return 0
 
 # ---------------- Main loop ----------------
 
@@ -1868,6 +2262,8 @@ def main():
         return cmd_switch(argv[1:])
     if argv and argv[0] == "config":
         return cmd_config(argv[1:])
+    if argv and argv[0] == "sessions":
+        return cmd_sessions(argv[1:])
     if argv and argv[0] == "tui":
         return run_tui()
     if not argv and sys.stdin.isatty() and sys.stdout.isatty():
