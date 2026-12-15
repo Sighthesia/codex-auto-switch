@@ -16,7 +16,7 @@ an interactive terminal opens the TUI; non-TTY (e.g. systemd) runs the watch
 loop. The explicit `watch` subcommand always runs the loop. Subcommands:
 status, tui, config, pool, switch. See README "Configuration".
 """
-import argparse, json, os, re, shutil, signal, sqlite3, subprocess, sys, time, unicodedata
+import argparse, json, os, re, shutil, signal, sqlite3, stat, subprocess, sys, tempfile, time, unicodedata
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
@@ -722,7 +722,7 @@ def pane_status(pane):
     except Exception:
         return {}
 
-def pane_marker_hit(pane):
+def _pane_screen_text(pane):
     try:
         r = run(["herdr", "pane", "read", pane, "--source", "detection"], timeout=20)
         text = r.stdout
@@ -731,9 +731,53 @@ def pane_marker_hit(pane):
             text = parsed.get("result", {}).get("text", "") if isinstance(parsed, dict) else text
         except Exception:
             pass
+        return text or ""
     except Exception:
-        return False
-    low = text.lower()
+        return ""
+
+def cleanup_stale_daemon_sockets(sock_dir=None, link_path=None):
+    """Unlink previous-generation app-server sockets in the daemon socket
+    dir (everything except the file the control symlink points to).
+
+    TUIs cache the socket path from their launch generation. After a
+    daemon restart the new daemon listens on a new path, but the old
+    path still has the long-lived pid-update-loop listening: orphaned
+    idle TUIs connect there, handshake times out forever, and Ctrl+R
+    retries the same dead path. Unlinking the stale file makes the
+    connect fail fast (ENOENT), after which the TUI rediscovers the
+    current socket via the symlink and reconnects. Returns unlink count."""
+    if sys.platform.startswith("win"):
+        return 0
+    if sock_dir is None:
+        sock_dir = Path(tempfile.gettempdir()) / f"codex-daemon-{os.getuid()}"
+    if link_path is None:
+        link_path = Path.home() / ".codex" / "app-server-control" / "app-server-control.sock"
+    try:
+        current = os.path.realpath(str(link_path))
+    except OSError:
+        current = ""
+    removed = 0
+    try:
+        entries = list(sock_dir.iterdir())
+    except OSError:
+        return 0
+    for entry in entries:
+        try:
+            if entry.name.endswith(".lock") or entry.is_dir():
+                continue
+            if current and os.path.realpath(str(entry)) == current:
+                continue
+            if not stat.S_ISSOCK(entry.lstat().st_mode):
+                continue
+            entry.unlink()
+            removed += 1
+            log(f"cleaned stale daemon socket {entry.name}")
+        except OSError:
+            continue
+    return removed
+
+def pane_marker_hit(pane):
+    low = _pane_screen_text(pane).lower()
     return any(m in low for m in PANE_MARKERS)
 
 # ---------------- Rollout events ----------------
@@ -1560,14 +1604,21 @@ def _resume_herdr_panes(pane_ids, candidate, previous_email, cfg):
         text = render_prompt(str(prompt_template), candidate, previous_email, pane)
         log(f"ACTION continue -> pane={pane} prompt={text!r}")
         try:
-            r = run(["herdr", "agent", "prompt", pane, text, "--wait", "--timeout", "300000"],
-                    timeout=330)
-            if r.returncode == 0:
-                log(f"continue pane={pane} rc=0 (turn finished)")
+            # No --wait: blocking here for one pane's whole turn would
+            # stall resuming the other panes of a multi-pane trigger.
+            r = run(["herdr", "agent", "prompt", pane, text], timeout=60)
+            if r.returncode != 0:
+                log(f"WARN continue pane={pane} rc={r.returncode}")
+                continue
+            time.sleep(3)
+            st_now = pane_status(pane).get("agent_status")
+            if st_now in ("idle", "done"):
+                # The prompt can be swallowed while a dialog dismissal settles.
+                log(f"continue pane={pane} not started (status={st_now}); resending once")
+                r2 = run(["herdr", "agent", "prompt", pane, text], timeout=60)
+                log(f"continue pane={pane} resend rc={r2.returncode}")
             else:
-                # --wait exits 1 when the wait times out; the prompt was
-                # already delivered and the agent is simply still working.
-                log(f"continue pane={pane} rc={r.returncode} (wait timeout or prompt error; prompt likely delivered)")
+                log(f"continue pane={pane} queued status={st_now}")
         except Exception as e:
             log(f"WARN continue pane={pane}: {e}")
 
@@ -1631,6 +1682,9 @@ def switch_and_resume(candidate, pane_ids, st, cfg, previous_email="", exec_sess
             except Exception:
                 pass
             time.sleep(5)
+        removed = cleanup_stale_daemon_sockets()
+        if removed:
+            log(f"cleaned {removed} stale daemon socket(s) after restart")
     else:
         log("SKIP daemon restart (restart_daemon=false)")
     run_merge_after_switch(cfg)
@@ -2934,6 +2988,20 @@ def cycle(st, cfg, from_start=False):
                 continue
             log(f"EVENT db-scan fresh limit session={sid}")
             affected[key] = sid
+    # Reconnect-failed sweep: idle TUIs orphaned by a daemon restart
+    # (cached stale socket path) recover via cleanup + Ctrl+R, draft intact.
+    for p in panes:
+        if p["pane"] in affected or p.get("status") not in ("idle", "done", "blocked"):
+            continue
+        rkey = f"recon:{p['pane']}"
+        if now - cooldowns.get(rkey, 0) < cooldown_sec:
+            continue
+        if "automatic reconnect failed" in _pane_screen_text(p["pane"]).lower():
+            removed = cleanup_stale_daemon_sockets()
+            log(f"ACTION reconnect pane={p['pane']} (stale sockets cleaned={removed}, Ctrl+R)")
+            run(["herdr", "agent", "send-keys", p["pane"], "ctrl+r"], timeout=20)
+            cooldowns[rkey] = now
+            save_state(st)
     if affected:
         for pane in affected:
             cooldowns[pane] = now
