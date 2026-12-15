@@ -14,6 +14,11 @@ usage limit, restart the Codex app-server daemon, and resume Herdr panes.
   Codex client exists; the watcher exits when idle (`exit_when_idle`).
 - `install.sh` — installs everything, enables the timer (not the service),
   and seeds `exit_when_idle: true` config if absent.
+- `packaging/macos/*.plist`, `packaging/windows/install.ps1` — macOS
+  launchd and Windows Task Scheduler equivalents of the on-demand setup.
+  Platform differences (locking, client-process detection, notifications,
+  service start) live behind helpers: `acquire_singleton_lock`,
+  `codex_client_present`, `ensure_service_started`, `notify`.
 
 ## Invariants
 

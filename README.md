@@ -64,13 +64,26 @@ pane shows usage-limit dialog ────────────────�
 
 ## Requirements
 
-- Linux with Python 3.10+ (standard library only)
+- Python 3.10+ (standard library only) on Linux, macOS, or Windows
 - [CC Switch](https://github.com/farion1231/cc-switch) CLI on `PATH`
   (developed and tested against 5.13.0; accounts managed in its 授权中心 /
   Accounts store)
 - Codex CLI (official, ChatGPT login) on `PATH`
-- Optional: [Herdr](https://herdr.dev) for pane-level auto-continue,
-  `notify-send` (libnotify) for desktop alerts
+- Optional: [Herdr](https://herdr.dev) for pane-level auto-continue;
+  desktop notifications via `notify-send` (Linux), `osascript` (macOS), or
+  a PowerShell toast (Windows), all best-effort
+
+## Platform support
+
+The core logic (CC Switch quota/switch via CLI, rollout-event parsing,
+status/TUI) is platform-neutral. Only service management, client-process
+detection, locking, and notifications differ:
+
+| Platform | Service management | Client detection | Tested |
+|---|---|---|---|
+| Linux | systemd user units (`install.sh`) | `/proc` scan | ✅ this is the reference platform |
+| macOS | launchd templates in `packaging/macos/` | `pgrep`/`ps` | Code paths reviewed, not run on real hardware |
+| Windows | Task Scheduler (`packaging/windows/install.ps1`) + detached watcher process | PowerShell CIM process query | Code paths reviewed, not run on real hardware |
 
 ## Install
 
@@ -81,6 +94,33 @@ cd codex-auto-switch
 ```
 
 Or run it without installing: `./codex-auto-switch status`
+
+### macOS
+
+```bash
+cp codex-auto-switch ~/.local/bin/codex-auto-switch && chmod +x ~/.local/bin/codex-auto-switch
+mkdir -p ~/.local/state/codex-auto-switch ~/Library/LaunchAgents
+printf '{\n "exit_when_idle": true\n}\n' > ~/.config/codex-auto-switch/config.json  # mkdir -p its dir first
+for f in packaging/macos/com.sighthesia.codex-auto-switch*.plist; do
+  sed "s/REPLACE_ME/$USER/g" "$f" > ~/Library/LaunchAgents/"$(basename "$f")"
+done
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.sighthesia.codex-auto-switch.plist
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.sighthesia.codex-auto-switch-ensure.plist
+```
+
+(Adjust `/usr/bin/python3` in the plists if your Python lives elsewhere,
+e.g. `/opt/homebrew/bin/python3`.)
+
+### Windows
+
+```powershell
+powershell -ExecutionPolicy Bypass -File packaging\windows\install.ps1
+```
+
+This copies the script under `%LOCALAPPDATA%\Programs\codex-auto-switch\`,
+seeds `%APPDATA%\codex-auto-switch\config.json` with `exit_when_idle: true`,
+and registers a minutely scheduled task that runs `--ensure` (which spawns
+the detached watcher only while Codex is running).
 
 ## Usage
 

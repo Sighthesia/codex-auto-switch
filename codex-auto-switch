@@ -16,19 +16,36 @@ an interactive terminal opens the TUI; non-TTY (e.g. systemd) runs the watch
 loop. The explicit `watch` subcommand always runs the loop. Subcommands:
 status, tui, config, pool, switch. See README "Configuration".
 """
-import argparse, fcntl, json, os, re, shutil, sqlite3, subprocess, sys, time
+import argparse, json, os, re, shutil, sqlite3, subprocess, sys, time
 from datetime import datetime
 from pathlib import Path
 
-STATE_DIR = Path.home() / ".local/state/codex-auto-switch"
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
+
+def _default_state_dir():
+    env = os.environ.get("CODEX_AUTO_SWITCH_STATE_DIR")
+    if env:
+        return Path(env)
+    if sys.platform.startswith("win"):
+        return Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData/Local")) / "codex-auto-switch"
+    return Path.home() / ".local/state/codex-auto-switch"
+
+def _default_config_file():
+    if sys.platform.startswith("win"):
+        base = Path(os.environ.get("APPDATA", Path.home() / "AppData/Roaming"))
+        return base / "codex-auto-switch" / "config.json"
+    return Path.home() / ".config/codex-auto-switch/config.json"
+
+STATE_DIR = _default_state_dir()
 STATE_FILE = STATE_DIR / "state.json"
 LOG_FILE = STATE_DIR / "watch.log"
 CC_DB = Path(os.environ.get("CC_SWITCH_DB", Path.home() / ".cc-switch/cc-switch.db"))
 STATE_DB = Path(os.environ.get("CODEX_STATE_DB", Path.home() / ".codex/state_5.sqlite"))
 OAUTH_DB = Path(os.environ.get("CC_SWITCH_OAUTH_JSON", Path.home() / ".cc-switch/codex_oauth_auth.json"))
-CONFIG_FILE = Path(os.environ.get(
-    "CODEX_AUTO_SWITCH_CONFIG",
-    Path.home() / ".config/codex-auto-switch/config.json"))
+CONFIG_FILE = Path(os.environ.get("CODEX_AUTO_SWITCH_CONFIG", _default_config_file()))
 # Official provider IDs are discovered from the CC Switch database at
 # runtime; no account-specific IDs are baked into this tool.
 FALLBACK_OFFICIAL = []
@@ -85,20 +102,88 @@ def log(msg):
     except OSError:
         pass
 
+def _notify_windows(title, body):
+    # Best-effort toast via PowerShell (Windows.UI.Notifications), no deps.
+    ps = (
+        "$t=[Windows.UI.Notifications.ToastNotificationManager,Windows.UI.Notifications,ContentType=WindowsRuntime];"
+        "$x=[Windows.Data.Xml.Dom.XmlDocument,Windows.Data.Xml.Dom.XmlDocument,ContentType=WindowsRuntime];"
+        "$d=$x.NewXmlDocument();"
+        "$s=\"<toast><visual><binding template='ToastGeneric'>"
+        "<text>$env:CAW_NOTIFY_TITLE</text><text>$env:CAW_NOTIFY_BODY</text>"
+        "</binding></visual></toast>\";"
+        "$d.LoadXml($s);"
+        "$app='{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe';"
+        "$t::CreateToastNotifier($app).Show($t::CreateToast($d))"
+    )
+    import base64
+    enc = base64.b64encode(ps.encode("utf-16le")).decode()
+    env = dict(os.environ, CAW_NOTIFY_TITLE=str(title), CAW_NOTIFY_BODY=str(body))
+    subprocess.run(["powershell", "-NoProfile", "-EncodedCommand", enc],
+                   timeout=15, capture_output=True, env=env)
+
 def notify(title, body, urgency="critical"):
     if not CFG.get("notify", True):
         return
-    exe = shutil.which("notify-send")
-    if not exe:
-        return
     try:
-        subprocess.run([exe, "-u", urgency, "-a", "codex-auto-switch", title, body],
-                       timeout=10, capture_output=True)
+        exe = shutil.which("notify-send")
+        if exe:
+            subprocess.run([exe, "-u", urgency, "-a", "codex-auto-switch", title, body],
+                           timeout=10, capture_output=True)
+            return
+        if sys.platform == "darwin" and shutil.which("osascript"):
+            def esc(s):
+                return str(s).replace("\\", "\\\\").replace('"', '\\"')
+            subprocess.run(["osascript", "-e",
+                            f'display notification "{esc(body)}" with title "{esc(title)}"'],
+                           timeout=10, capture_output=True)
+            return
+        if sys.platform.startswith("win") and shutil.which("powershell"):
+            _notify_windows(title, body)
     except Exception:
         pass
 
 def run(cmd, timeout=60):
+    if cmd:
+        resolved = shutil.which(cmd[0])
+        if resolved:
+            cmd = [resolved] + list(cmd[1:])
     return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+
+def acquire_singleton_lock(f):
+    """Exclusive non-blocking file lock (flock on POSIX, msvcrt on Windows)."""
+    try:
+        if fcntl is not None:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        import msvcrt
+        if os.fstat(f.fileno()).st_size == 0:
+            f.write("x")
+            f.flush()
+        f.seek(0)
+        msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        return True
+    except (OSError, IOError):
+        return False
+
+def _pid_alive(pid):
+    if not pid or pid <= 0:
+        return False
+    if sys.platform.startswith("win"):
+        try:
+            r = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"],
+                               capture_output=True, text=True, timeout=10)
+            return str(pid) in (r.stdout or "")
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
 
 # ---------------- Config ----------------
 
@@ -804,27 +889,102 @@ def cmd_config(args):
 
 # ---------------- TUI ----------------
 
-def codex_client_present():
-    """True if any interactive/exec Codex client process is running (/proc scan)."""
-    try:
-        pids = [p for p in os.listdir("/proc") if p.isdigit()]
-    except OSError:
-        return False
-    for pid in pids:
+def _codex_cmdlines():
+    """Raw command lines of processes whose image is codex (platform-adaptive)."""
+    lines = []
+    if sys.platform.startswith("win"):
+        exe = shutil.which("powershell")
+        if exe:
+            try:
+                r = subprocess.run([exe, "-NoProfile", "-Command",
+                                    "(Get-CimInstance Win32_Process -Filter \"Name='codex.exe'\").CommandLine | Where-Object { $_ }"],
+                                   capture_output=True, text=True, timeout=20)
+                lines = [ln for ln in (r.stdout or "").splitlines() if ln.strip()]
+            except Exception:
+                lines = []
+        return lines
+    if os.path.isdir("/proc"):
+        for pid in os.listdir("/proc"):
+            if not pid.isdigit():
+                continue
+            try:
+                with open(f"/proc/{pid}/cmdline", "rb") as f:
+                    raw = f.read()
+            except OSError:
+                continue
+            if raw:
+                lines.append(raw.replace(b"\0", b" ").decode("utf-8", "ignore"))
+        return lines
+    # macOS and others without /proc: pgrep -fl (full command lines) or ps.
+    for cmd in (["pgrep", "-fl", "codex"], ["ps", "-axo", "command="]):
+        exe = shutil.which(cmd[0])
+        if not exe:
+            continue
         try:
-            with open(f"/proc/{pid}/cmdline", "rb") as f:
-                raw = f.read()
-        except OSError:
+            r = subprocess.run([exe] + cmd[1:], capture_output=True, text=True, timeout=15)
+        except Exception:
             continue
-        if not raw:
+        for ln in (r.stdout or "").splitlines():
+            ln = ln.strip()
+            if cmd[0] == "pgrep" and ln:
+                parts = ln.split(None, 1)
+                ln = parts[1] if len(parts) > 1 else ""
+            if ln:
+                lines.append(ln)
+        if lines:
+            break
+    return lines
+
+def codex_client_present():
+    """True if any interactive/exec Codex client (not the app-server daemon) runs."""
+    for raw in _codex_cmdlines():
+        m = re.match(r'^"?([^"\s]+)"?', raw.strip())
+        if not m or os.path.basename(m.group(1)) not in ("codex", "codex.exe"):
             continue
-        args = [a.decode("utf-8", "ignore") for a in raw.split(b"\0") if a]
-        if not args or os.path.basename(args[0]) not in ("codex", "codex.exe"):
-            continue
-        if "app-server" in args or "--managed-daemon" in args:
+        if "app-server" in raw or "--managed-daemon" in raw:
             continue
         return True
     return False
+
+def ensure_service_started():
+    """Start the watch loop via the platform service manager (or detached spawn)."""
+    if sys.platform.startswith("win"):
+        try:
+            pid = int((STATE_DIR / "watch.pid").read_text().strip())
+        except Exception:
+            pid = None
+        if pid and _pid_alive(pid):
+            return True
+        flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+        try:
+            subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "watch"],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, creationflags=flags, close_fds=True)
+            return True
+        except Exception:
+            return False
+    if sys.platform == "darwin" and shutil.which("launchctl"):
+        try:
+            r = run(["launchctl", "kickstart", "-k",
+                     f"gui/{os.getuid()}/com.sighthesia.codex-auto-switch"], timeout=60)
+            if r.returncode == 0:
+                return True
+        except Exception:
+            pass
+    if shutil.which("systemctl"):
+        try:
+            r = run(["systemctl", "--user", "start", "codex-auto-switch.service"], timeout=60)
+            if r.returncode == 0:
+                return True
+        except Exception:
+            pass
+    try:
+        subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "watch"],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True)
+        return True
+    except Exception:
+        return False
 
 def run_tui():
     if not sys.stdout.isatty() or not sys.stdin.isatty():
@@ -1179,15 +1339,13 @@ def main():
             except Exception:
                 present = False
         if present:
-            r = run(["systemctl", "--user", "start", "codex-auto-switch.service"], timeout=60)
-            log(f"ensure: codex present, service start rc={r.returncode}")
+            started = ensure_service_started()
+            log(f"ensure: codex present, service started={started}")
         else:
             log("ensure: no codex clients, not starting service")
         return 0
     lock_f = open(STATE_DIR / "watch.lock", "w")
-    try:
-        fcntl.flock(lock_f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
+    if not acquire_singleton_lock(lock_f):
         print("another instance is running", file=sys.stderr)
         return 2
     if args.scan:
@@ -1197,6 +1355,11 @@ def main():
         return 0
     st = load_state()
     CFG = load_config()
+    if not args.once:
+        try:
+            (STATE_DIR / "watch.pid").write_text(str(os.getpid()))
+        except OSError:
+            pass
     log(f"start once={args.once} dry_run={DRY_RUN} waiting={bool(st.get('waiting'))} "
         f"auto_switch={CFG.get('auto_switch')} selection={CFG.get('selection')} "
         f"continue_prompt={CFG.get('continue_prompt')!r}")
@@ -1220,6 +1383,10 @@ def main():
                 if time.time() - idle_since >= int(CFG.get("idle_grace_sec", 300)):
                     log("idle: no Codex clients for grace period, exiting (timer/ensure will restart on next Codex launch)")
                     save_state(st)
+                    try:
+                        (STATE_DIR / "watch.pid").unlink(missing_ok=True)
+                    except OSError:
+                        pass
                     return 0
         time.sleep(max(5, int(CFG.get("poll_sec", POLL_SEC))))
     return 0
