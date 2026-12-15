@@ -40,6 +40,10 @@ supporting feature so you can see why a switch happened (and to whom).
   aggregate-view gap.)
 - **Guards** — single-instance lock, per-pane trigger cooldown, max
   3 switches/hour, dry-run mode.
+- **Configurable** — account pool enable/disable and pinning, per-account
+  quota floors, candidate selection strategy, custom resume prompt,
+  daemon-restart and notification toggles. Config hot-reloads each cycle;
+  no service restart needed to change policy.
 
 ## How it works
 
@@ -80,6 +84,13 @@ Or run it without installing: `./codex-auto-switch status`
 codex-auto-switch status            # all official accounts: 5h/7d usage + reset times
 codex-auto-switch status --watch    # refresh every 30s in place
 codex-auto-switch status --json     # machine-readable
+codex-auto-switch pool              # account pool: enabled/priority/thresholds
+codex-auto-switch pool disable <account>   # exclude from auto-switch candidates
+codex-auto-switch pool enable <account>
+codex-auto-switch pool pin <account>       # preferred target whenever usable
+codex-auto-switch switch <account>         # manual activate now (+daemon restart)
+codex-auto-switch config show       # effective configuration
+codex-auto-switch config set <key> <value>
 codex-auto-switch --once --dry-run  # single detection cycle, no actions taken
 codex-auto-switch                   # watch loop (normally run by systemd)
 ```
@@ -109,10 +120,46 @@ only the automatic `continue` is skipped.
 
 ## Configuration
 
+Optional JSON file at `~/.config/codex-auto-switch/config.json`
+(override with `CODEX_AUTO_SWITCH_CONFIG`). Missing file = defaults below.
+Edits apply on the next watcher cycle — no restart required.
+Manage it with `codex-auto-switch config show|set <key> <value>|path` and
+the `pool` commands; <account> selectors accept a provider id (or unique
+prefix), account email, or provider name.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `auto_switch` | `true` | Master switch. Off = detect + notify only, never switch. |
+| `auto_continue` | `true` | Send the resume prompt to restored panes after a switch. |
+| `continue_prompt` | `"continue"` | Prompt text sent after switching. Placeholders: `{account}`, `{previous_account}`, `{pane}`. Empty string disables prompting. |
+| `restart_daemon` | `true` | Restart `codex app-server daemon` after switching. |
+| `notify` | `true` | Desktop notifications (waiting / recovered / paused). |
+| `selection` | `"lowest_five_hour"` | Candidate ranking: `lowest_five_hour`, `lowest_weekly`, `earliest_reset`, `combined` (0.7·5h+0.3·7d), `pool_order` (per-account `priority`, lower first). |
+| `pinned_account` | `null` | Account (id/email/name) tried first whenever usable. Set via `pool pin` or `switch --pin`. |
+| `min_five_hour_remaining` | `0` | Candidates need at least this % of the 5h quota remaining (0–100). |
+| `min_weekly_remaining` | `0` | Candidates need at least this % of the 7-day quota remaining (0–100). |
+| `max_switches_per_hour` | `3` | Anti-flap guard. |
+| `poll_sec` / `wait_poll_sec` / `trigger_cooldown_sec` / `quota_periodic_sec` | 15 / 120 / 600 / 300 | Detection loop, no-account recheck, per-pane trigger cooldown, periodic quota warning. |
+| `accounts.<id-or-email>` | — | Per-account overrides: `enabled` (false = never an auto-switch candidate; manual `switch` still allowed), `priority`, `min_five_hour_remaining`, `min_weekly_remaining`. |
+
+Example:
+
+```json
+{
+  "continue_prompt": "继续刚才的工作，先汇报进度",
+  "selection": "combined",
+  "min_five_hour_remaining": 20,
+  "min_weekly_remaining": 10,
+  "accounts": {
+    "you@example.com": { "enabled": true, "priority": 1 },
+    "reserve@example.com": { "enabled": false }
+  }
+}
+```
+
 Environment variables: `CC_SWITCH_DB`, `CODEX_STATE_DB`,
-`CC_SWITCH_OAUTH_JSON` (paths), `CODEX_WATCH_DRYRUN=1` (preview mode).
-Timing/limits are constants at the top of the script (`POLL_SEC`,
-`WAIT_POLL_SEC`, `MAX_SWITCHES_PER_HOUR`, ...).
+`CC_SWITCH_OAUTH_JSON` (paths), `CODEX_AUTO_SWITCH_CONFIG` (config path),
+`CODEX_WATCH_DRYRUN=1` (preview mode).
 
 ## Limitations
 

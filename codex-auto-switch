@@ -4,14 +4,15 @@
 Trigger: a registered Herdr Codex session finishes a turn with a usage-limit
 error (rollout event_msg/task_complete error.codex_error_info), corroborated
 by the pane's detection buffer and by CC Switch quota (current account at
-100%). Then: switch to the healthiest official account, restart the Codex
-app-server daemon, and prompt the affected pane(s) with "continue".
+100%). Then: switch to the best eligible account (per config), restart the
+Codex app-server daemon, and prompt the affected pane(s) to continue.
 
 If no account has quota left: notify once and poll until one frees up, then
 switch and resume automatically.
 
 Modes: (default) loop forever; --once single cycle; --scan print all quotas;
---dry-run log intended actions without switching/prompting.
+--dry-run log intended actions without switching/prompting. Subcommands:
+status, config, pool, switch. See README "Configuration".
 """
 import argparse, fcntl, json, os, re, shutil, sqlite3, subprocess, sys, time
 from datetime import datetime
@@ -23,6 +24,9 @@ LOG_FILE = STATE_DIR / "watch.log"
 CC_DB = Path(os.environ.get("CC_SWITCH_DB", Path.home() / ".cc-switch/cc-switch.db"))
 STATE_DB = Path(os.environ.get("CODEX_STATE_DB", Path.home() / ".codex/state_5.sqlite"))
 OAUTH_DB = Path(os.environ.get("CC_SWITCH_OAUTH_JSON", Path.home() / ".cc-switch/codex_oauth_auth.json"))
+CONFIG_FILE = Path(os.environ.get(
+    "CODEX_AUTO_SWITCH_CONFIG",
+    Path.home() / ".config/codex-auto-switch/config.json"))
 # Official provider IDs are discovered from the CC Switch database at
 # runtime; no account-specific IDs are baked into this tool.
 FALLBACK_OFFICIAL = []
@@ -30,24 +34,56 @@ USAGE_CODES = ("usage_limit_exceeded", "subscription_sharing_usage_limit_exceede
                "subscription_sharing_usage_unavailable")
 PANE_MARKERS = ("hit your usage limit", "usage limit exceeded", "usage_limit_exceeded",
                 "rate limit exceeded", "out of credits", "try again at", "limit reached")
-POLL_SEC = 15
-WAIT_POLL_SEC = 120
-QUOTA_PERIODIC_SEC = 300
-TRIGGER_COOLDOWN_SEC = 600
-MAX_SWITCHES_PER_HOUR = 3
+SELECTIONS = ("lowest_five_hour", "lowest_weekly", "earliest_reset", "combined", "pool_order")
+
+DEFAULT_CONFIG = {
+    "auto_switch": True,
+    "auto_continue": True,
+    "continue_prompt": "continue",
+    "restart_daemon": True,
+    "notify": True,
+    "selection": "lowest_five_hour",
+    "min_five_hour_remaining": 0,
+    "min_weekly_remaining": 0,
+    "pinned_account": None,
+    "max_switches_per_hour": 3,
+    "poll_sec": 15,
+    "wait_poll_sec": 120,
+    "trigger_cooldown_sec": 600,
+    "quota_periodic_sec": 300,
+    "accounts": {},
+}
+# Fallback aliases (config values always take precedence).
+POLL_SEC = DEFAULT_CONFIG["poll_sec"]
+WAIT_POLL_SEC = DEFAULT_CONFIG["wait_poll_sec"]
+TRIGGER_COOLDOWN_SEC = DEFAULT_CONFIG["trigger_cooldown_sec"]
+QUOTA_PERIODIC_SEC = DEFAULT_CONFIG["quota_periodic_sec"]
+BOOL_KEYS = ("auto_switch", "auto_continue", "restart_daemon", "notify")
+INT_RANGES = {
+    "min_five_hour_remaining": (0, 100), "min_weekly_remaining": (0, 100),
+    "max_switches_per_hour": (0, 100), "poll_sec": (5, 3600),
+    "wait_poll_sec": (30, 86400), "trigger_cooldown_sec": (0, 86400),
+    "quota_periodic_sec": (30, 86400),
+}
+STR_KEYS = ("continue_prompt", "pinned_account")
 
 DRY_RUN = False
+CFG = dict(DEFAULT_CONFIG)
+_WARNED_CONFIG = set()
 
 def log(msg):
     line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}"
     print(line, flush=True)
     try:
+        LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
         with open(LOG_FILE, "a", encoding="utf-8") as f:
             f.write(line + "\n")
     except OSError:
         pass
 
 def notify(title, body, urgency="critical"):
+    if not CFG.get("notify", True):
+        return
     exe = shutil.which("notify-send")
     if not exe:
         return
@@ -59,6 +95,146 @@ def notify(title, body, urgency="critical"):
 
 def run(cmd, timeout=60):
     return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+
+# ---------------- Config ----------------
+
+def load_raw_config():
+    try:
+        d = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except FileNotFoundError:
+        return {}
+    except Exception as e:
+        log(f"WARN config read {CONFIG_FILE}: {e}")
+        return {}
+
+def save_raw_config(raw):
+    CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = CONFIG_FILE.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(raw, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(tmp, CONFIG_FILE)
+
+def _valid_value(key, value):
+    if key in BOOL_KEYS:
+        return isinstance(value, bool)
+    if key in INT_RANGES:
+        lo, hi = INT_RANGES[key]
+        return isinstance(value, int) and not isinstance(value, bool) and lo <= value <= hi
+    if key in STR_KEYS:
+        return value is None and key == "pinned_account" or isinstance(value, str)
+    if key == "selection":
+        return value in SELECTIONS
+    if key == "accounts":
+        return isinstance(value, dict)
+    return False
+
+def load_config():
+    """Effective config = defaults merged with CONFIG_FILE (invalid keys fall back)."""
+    raw = load_raw_config()
+    cfg = dict(DEFAULT_CONFIG)
+    cfg["accounts"] = {}
+    for key, value in raw.items():
+        if key not in DEFAULT_CONFIG:
+            continue
+        if _valid_value(key, value):
+            cfg[key] = value
+        elif key not in _WARNED_CONFIG:
+            _WARNED_CONFIG.add(key)
+            log(f"WARN config key {key} invalid value {value!r}; using default")
+    if isinstance(cfg.get("accounts"), dict):
+        cleaned = {}
+        for acct, acfg in cfg["accounts"].items():
+            if not isinstance(acfg, dict):
+                continue
+            entry = {}
+            if isinstance(acfg.get("enabled"), bool):
+                entry["enabled"] = acfg["enabled"]
+            if isinstance(acfg.get("priority"), int) and not isinstance(acfg.get("priority"), bool):
+                entry["priority"] = acfg["priority"]
+            for k in ("min_five_hour_remaining", "min_weekly_remaining"):
+                v = acfg.get(k)
+                if isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= 100:
+                    entry[k] = v
+            cleaned[str(acct)] = entry
+        cfg["accounts"] = cleaned
+    else:
+        cfg["accounts"] = {}
+    return cfg
+
+def account_cfg_for(q, cfg):
+    """Per-account overrides matched by provider id, email, or provider name."""
+    if not q:
+        return {}
+    entry = {}
+    email = account_email(q["id"], q.get("name", ""))
+    for key in (q["id"], email, q.get("name", "")):
+        hit = cfg.get("accounts", {}).get(key)
+        if isinstance(hit, dict):
+            entry.update(hit)
+    return entry
+
+def matches_selector(q, selector):
+    if not selector:
+        return False
+    sel = str(selector)
+    email = account_email(q["id"], q.get("name", ""))
+    return (sel == q["id"] or sel == email or sel == q.get("name", "")
+            or q["id"].startswith(sel) or email.lower().startswith(sel.lower()))
+
+def effective_thresholds(q, cfg):
+    acfg = account_cfg_for(q, cfg)
+    five_min = acfg.get("min_five_hour_remaining", cfg.get("min_five_hour_remaining", 0))
+    seven_min = acfg.get("min_weekly_remaining", cfg.get("min_weekly_remaining", 0))
+    return five_min, seven_min
+
+def usable(q, cfg):
+    if not q or not q.get("ok") or q.get("five") is None:
+        return False
+    if not account_cfg_for(q, cfg).get("enabled", True):
+        return False
+    if q["five"] >= 100 or (q.get("seven") is not None and q["seven"] >= 100):
+        return False
+    five_min, seven_min = effective_thresholds(q, cfg)
+    if (100 - q["five"]) < five_min:
+        return False
+    if q.get("seven") is not None and (100 - q["seven"]) < seven_min:
+        return False
+    return True
+
+def parse_iso(s):
+    try:
+        return datetime.fromisoformat(str(s).replace("Z", "+00:00"))
+    except Exception:
+        return None
+
+def sort_candidates(cands, cfg):
+    strategy = cfg.get("selection", "lowest_five_hour")
+    def seven(q):
+        return q["seven"] if q.get("seven") is not None else 0
+    if strategy == "lowest_weekly":
+        cands.sort(key=lambda q: (seven(q), q["five"]))
+    elif strategy == "earliest_reset":
+        def reset_ts(q):
+            dt = parse_iso(q.get("resets5"))
+            return dt.timestamp() if dt else float("inf")
+        cands.sort(key=lambda q: (reset_ts(q), q["five"]))
+    elif strategy == "combined":
+        cands.sort(key=lambda q: 0.7 * q["five"] + 0.3 * seven(q))
+    elif strategy == "pool_order":
+        def prio(q):
+            return account_cfg_for(q, cfg).get("priority", 0)
+        cands.sort(key=lambda q: (prio(q), q["five"]))
+    else:  # lowest_five_hour
+        cands.sort(key=lambda q: (q["five"], seven(q)))
+    pinned = cfg.get("pinned_account")
+    if pinned:
+        for i, q in enumerate(cands):
+            if matches_selector(q, pinned):
+                cands.insert(0, cands.pop(i))
+                break
+    return cands
+
+# ---------------- State ----------------
 
 def load_state():
     try:
@@ -112,11 +288,7 @@ def cc_quota(provider_id):
             "five": five.get("utilization"), "seven": seven.get("utilization"),
             "resets5": five.get("resetsAt"), "resets7": seven.get("resetsAt")}
 
-def usable(q):
-    return bool(q and q.get("ok") and q.get("five") is not None
-                and q["five"] < 100 and (q.get("seven") is None or q["seven"] < 100))
-
-def scan_candidates():
+def scan_candidates(cfg):
     cur = current_provider_id()
     results = []
     for pid, _name in official_providers():
@@ -124,8 +296,8 @@ def scan_candidates():
         if q:
             q["current"] = (pid == cur)
             results.append(q)
-    cands = [q for q in results if usable(q) and not q["current"]]
-    cands.sort(key=lambda q: (q["five"], q["seven"] if q["seven"] is not None else 0))
+    cands = [q for q in results if usable(q, cfg) and not q["current"]]
+    sort_candidates(cands, cfg)
     return results, cands
 
 # ---------------- Herdr ----------------
@@ -229,17 +401,24 @@ def scan_rollouts(st, session_ids, from_start=False):
 
 # ---------------- Actions ----------------
 
-def switch_and_resume(candidate, pane_ids, st):
+def render_prompt(template, candidate, previous_email, pane):
+    text = template or ""
+    text = text.replace("{account}", account_email(candidate["id"], candidate.get("name", "")))
+    text = text.replace("{previous_account}", previous_email or "")
+    text = text.replace("{pane}", pane)
+    return text.strip()
+
+def switch_and_resume(candidate, pane_ids, st, cfg, previous_email=""):
     now = time.time()
     recent = [t for t in st.get("switch_times", []) if now - t < 3600]
     st["switch_times"] = recent
-    if len(recent) >= MAX_SWITCHES_PER_HOUR:
+    if len(recent) >= cfg.get("max_switches_per_hour", 3):
         log("GUARD too many switches in last hour; pausing")
         notify("Codex 切号暂停", "一小时内切号次数过多，已暂停自动切换，请人工检查。")
         return False
     log(f"ACTION switch -> {candidate['name']} ({candidate['id']}) five={candidate['five']} seven={candidate['seven']}")
     if DRY_RUN:
-        log(f"DRY-RUN would prompt continue to panes: {pane_ids}")
+        log(f"DRY-RUN would prompt {cfg.get('continue_prompt')!r} to panes: {pane_ids}")
         return True
     r = run(["cc-switch", "-a", "codex", "provider", "switch", candidate["id"]], timeout=120)
     if r.returncode != 0:
@@ -247,20 +426,30 @@ def switch_and_resume(candidate, pane_ids, st):
         return False
     recent.append(now)
     st["switch_times"] = recent
-    log("ACTION daemon restart")
-    try:
-        r = run(["codex", "app-server", "daemon", "restart"], timeout=300)
-        log(f"daemon restart rc={r.returncode} tail={r.stdout.strip()[-200:]}")
-    except Exception as e:
-        log(f"WARN daemon restart: {e}")
-    for _ in range(10):
+    if cfg.get("restart_daemon", True):
+        log("ACTION daemon restart")
         try:
-            v = run(["codex", "app-server", "daemon", "version"], timeout=30)
-            if '"running"' in v.stdout:
-                break
-        except Exception:
-            pass
-        time.sleep(5)
+            r = run(["codex", "app-server", "daemon", "restart"], timeout=300)
+            log(f"daemon restart rc={r.returncode} tail={r.stdout.strip()[-200:]}")
+        except Exception as e:
+            log(f"WARN daemon restart: {e}")
+        for _ in range(10):
+            try:
+                v = run(["codex", "app-server", "daemon", "version"], timeout=30)
+                if '"running"' in v.stdout:
+                    break
+            except Exception:
+                pass
+            time.sleep(5)
+    else:
+        log("SKIP daemon restart (restart_daemon=false)")
+    if not cfg.get("auto_continue", True):
+        log("SKIP continue prompts (auto_continue=false)")
+        return True
+    prompt_template = cfg.get("continue_prompt", "continue")
+    if not str(prompt_template).strip():
+        log("SKIP continue prompts (empty continue_prompt)")
+        return True
     for pane in pane_ids:
         # Pane may transiently report "working" right after daemon restart;
         # wait for it to settle (the usage-limit dialog also needs dismissing).
@@ -289,19 +478,32 @@ def switch_and_resume(candidate, pane_ids, st):
         if status not in ("idle", "done", None):
             log(f"SKIP continue pane={pane} status={status}")
             continue
-        log(f"ACTION continue -> pane={pane}")
+        text = render_prompt(str(prompt_template), candidate, previous_email, pane)
+        log(f"ACTION continue -> pane={pane} prompt={text!r}")
         try:
-            r = run(["herdr", "agent", "prompt", pane, "continue", "--wait", "--timeout", "300000"],
+            r = run(["herdr", "agent", "prompt", pane, text, "--wait", "--timeout", "300000"],
                     timeout=330)
             log(f"continue pane={pane} rc={r.returncode}")
         except Exception as e:
             log(f"WARN continue pane={pane}: {e}")
     return True
 
-def handle_exhausted(st, affected):
+def handle_exhausted(st, affected, cfg):
     """affected: dict pane_id -> session_id"""
     pane_ids = sorted(affected.keys())
-    results, cands = scan_candidates()
+    cur_id = current_provider_id()
+    prev_name = ""
+    for pid, name in official_providers():
+        if pid == cur_id:
+            prev_name = name
+            break
+    previous_email = account_email(cur_id, prev_name) if cur_id else ""
+    if not cfg.get("auto_switch", True):
+        log(f"auto_switch=false: exhausted panes={pane_ids}; not switching (prev={previous_email})")
+        notify("Codex 当前账号额度已用尽",
+               "auto_switch 已关闭：不会自动切换账号。请手动切换后继续会话。", "normal")
+        return False
+    results, cands = scan_candidates(cfg)
     for q in results:
         log(f"scan {q['name']} ok={q['ok']} five={q['five']} seven={q['seven']} cur={q['current']}")
     if cands:
@@ -309,7 +511,7 @@ def handle_exhausted(st, affected):
             notify("Codex 额度已恢复", f"已找到可用账号 {cands[0]['name']}，正在切换并恢复会话。", "normal")
         st["waiting"] = None
         save_state(st)
-        return switch_and_resume(cands[0], pane_ids, st)
+        return switch_and_resume(cands[0], pane_ids, st, cfg, previous_email)
     earliest = None
     for q in results:
         if q.get("resets5"):
@@ -376,21 +578,35 @@ def bar(pct):
     filled = max(0, min(10, int(round(pct / 10))))
     return "█" * filled + "░" * (10 - filled)
 
-def print_status(json_only=False):
-    results, cands = scan_candidates()
+def print_status(cfg, json_only=False):
+    results, cands = scan_candidates(cfg)
     if json_only:
-        print(json.dumps({"results": results, "candidates": [c["id"] for c in cands]},
-                         indent=1, ensure_ascii=False))
+        print(json.dumps({"config": cfg, "results": results,
+                          "candidates": [c["id"] for c in cands]}, indent=1, ensure_ascii=False))
         return
     print(f"CC Switch 官方账号额度 · {time.strftime('%m-%d %H:%M:%S')}")
+    print(f"策略: selection={cfg.get('selection')} 门槛 5h剩≥{cfg.get('min_five_hour_remaining')}% "
+          f"周剩≥{cfg.get('min_weekly_remaining')}% 自动切换={'开' if cfg.get('auto_switch') else '关'} "
+          f"续跑提示词={cfg.get('continue_prompt')!r}")
     print(f"{'':3} {'账号':38} {'5h':14} {'5h 重置':18} {'7d':14} {'7d 重置':18} 状态")
     for q in results:
         mark = "▶" if q.get("current") else " "
         email = account_email(q["id"], q.get("name", ""))
+        acfg = account_cfg_for(q, cfg)
+        disabled = not acfg.get("enabled", True)
         if q.get("ok"):
             five = f"{bar(q['five'])} {q['five']:.0f}%"
             seven = f"{bar(q['seven'])} {q['seven']:.0f}%" if q.get("seven") is not None else "-"
-            state = "可用" if usable(q) else "已满"
+            if disabled:
+                state = "停用(不自动切)"
+            elif q.get("current") and usable(q, cfg):
+                state = "当前·可用"
+            elif q in cands:
+                state = "可用"
+                if cfg.get("pinned_account") and matches_selector(q, cfg.get("pinned_account")):
+                    state = "可用·置顶"
+            else:
+                state = "已满/低于门槛"
             print(f"{mark:3} {email:38} {five:14} {fmt_reset(q.get('resets5')):18} "
                   f"{seven:14} {fmt_reset(q.get('resets7')):18} {state}")
         else:
@@ -399,27 +615,192 @@ def print_status(json_only=False):
         print(f"最佳可切换: {account_email(cands[0]['id'], cands[0].get('name',''))}"
               f" (5h {cands[0]['five']:.0f}%, 7d {cands[0]['seven']:.0f}%)")
     else:
-        print("最佳可切换: 无（所有官方账号额度已满或不可用）")
+        print("最佳可切换: 无（所有官方账号额度已满、低于门槛、停用或不可用）")
 
-def status_watch():
+def status_watch(cfg):
     try:
         while True:
             print("\033[2J\033[H", end="")
-            print_status()
+            print_status(load_config())
             print("\n每 30 秒刷新 · Ctrl-C 退出")
             time.sleep(30)
     except KeyboardInterrupt:
         pass
 
+# ---------------- Account resolution / pool / switch / config cmds ----------------
+
+def resolve_account(selector):
+    """Resolve a selector (id/prefix/email/name) to (provider_id, name). Unique match required."""
+    rows = official_providers()
+    matches = []
+    for pid, name in rows:
+        q = {"id": pid, "name": name}
+        if matches_selector(q, selector):
+            matches.append((pid, name))
+    if len(matches) == 1:
+        return matches[0]
+    if not matches:
+        print(f"未找到账号: {selector}", file=sys.stderr)
+        print("可用账号（id / 邮箱）:", file=sys.stderr)
+        for pid, name in rows:
+            print(f"  {pid}  {account_email(pid, name)}", file=sys.stderr)
+        return None
+    print(f"选择器不唯一: {selector} -> {[m[0] for m in matches]}", file=sys.stderr)
+    return None
+
+def save_account_cfg(provider_id, patch):
+    raw = load_raw_config()
+    accounts = raw.get("accounts") if isinstance(raw.get("accounts"), dict) else {}
+    entry = accounts.get(provider_id) if isinstance(accounts.get(provider_id), dict) else {}
+    entry.update(patch)
+    accounts[provider_id] = entry
+    raw["accounts"] = accounts
+    save_raw_config(raw)
+
+def cmd_pool(args):
+    cfg = load_config()
+    cur = current_provider_id()
+    if not args:
+        print(f"{'':3} {'账号':38} {'启用':6} {'优先级':8} {'5h剩门槛':10} {'周剩门槛':10} 标记")
+        for pid, name in official_providers():
+            q = {"id": pid, "name": name}
+            acfg = account_cfg_for(q, cfg)
+            email = account_email(pid, name)
+            marks = []
+            if pid == cur:
+                marks.append("当前")
+            if cfg.get("pinned_account") and matches_selector(q, cfg.get("pinned_account")):
+                marks.append("置顶")
+            print(f"{'▶' if pid == cur else ' ':3} {email:38} "
+                  f"{'是' if acfg.get('enabled', True) else '否':6} "
+                  f"{acfg.get('priority', 0):8} "
+                  f"{acfg.get('min_five_hour_remaining', cfg.get('min_five_hour_remaining', 0)):10} "
+                  f"{acfg.get('min_weekly_remaining', cfg.get('min_weekly_remaining', 0)):10} "
+                  f"{' '.join(marks)}  ({pid[:8]}…)")
+        return 0
+    cmd = args[0]
+    if cmd in ("enable", "disable", "pin", "unpin") and len(args) >= 2:
+        resolved = resolve_account(args[1])
+        if not resolved:
+            return 2
+        pid, name = resolved
+        if cmd == "enable":
+            save_account_cfg(pid, {"enabled": True})
+            print(f"已启用自动切换候选: {account_email(pid, name)}")
+        elif cmd == "disable":
+            save_account_cfg(pid, {"enabled": False})
+            print(f"已停用（不再作为自动切换候选）: {account_email(pid, name)}")
+        elif cmd == "pin":
+            raw = load_raw_config()
+            raw["pinned_account"] = pid
+            save_raw_config(raw)
+            print(f"已置顶为自动切换首选: {account_email(pid, name)}")
+        else:
+            raw = load_raw_config()
+            raw["pinned_account"] = None
+            save_raw_config(raw)
+            print("已取消置顶。")
+        return 0
+    if cmd == "priority" and len(args) >= 3:
+        resolved = resolve_account(args[1])
+        if not resolved:
+            return 2
+        try:
+            prio = int(args[2])
+        except ValueError:
+            print("priority 必须是整数（越小越优先，仅 selection=pool_order 时生效）", file=sys.stderr)
+            return 2
+        pid, name = resolved
+        save_account_cfg(pid, {"priority": prio})
+        print(f"优先级已设为 {prio}: {account_email(pid, name)}")
+        return 0
+    print(__doc__.split("Subcommands:")[-1].strip(), file=sys.stderr)
+    return 2
+
+def cmd_switch(args):
+    """Manual activate: switch now via CC Switch (+ optional daemon restart / pin)."""
+    global DRY_RUN
+    pin = "--pin" in args
+    no_restart = "--no-restart" in args
+    if "--dry-run" in args:
+        DRY_RUN = True
+    positional = [a for a in args if not a.startswith("--")]
+    if not positional:
+        print("用法: codex-auto-switch switch <账号(selector)> [--pin] [--no-restart] [--dry-run]", file=sys.stderr)
+        return 2
+    resolved = resolve_account(positional[0])
+    if not resolved:
+        return 2
+    pid, name = resolved
+    cfg = load_config()
+    candidate = {"id": pid, "name": name, "five": None, "seven": None}
+    print(f"手动切换 -> {account_email(pid, name)} ({pid}) pin={pin} no_restart={no_restart} dry_run={DRY_RUN}")
+    if DRY_RUN:
+        return 0
+    r = run(["cc-switch", "-a", "codex", "provider", "switch", pid], timeout=120)
+    if r.returncode != 0:
+        print(f"切换失败 rc={r.returncode}: {r.stdout[:300]} {r.stderr[:300]}", file=sys.stderr)
+        return 1
+    if pin:
+        raw = load_raw_config()
+        raw["pinned_account"] = pid
+        save_raw_config(raw)
+        print("已置顶（后续自动切换优先选此账号）。")
+    if not no_restart:
+        log(f"manual switch: daemon restart -> {name}")
+        try:
+            run(["codex", "app-server", "daemon", "restart"], timeout=300)
+        except Exception as e:
+            log(f"WARN manual daemon restart: {e}")
+    print("完成。已打开的 Codex 会话在下一轮请求起使用新账号。")
+    return 0
+
+def parse_config_value(text):
+    if text in ("true", "false"):
+        return text == "true"
+    if text == "null":
+        return None
+    try:
+        return int(text)
+    except ValueError:
+        return text
+
+def cmd_config(args):
+    if not args or args[0] == "show":
+        cfg = load_config()
+        print(f"# config file: {CONFIG_FILE} ({'存在' if CONFIG_FILE.exists() else '不存在，使用默认值'})")
+        print(json.dumps(cfg, indent=1, ensure_ascii=False))
+        return 0
+    if args[0] == "path":
+        print(CONFIG_FILE)
+        return 0
+    if args[0] == "set" and len(args) >= 3:
+        key, raw_val = args[1], " ".join(args[2:])
+        value = parse_config_value(raw_val)
+        if key not in DEFAULT_CONFIG:
+            print(f"未知配置键: {key}（可选: {', '.join(sorted(DEFAULT_CONFIG))}）", file=sys.stderr)
+            return 2
+        if not _valid_value(key, value):
+            print(f"值不合法: {key}={value!r}", file=sys.stderr)
+            return 2
+        raw = load_raw_config()
+        raw[key] = value
+        save_raw_config(raw)
+        print(f"已设置 {key} = {value!r}（看门狗下一轮自动生效，无需重启）")
+        return 0
+    print("用法: codex-auto-switch config [show|path|set <键> <值>]", file=sys.stderr)
+    return 2
+
 # ---------------- Main loop ----------------
 
-def cycle(st, from_start=False):
+def cycle(st, cfg, from_start=False):
     panes = registered_codex_panes()
     by_session = {p["session"]: p for p in panes}
     hit_sessions = scan_rollouts(st, [p["session"] for p in panes], from_start=from_start)
     affected = {}
     now = time.time()
     cooldowns = st.setdefault("trigger_cooldown", {})
+    cooldown_sec = cfg.get("trigger_cooldown_sec", TRIGGER_COOLDOWN_SEC)
     for sid in hit_sessions:
         p = by_session.get(sid)
         if p:
@@ -427,7 +808,7 @@ def cycle(st, from_start=False):
     for p in panes:
         if p["pane"] in affected:
             continue
-        if now - cooldowns.get(p["pane"], 0) < TRIGGER_COOLDOWN_SEC:
+        if now - cooldowns.get(p["pane"], 0) < cooldown_sec:
             continue
         if p.get("status") in ("idle", "done") and pane_marker_hit(p["pane"]):
             log(f"EVENT pane marker pane={p['pane']} session={p['session']}")
@@ -443,13 +824,13 @@ def cycle(st, from_start=False):
         if not confirmed:
             log("IGNORE trigger: current account quota not exhausted (false marker)")
             return
-        handle_exhausted(st, affected)
+        handle_exhausted(st, affected, cfg)
         save_state(st)
         return
     waiting = st.get("waiting")
     if waiting:
         last = st.get("last_wait_scan", 0)
-        if now - last >= WAIT_POLL_SEC:
+        if now - last >= cfg.get("wait_poll_sec", WAIT_POLL_SEC):
             st["last_wait_scan"] = now
             save_state(st)
             panes_now = {p["pane"]: p["session"] for p in panes}
@@ -457,9 +838,9 @@ def cycle(st, from_start=False):
                    if pane in panes_now}
             if aff:
                 log(f"WAITING recheck panes={sorted(aff.keys())}")
-                handle_exhausted(st, aff)
+                handle_exhausted(st, aff, cfg)
                 save_state(st)
-    if now - st.get("last_periodic_quota", 0) >= QUOTA_PERIODIC_SEC:
+    if now - st.get("last_periodic_quota", 0) >= cfg.get("quota_periodic_sec", QUOTA_PERIODIC_SEC):
         st["last_periodic_quota"] = now
         save_state(st)
         cur = current_provider_id()
@@ -474,17 +855,25 @@ def cycle(st, from_start=False):
                        "当前账号 5h/周额度已用尽，未检测到耗尽事件。请检查 session 后手动继续。", "normal")
 
 def main():
-    global DRY_RUN
-    if len(sys.argv) > 1 and sys.argv[1] == "status":
+    global DRY_RUN, CFG
+    argv = sys.argv[1:]
+    if argv and argv[0] == "status":
         STATE_DIR.mkdir(parents=True, exist_ok=True)
-        rest = sys.argv[2:]
+        CFG = load_config()
+        rest = argv[1:]
         if "--watch" in rest:
-            status_watch()
+            status_watch(CFG)
         elif "--json" in rest:
-            print_status(json_only=True)
+            print_status(CFG, json_only=True)
         else:
-            print_status()
+            print_status(CFG)
         return 0
+    if argv and argv[0] == "pool":
+        return cmd_pool(argv[1:])
+    if argv and argv[0] == "switch":
+        return cmd_switch(argv[1:])
+    if argv and argv[0] == "config":
+        return cmd_config(argv[1:])
     ap = argparse.ArgumentParser()
     ap.add_argument("--once", action="store_true")
     ap.add_argument("--scan", action="store_true")
@@ -500,20 +889,25 @@ def main():
         print("another instance is running", file=sys.stderr)
         return 2
     if args.scan:
-        results, cands = scan_candidates()
-        print(json.dumps({"results": results, "candidates": [c["id"] for c in cands]}, indent=1, ensure_ascii=False))
+        CFG = load_config()
+        results, cands = scan_candidates(CFG)
+        print(json.dumps({"config": CFG, "results": results, "candidates": [c["id"] for c in cands]}, indent=1, ensure_ascii=False))
         return 0
     st = load_state()
-    log(f"start once={args.once} dry_run={DRY_RUN} waiting={bool(st.get('waiting'))}")
+    CFG = load_config()
+    log(f"start once={args.once} dry_run={DRY_RUN} waiting={bool(st.get('waiting'))} "
+        f"auto_switch={CFG.get('auto_switch')} selection={CFG.get('selection')} "
+        f"continue_prompt={CFG.get('continue_prompt')!r}")
     while True:
         try:
-            cycle(st, from_start=args.from_start)
+            CFG = load_config()  # hot-reload: config edits apply next cycle
+            cycle(st, CFG, from_start=args.from_start)
             save_state(st)
         except Exception as e:
             log(f"ERROR cycle: {type(e).__name__}: {e}")
         if args.once:
             break
-        time.sleep(POLL_SEC)
+        time.sleep(max(5, int(CFG.get("poll_sec", POLL_SEC))))
     return 0
 
 if __name__ == "__main__":

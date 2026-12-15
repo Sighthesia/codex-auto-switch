@@ -1,0 +1,42 @@
+# codex-auto-switch
+
+Auto-switch Codex ChatGPT accounts (via CC Switch CLI) when a session hits a
+usage limit, restart the Codex app-server daemon, and resume Herdr panes.
+
+## Layout
+
+- `codex-auto-switch` — single-file Python 3 program (stdlib only):
+  watch loop, `status` quota view, `config`/`pool`/`switch` commands.
+- `codex-auto-switch.service` — systemd user unit (`%h/.local/bin/...`).
+- `install.sh` — installs both and enables the service.
+
+## Invariants
+
+- CC Switch is the single source of truth for accounts and quotas. Drive it
+  through its CLI (`provider quota/switch`); read its DB read-only only.
+  Never write the CC Switch DB directly.
+- No account-specific IDs, emails, tokens, or local paths in the repo.
+  Provider IDs are discovered from the CC Switch DB at runtime.
+- Detection is event-first: rollout `task_complete` errors with
+  `codex_error_info=usage_limit_exceeded`, corroborated by pane markers and
+  quota confirmation. `logs_2.sqlite` carries no such events — don't use it.
+- Runtime state/logs: `~/.local/state/codex-auto-switch/`; user config:
+  `~/.config/codex-auto-switch/config.json` (hot-reloaded each cycle).
+
+## Verify before committing
+
+```bash
+python3 -m py_compile codex-auto-switch
+./codex-auto-switch status
+CODEX_AUTO_SWITCH_CONFIG=/tmp/test-config.json ./codex-auto-switch config show
+CODEX_AUTO_SWITCH_CONFIG=/tmp/test-config.json ./codex-auto-switch --once --dry-run
+```
+
+After changing the script, sync the installed copy and restart the service:
+
+```bash
+install -m 0755 codex-auto-switch ~/.local/bin/codex-auto-switch
+install -m 0644 codex-auto-switch.service ~/.config/systemd/user/codex-auto-switch.service
+systemctl --user daemon-reload
+systemctl --user restart codex-auto-switch.service
+```
