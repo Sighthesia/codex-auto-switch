@@ -753,13 +753,18 @@ def _select_workspace_and_continue(mk, pid, tid, expected_ws, plan_type):
     if not chosen:
         team = re.compile(r"team|business|enterprise|团队|企业", re.I)
         personal = re.compile(r"personal|个人", re.I)
-        if plan_type in ("team", "business", "enterprise", "self_serve_business_prolite", "self_serve_business") or \
-                any(team.search(r.get("label") or "") for r in radios):
-            cands = [r for r in radios if not personal.search(r.get("label") or "")]
-            chosen = cands[0] if cands else radios[0]
+        non_personal = [r for r in radios if not personal.search(r.get("label") or "")]
+        personal_opts = [r for r in radios if personal.search(r.get("label") or "")]
+        team_opts = [r for r in radios if team.search(r.get("label") or "")]
+        if len(radios) == 1:
+            chosen = radios[0]
+        elif plan_type in ("team", "business", "enterprise", "self_serve_business_prolite", "self_serve_business"):
+            chosen = (team_opts or non_personal or radios)[0]
+        elif team_opts or (personal_opts and non_personal):
+            # Unknown plan / new account: prefer the non-personal (Team/workspace) option.
+            chosen = (team_opts or non_personal)[0]
         else:
-            cands = [r for r in radios if personal.search(r.get("label") or "")]
-            chosen = cands[0] if cands else radios[0]
+            chosen = (personal_opts or radios)[0]
     val = chosen.get("value") or ""
     pick_expr = ("(()=>{const rs=[...document.querySelectorAll('input[type=radio]')];"
                  f"let r=rs.find(x=>x.value==={json.dumps(val)});"
