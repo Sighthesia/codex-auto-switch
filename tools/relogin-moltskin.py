@@ -708,6 +708,8 @@ class Moltskin:
     def create_or_update_profile(self, name, email, password, totp_secret, email_profile_id=None):
         body = {
             "name": name,
+            # Moltskin 所属模块：ai_web（界面显示“AI 网页”）
+            "module": "ai_web",
             "startup_page": "custom",
             "startup_urls": ["https://chatgpt.com/"],
             "account_username": email,

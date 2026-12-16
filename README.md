@@ -370,7 +370,8 @@ codex-auto-switch-relogin --add < credentials.txt
 ```
 
 The script parses `email---password---2FA secret`, creates (or updates) the
-Moltskin profile named after the email with encrypted credentials, drives
+Moltskin profile named after the email (module set to AI Web) with encrypted
+credentials, drives
 ChatGPT email -> password -> TOTP login, waits in the visible window if SMS /
 email / CAPTCHA verification is required, then runs the browser OAuth flow,
 writes a new CC Switch account entry (backup + locks + GUI restart), waits for

@@ -308,7 +308,8 @@ codex-auto-switch-relogin --add 'email@example.com---PASSWORD---BASE32TOTPSECRET
 codex-auto-switch-relogin --add < credentials.txt
 ```
 
-脚本解析 `邮箱---密码---2FA密钥`，创建（或更新）以邮箱命名的 Moltskin 配置并加密保存凭据，
+脚本解析 `邮箱---密码---2FA密钥`，创建（或更新）以邮箱命名的 Moltskin 配置
+（所属模块设为 AI 网页）并加密保存凭据，
 自动完成 ChatGPT 邮箱 -> 密码 -> TOTP 登录；遇到手机/邮箱/人机验证会在可见窗口等待人工完成，
 完成后自动继续 OAuth、备份并原子写入 CC Switch 账号存储、重启 GUI、等待自动生成官方卡，
 并在 CC Switch 4.0.54 漏写 `meta.providerType` 时自动补上 `codex_oauth`。
