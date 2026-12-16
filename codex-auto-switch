@@ -326,6 +326,8 @@ _STR = {
         "sess_hint": "↑↓ 选择 · Enter 在此终端续聊 · Esc 返回",
         "src_line": "数据来源: cc-switch CLI 实时查询{fb} · 更新于 {time}",
         "cached_suffix": "（缓存，未重新查询）",
+        "snap_info": "上次查询: {queried} · 缓存至下次重置 {valid} 前有效",
+        "snap_valid": "缓存至 {valid}",
         "pol_merge_sessions": "自动合并会话",
         "sec_accounts": "账号", "sec_policy": "策略", "reset_past": "已过",
         "tip_merge_off": "提示：多账号 session 在原生列表中按账号隔离；开启「自动合并会话」可在切号后自动合并（或按 S 跨账号查找）。",
@@ -381,6 +383,8 @@ _STR = {
         "sess_hint": "↑↓ select · Enter resume here · Esc back",
         "src_line": "Data source: live cc-switch CLI query{fb} · updated {time}",
         "cached_suffix": " (cached — not re-queried)",
+        "snap_info": "Last queried: {queried} · cached until next reset {valid}",
+        "snap_valid": "cached to {valid}",
         "pol_merge_sessions": "Auto-merge sessions",
         "sec_accounts": "Accounts", "sec_policy": "Policy", "reset_past": "past",
         "tip_merge_off": "Tip: sessions are isolated per account in the native picker; enable Auto-merge sessions in the TUI to merge them after switching (or press S to browse all).",
@@ -705,6 +709,8 @@ def scan_candidates(cfg):
     sort_candidates(cands, cfg)
     return results, cands
 
+_SNAP_META = {"saved_at": 0, "valid_until": 0, "from_cache": False}
+
 def _snapshot_valid_until(results, saved_at, fallback_ttl=120):
     """Earliest future quota reset across results (epoch). Until then the
     snapshot's numbers can only drift with usage; at the reset they change
@@ -771,10 +777,15 @@ def scan_candidates_cached(cfg, force=False):
     if not force and ttl > 0:
         snap = _load_quota_snapshot(fallback_ttl=ttl)
         if snap and time.time() < snap[3]:
+            _SNAP_META.update({"saved_at": snap[0], "valid_until": snap[3], "from_cache": True})
             return snap[1], snap[2], True
     results, cands = scan_candidates(cfg)
+    _SNAP_META.update({"saved_at": 0, "valid_until": 0, "from_cache": False})
     if ttl > 0:
         _save_quota_snapshot(results, cands, fallback_ttl=ttl)
+        snap = _load_quota_snapshot(fallback_ttl=ttl)
+        if snap:
+            _SNAP_META.update({"saved_at": snap[0], "valid_until": snap[3], "from_cache": False})
     return results, cands, False
 
 # ---------------- Herdr ----------------
@@ -1949,13 +1960,15 @@ def _ineligible_reason(q, cfg):
         return s("reason_seven_floor", cfg)
     return s("st_full", cfg)
 
-def fmt_reset(iso):
+def fmt_reset(iso, ref_ts=None):
     if not iso:
         return "?"
     try:
         dt = datetime.fromisoformat(str(iso).replace("Z", "+00:00"))
         local = dt.astimezone()
-        secs = int((local - datetime.now().astimezone()).total_seconds())
+        ref = (datetime.fromtimestamp(ref_ts, tz=timezone.utc).astimezone()
+               if ref_ts else datetime.now().astimezone())
+        secs = int((local - ref).total_seconds())
         if secs <= 0:
             rel = "已过去"
         elif secs < 3600:
@@ -1994,7 +2007,7 @@ def trunc_disp(text, width):
         cur += cw
     return out + ("…" if width >= 1 else "")
 
-def short_reset(iso, cfg=None, date_only=False):
+def short_reset(iso, cfg=None, date_only=False, ref_ts=None):
     if not iso:
         return "--:--"
     dt = parse_iso(iso)
@@ -2003,7 +2016,9 @@ def short_reset(iso, cfg=None, date_only=False):
     local = dt.astimezone()
     if date_only:
         return local.strftime("%m-%d %H:%M")
-    secs = int((local - datetime.now().astimezone()).total_seconds())
+    ref = (datetime.fromtimestamp(ref_ts, tz=timezone.utc).astimezone()
+           if ref_ts else datetime.now().astimezone())
+    secs = int((local - ref).total_seconds())
     if secs <= 0:
         rel = s("reset_past", cfg)
     elif secs < 3600:
@@ -2018,14 +2033,21 @@ def print_status(cfg, json_only=False, force=False):
     results, cands, from_cache = scan_candidates_cached(cfg, force=force)
     if json_only:
         print(json.dumps({"config": cfg, "results": results, "from_cache": from_cache,
+                          "snapshot_saved_at": _SNAP_META.get("saved_at", 0),
+                          "snapshot_valid_until": _SNAP_META.get("valid_until", 0),
                           "candidates": [c["id"] for c in cands]}, indent=1, ensure_ascii=False))
         return
+    _ref = _SNAP_META.get("saved_at") if from_cache else None
     print(f"{s('status_title', cfg)} · v{VERSION} · {time.strftime('%m-%d %H:%M:%S')}")
     print(s("policy_summary", cfg).format(
         selection=cfg.get('selection'), f5=fmt_floor(cfg.get('min_five_hour_remaining'), cfg),
         f7=fmt_floor(cfg.get('min_weekly_remaining'), cfg),
         sw=s('on', cfg) if cfg.get('auto_switch') else s('off', cfg),
         prompt=repr(cfg.get('continue_prompt'))))
+    if from_cache:
+        _fmt_ts = lambda ts: time.strftime("%m-%d %H:%M:%S", time.localtime(ts)) if ts else "--:--:--"
+        print(s("snap_info", cfg).format(queried=_fmt_ts(_SNAP_META.get("saved_at")),
+                                          valid=_fmt_ts(_SNAP_META.get("valid_until"))))
     print(f"{'':3} {s('col_account',cfg):38} {'5h':14} {s('col_reset5',cfg):18} {'7d':14} {s('col_reset7',cfg):18} {s('col_status',cfg)}")
     for q in results:
         mark = "✕" if not q.get("ok") else ("▶" if q.get("current") else " ")
@@ -2045,8 +2067,8 @@ def print_status(cfg, json_only=False, force=False):
                     state = s("st_pinned", cfg)
             else:
                 state = _ineligible_reason(q, cfg)
-            print(f"{mark:3} {email:38} {five:14} {fmt_reset(q.get('resets5')):18} "
-                  f"{seven:14} {fmt_reset(q.get('resets7')):18} {state}")
+            print(f"{mark:3} {email:38} {five:14} {fmt_reset(q.get('resets5'), ref_ts=_ref):18} "
+                  f"{seven:14} {fmt_reset(q.get('resets7'), ref_ts=_ref):18} {state}")
         else:
             print(f"{mark:3} {email:38} {'-':14} {'':18} {'-':14} {'':18} {_unavail_label(q, cfg)}")
     if cands:
@@ -2612,6 +2634,7 @@ def run_tui():
         _snap_fresh = bool(_snap and time.time() < _snap[3])
         if _snap_fresh:
             results, cands = _snap[1], _snap[2]
+            _SNAP_META.update({"saved_at": _snap[0], "valid_until": _snap[3], "from_cache": True})
         else:
             results = [{"id": pid, "name": name, "ok": False, "five": None, "seven": None,
                         "resets5": None, "resets7": None, "current": pid == cur0, "_loading": True}
@@ -2707,8 +2730,12 @@ def run_tui():
                     cur_email = account_email(q["id"], q.get("name", ""))
             _qt = [q["queried_at"] for q in results if q.get("queried_at")]
             _qwhen = time.strftime("%H:%M:%S", time.localtime(max(_qt))) if _qt else "--:--:--"
-            safe(0, 0, s("tui_title", cfg).format(ver=VERSION, cur=cur_email or cur or "?")
-                 + f" · {_qwhen}", pair(4))
+            _ref = _SNAP_META.get("saved_at") if _SNAP_META.get("from_cache") else None
+            _title = s("tui_title", cfg).format(ver=VERSION, cur=cur_email or cur or "?") + f" · {_qwhen}"
+            if _SNAP_META.get("from_cache") and _SNAP_META.get("valid_until"):
+                _title += " · " + s("snap_valid", cfg).format(
+                    valid=time.strftime("%H:%M", time.localtime(_SNAP_META["valid_until"])))
+            safe(0, 0, _title, pair(4))
 
             def section(y, label_key):
                 txt = f"── {s(label_key, cfg)} "
@@ -2761,7 +2788,7 @@ def run_tui():
                     left = f"{cursor}{marker} {pad_disp(trunc_disp(email, 30), 30)}"
                     mid = f"{pad_disp(state, 14)} p{prio:<2}"
                     if q.get("ok"):
-                        five_s = f"5h {bar(q['five'])} {q['five']:3.0f}% {short_reset(q.get('resets5'), cfg)}"
+                        five_s = f"5h {bar(q['five'])} {q['five']:3.0f}% {short_reset(q.get('resets5'), cfg, ref_ts=_ref)}"
                         line = f"{left} {mid} {five_s}"
                         if wide and q.get("seven") is not None:
                             line += f"  7d {bar(q['seven'])} {q['seven']:3.0f}% {short_reset(q.get('resets7'), cfg, date_only=True)}"
