@@ -24,7 +24,11 @@ usage limit, restart the Codex app-server daemon, and resume Herdr panes.
 
 - CC Switch is the single source of truth for accounts and quotas. Drive it
   through its CLI (`provider quota/switch`); read its DB read-only only.
-  Never write the CC Switch DB directly.
+  Never write the CC Switch DB, OAuth token store, or refresh tokens directly.
+- Live quota scans are serialized with `quota.lock` because every
+  `cc-switch provider quota` call may rotate the account's refresh token;
+  decision scans reuse the last live scan within `quota_rescan_min_sec`,
+  and the watch service forces exactly one live check on startup.
 - No account-specific IDs, emails, tokens, or local paths in the repo.
   Provider IDs are discovered from the CC Switch DB at runtime.
 - Detection is event-first: rollout `task_complete` errors with

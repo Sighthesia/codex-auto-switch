@@ -246,7 +246,8 @@ prefix), account email, or provider name.
 | `merge_sessions_on_switch` | `false` | After each switch, clear creator tags on closed sessions so Codex's native picker lists sessions across accounts (open sessions skipped; backup ledger kept). |
 | `resume_backend` | `"auto"` | How restored sessions are continued: `auto` (Herdr panes in-TUI; pane-less sessions headless), `herdr` (in-TUI only), `exec` (terminate the session's TUI, then `codex exec resume` in the background with retries while the daemon releases its writer lock; reopen with `codex resume <id>`), `none` (switch only). |
 | `exec_resume_window_sec` | `600` | Recency window for DB-scan detection of pane-less sessions (fresh limit events in threads updated within this window). |
-| `quota_cache_ttl_sec` | `120` | Fallback TTL for the on-disk quota snapshot used by `status`/TUI display. The snapshot actually stays valid until the next quota reset (earliest upcoming 5h/7d reset at query time); this value only applies when no future reset is known. Reopening before that boundary performs no query (and no token rotation); the watcher seeds the snapshot once at startup, and its WAITING recheck fires at the reset boundary instead of polling. `0` = disable snapshot (always query live). Watcher decisions always query fresh. |
+| `quota_cache_ttl_sec` | `120` | Fallback TTL for the on-disk quota snapshot used by `status`/TUI display. The snapshot actually stays valid until the next quota reset (earliest upcoming 5h/7d reset at query time); this value only applies when no future reset is known. Reopening before that boundary performs no query (and no token rotation); the watcher forces one fresh check on every service start to update this snapshot, and its WAITING recheck fires at the reset boundary instead of polling. `0` = disable snapshot (always query live). |
+| `quota_rescan_min_sec` | `60` | Reuse the last live quota scan for switch decisions within this window, collapsing repeated limit-dialog triggers into one query. `0` = every decision re-queries all cards. |
 | `notify` | `true` | Desktop notifications (waiting / recovered / paused). |
 | `selection` | `"lowest_five_hour"` | Candidate ranking: `lowest_five_hour`, `lowest_weekly`, `earliest_reset`, `combined` (0.7·5h+0.3·7d), `pool_order` (per-account `priority`, lower first). |
 | `language` | `null` (auto) | UI language for `status`/TUI: `"zh"`, `"en"`, or `null` = auto-detect from locale (`en_*` → en, else zh). Switchable on the TUI Language row. Logs and desktop notifications remain Chinese. |
@@ -319,28 +320,24 @@ the configured daemon restart.
   and quota-confirm paths still apply.
 - Designed for CC Switch **direct** mode. Routing/aggregation mode changes
   how requests are served and is untested with this watcher.
-- Some official cards created through certain CC Switch flows lack
-  `meta.providerType`, so `cc-switch provider quota` returns
-  `not_available` for them despite the account being signed in. For those,
-  the watcher falls back to a direct `backend-api/wham/usage` query using
-  the account's CC Switch-stored refresh token (the resulting access token
-  lives in memory only and is never logged; the *rotated* refresh token
-  returned by the token endpoint is written back to the CC Switch store,
-  since OpenAI invalidates the previous one). If the refresh token itself
-  is expired, the account shows unavailable until re-login in CC Switch.
-- The CC Switch GUI can look healthier than the store really is: it caches
-  access tokens in memory (~1h), so its quota display may stay fresh after
-  the stored refresh token has died, while CLI/tool queries (which must
-  exchange the refresh token) correctly report `登录失效`. Account labels
-  in this tool always resolve from the card's bound OAuth account, never
-  the card's display name. Re-login in CC Switch to resync the store.
-  This tool queries live through the CC Switch CLI — the same backend and
-  on-disk store the GUI uses — and stamps every view with the query time
+- Quota queries have a single source: `cc-switch provider quota --json`.
+  This tool never exchanges refresh tokens, calls `backend-api/wham/usage`
+  itself, or writes the CC Switch OAuth store — CC Switch owns token
+  rotation, locking, and persistence. A card missing `meta.providerType`
+  uses the unavailable path and needs its card metadata fixed in CC Switch
+  (it is not worked around here). If the refresh token is expired, the
+  account shows unavailable until re-login in CC Switch.
+- Every `cc-switch provider quota` invocation may exchange and rotate the
+  account's refresh token. Overlapping or frequent queries can therefore
+  trip OpenAI's refresh-token reuse detection and invalidate logins.
+  Live queries are serialized across processes with `quota.lock`, bursty
+  trigger scans reuse the last live scan for `quota_rescan_min_sec`, and
+  the service forces exactly one fresh check on every start (after that the
+  display snapshot and decision cache avoid repeat queries). Account labels
+  always resolve from the card's bound OAuth account, never the card's
+  display name. Every view is stamped with the query time
   (`数据来源 … 更新于 HH:MM:SS` / title bar), so a GUI/tool divergence is
-  immediately diagnosable as GUI in-memory cache vs live store state. The
-  GUI's in-memory access-token/result cache has no file or API counterpart
-  to share, so perfect real-time agreement inside that ~1h window is not
-  achievable from outside the GUI process.
+  immediately diagnosable as GUI in-memory cache vs live store state.
 - One machine, your own accounts. Switching between your own ChatGPT
   accounts is your responsibility under OpenAI's terms.
 

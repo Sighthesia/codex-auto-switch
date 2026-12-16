@@ -205,7 +205,8 @@ Codex 给每个新会话打上创建者账号标签，原生续聊列表只显�
 | `merge_sessions_on_switch` | `false` | 每次切换后合并已关闭会话的创建者标签，让原生列表跨账号可见（打开中的跳过；备份账本保留）。 |
 | `resume_backend` | `"auto"` | 恢复会话的续跑方式：`auto`（Herdr pane 原地续跑；无 pane 会话无头续跑）、`herdr`（仅原地）、`exec`（终结该会话的 TUI 后台 `codex exec resume`，在 daemon 释放 writer 锁期间自动重试；用 `codex resume <id>` 重开查看）、`none`（仅切号）。 |
 | `exec_resume_window_sec` | `600` | DB 扫描检测无 pane 会话的时效窗口（仅认该窗口内更新的 thread 中的新鲜撞额事件）。 |
-| `quota_cache_ttl_sec` | `120` | `status`/TUI 显示用的落盘额度快照的回退 TTL：快照实际有效至下一次额度重置（查询时刻起最近的 5h/7d 重置时间）；仅当没有可用的未来重置时间时才用此回退值。边界前重开零查询（不旋转 token）；watcher 启动时种子查询一次，WAITING 复查改为在重置时刻触发而非轮询。`0` = 禁用快照（始终实时查询）。watcher 决策路径始终实时查询。 |
+| `quota_cache_ttl_sec` | `120` | `status`/TUI 显示用的落盘额度快照的回退 TTL：快照实际有效至下一次额度重置（查询时刻起最近的 5h/7d 重置时间）；仅当没有可用的未来重置时间时才用此回退值。边界前重开零查询（不旋转 token）；watcher 每次服务启动都会强制实时检查一次并更新快照，WAITING 复查改为在重置时刻触发而非轮询。`0` = 禁用快照（始终实时查询）。 |
+| `quota_rescan_min_sec` | `60` | 切换决策在该时间窗口内复用上次实时扫描结果，把连续多次限额弹窗触发合并为一次查询。`0` = 每次决策都重查全部卡。 |
 | `notify` | `true` | 桌面通知（等待/恢复/暂停/切号成功）。 |
 | `selection` | `"lowest_five_hour"` | 候选排序：`lowest_five_hour`、`lowest_weekly`、`earliest_reset`、`combined`（0.7·5h+0.3·7d）、`pool_order`（每账号 `priority`，越小越优先）。 |
 | `language` | `null`（自动） | `status`/TUI 的界面语言：`"zh"`、`"en"` 或 `null` = 按 locale 自动（`en_*` → 英文，其余中文）。TUI 语言行可切换。日志与桌面通知保持中文。 |
@@ -269,20 +270,17 @@ Codex 给每个新会话打上创建者账号标签，原生续聊列表只显�
   仍有 pane 标记与额度确认路径兜底。
 - 设计面向 CC Switch **直连（direct）模式**。Routing/聚合模式的请求路径不同，与本看门狗
   的组合未经测试。
-- 某些经特定 CC Switch 流程创建的官方卡缺少 `meta.providerType`，
-  `cc-switch provider quota` 对它们返回 `not_available`（账号实际已登录且有额度）。
-  此时看门狗 fallback 到直查 `backend-api/wham/usage`：用存储的 refresh token 换取
-  短期 access token（仅在内存中、不打日志），并把轮换得到的新 refresh token 回写存储
-  （OpenAI 会作废旧令牌，不回写会把所有副本都顶失效）。若 refresh token 本身已过期，
+- 额度查询只有一个来源：`cc-switch provider quota --json`。本工具绝不自行兑换 refresh
+  token、不直接请求 `backend-api/wham/usage`、也不写入 CC Switch 的 OAuth 存储——
+  token 轮换、加锁与落盘全部交给 CC Switch。缺少 `meta.providerType` 的卡会走不可用
+  路径，需要在 CC Switch 里修正卡元数据，本工具不再做直查兜底。若 refresh token 已过期，
   该账号会显示不可用，需在 CC Switch 里重新登录。
-- CC Switch GUI 可能比存储真实状态更"健康"：进程内缓存 access token（约 1 小时），
-  存储里的 refresh token 已失效后界面仍显示数字；而 CLI/工具必须用 refresh token 换取
-  access token，会正确报 `登录失效`。本工具的账号标签按卡绑定的 OAuth 账号解析，
-  从不采信卡面名称。重新登录 CC Switch 即可同步存储。本工具通过 CC Switch CLI 实时查询
-  （与 GUI 共用同一后端与落盘存储），每次视图都标注数据来源与查询时间
-  （`数据来源 … 更新于 HH:MM:SS`），GUI 与工具不一致时可据此判断是哪侧缓存；
-  GUI 内存里的 access token/结果缓存没有可共享的文件或 API，因此在那个约 1 小时窗口内
-  从外部进程无法做到完全同源。
+- 每次调用 `cc-switch provider quota` 都可能兑换并轮换该账号的 refresh token；并发或
+  高频查询会触发 OpenAI 的 refresh token 复用检测，把整条登录链顶失效。现在实时查询
+  通过 `quota.lock` 跨进程串行化，突发触发在 `quota_rescan_min_sec` 内复用上次实时扫描，
+  服务每次启动只强制实时检查一次，之后显示快照与决策缓存避免重复查询。账号标签始终按
+  卡绑定的 OAuth 账号解析，从不采信卡面名称。每次视图都标注数据来源与查询时间
+  （`数据来源 … 更新于 HH:MM:SS`），GUI 与工具不一致时可据此判断是哪侧缓存。
 - 单机、自己的账号。切换自己的多个 ChatGPT 账号由你自行承担合规责任。
 
 ## 许可证
