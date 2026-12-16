@@ -23,18 +23,30 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
+import http.server
 import json
 import os
 import re
+import secrets
 import shutil
+import signal
 import socket
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 
 DEFAULT_OAUTH = Path(os.environ.get(
     "CC_SWITCH_OAUTH_JSON", Path.home() / ".cc-switch/codex_oauth_auth.json"))
@@ -46,7 +58,12 @@ DEFAULT_MOLTSKIN_DATA = Path(os.environ.get(
     "MOLTSKIN_DATA_DIR", Path.home() / ".local/share/Moltskin"))
 
 AUTHORIZE_HOST = "auth.openai.com"
+TOKEN_URL = "https://auth.openai.com/oauth/token"
+CODEX_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
+CALLBACK_URI = "http://localhost:1455/auth/callback"
 CALLBACK_PORT = 1455
+CODEX_SCOPE = ("openid profile email offline_access "
+               "api.connectors.read api.connectors.invoke")
 
 
 def log(msg):
@@ -88,6 +105,7 @@ def account_meta(acct):
         "plan_type": auth.get("chatgpt_plan_type") or "",
         "token_updated_at_ms": int(acct.get("token_updated_at_ms") or 0),
         "id_token": acct.get("id_token") or "",
+        "refresh_token": acct.get("refresh_token") or "",
     }
 
 
@@ -217,6 +235,355 @@ def port_open(port):
         return False
     finally:
         s.close()
+
+
+# ---------------- Self-contained browser OAuth (auto mode) ----------------
+
+class CallbackServer:
+    """Ephemeral localhost:1455 callback listener (same redirect_uri as CC Switch)."""
+
+    def __init__(self, expected_state):
+        self.expected_state = expected_state
+        self.result = {}
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                parsed = urllib.parse.urlsplit(self.path)
+                if parsed.path != "/auth/callback":
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                qs = urllib.parse.parse_qs(parsed.query)
+                state = (qs.get("state") or [None])[0]
+                code = (qs.get("code") or [None])[0]
+                err = (qs.get("error") or [None])[0]
+                if state != outer.expected_state:
+                    self.send_response(400)
+                    self.end_headers()
+                    self.wfile.write(b"Invalid login callback.")
+                    return
+                if not outer.result:
+                    if code and not err:
+                        outer.result = {"code": code}
+                    else:
+                        outer.result = {"error": err or "authorization_denied"}
+                ok = "code" in outer.result
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                msg = ("Authorization received. You can return to the terminal."
+                       if ok else "Authorization was denied.")
+                self.wfile.write(f"<html><body>{msg}</body></html>".encode())
+
+            def log_message(self, *args):
+                pass
+
+        try:
+            self.server = http.server.ThreadingHTTPServer(("127.0.0.1", CALLBACK_PORT), Handler)
+        except OSError as e:
+            raise ReloginError(
+                f"无法监听 localhost:{CALLBACK_PORT}（可能 CC Switch GUI 或 Codex 登录正在等待回调）: {e}")
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+
+    def start(self):
+        self.thread.start()
+
+    def stop(self):
+        try:
+            self.server.shutdown()
+            self.server.server_close()
+        except Exception:
+            pass
+
+    def wait(self, timeout):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if self.result:
+                if "error" in self.result:
+                    raise ReloginError(f"授权被拒绝: {self.result['error']}")
+                return self.result["code"]
+            time.sleep(0.2)
+        raise ReloginError("等待 OAuth 回调超时")
+
+
+def build_authorize_url():
+    verifier = secrets.token_urlsafe(64)
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+    state = secrets.token_urlsafe(32)
+    q = urllib.parse.urlencode({
+        "response_type": "code",
+        "client_id": CODEX_CLIENT_ID,
+        "redirect_uri": CALLBACK_URI,
+        "scope": CODEX_SCOPE,
+        "code_challenge": challenge,
+        "code_challenge_method": "S256",
+        "state": state,
+        "id_token_add_organizations": "true",
+        "codex_cli_simplified_flow": "true",
+        "originator": "codex_cli_rs",
+    })
+    return f"https://{AUTHORIZE_HOST}/oauth/authorize?{q}", verifier, state
+
+
+def exchange_code(code, verifier):
+    data = urllib.parse.urlencode({
+        "grant_type": "authorization_code",
+        "code": code,
+        "redirect_uri": CALLBACK_URI,
+        "client_id": CODEX_CLIENT_ID,
+        "code_verifier": verifier,
+    }).encode()
+    req = urllib.request.Request(
+        TOKEN_URL, data=data,
+        headers={"Content-Type": "application/x-www-form-urlencoded",
+                 "Accept": "application/json",
+                 "User-Agent": "codex_cli_rs"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            d = json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        try:
+            body = e.read().decode("utf-8", "replace")[:300]
+        except Exception:
+            body = ""
+        raise ReloginError(f"OAuth token 交换失败 HTTP {e.code}: {body}")
+    except Exception as e:
+        raise ReloginError(f"OAuth token 交换失败: {e}")
+    if not isinstance(d, dict) or not d.get("refresh_token") or not d.get("id_token"):
+        raise ReloginError("OAuth token 响应缺少 refresh_token/id_token")
+    return d
+
+
+def _claims(token):
+    try:
+        payload = token.split(".")[1]
+        payload += "=" * (-len(payload) % 4)
+        return json.loads(base64.urlsafe_b64decode(payload))
+    except Exception:
+        return {}
+
+
+def _user_identity(id_token):
+    sub = _claims(id_token).get("sub")
+    return f"sub:{sub}" if sub else None
+
+
+def _now_rfc3339():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f000Z")
+
+
+class FileLock:
+    def __init__(self, path, timeout=180):
+        self.path = Path(path)
+        self.timeout = timeout
+        self.f = None
+
+    def __enter__(self):
+        if fcntl is None:
+            return self
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.f = open(self.path, "w")
+        deadline = time.time() + self.timeout
+        while True:
+            try:
+                fcntl.flock(self.f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return self
+            except OSError:
+                if time.time() >= deadline:
+                    self.f.close()
+                    self.f = None
+                    raise ReloginError(f"等待文件锁超时: {self.path}")
+                time.sleep(0.2)
+
+    def __exit__(self, *exc):
+        if self.f is not None:
+            try:
+                fcntl.flock(self.f, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                self.f.close()
+            except OSError:
+                pass
+            self.f = None
+
+
+def _gui_pids():
+    gui = "/usr/bin/cc-switch"
+    pids = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            exe = os.readlink(entry / "exe")
+        except OSError:
+            continue
+        if exe == gui or os.path.realpath(exe) == os.path.realpath(gui):
+            pids.append(int(entry.name))
+    return pids
+
+
+def commit_oauth_login(args, account_id, old_meta, tokens):
+    """Commit refreshed tokens into CC Switch's OAuth store safely.
+
+    Holds codex-auto-switch's quota.lock and CC Switch's state-mutation.lock,
+    temporarily closes the CC Switch GUI so its in-memory token cache cannot
+    overwrite the new generation, performs an atomic CAS write + backup, then
+    relaunches the GUI. Never logs token values.
+    """
+    oauth_path = Path(args.oauth_store)
+    store = json.loads(oauth_path.read_text(encoding="utf-8"))
+    accounts = store.get("accounts") or {}
+    existing = accounts.get(account_id)
+    if not isinstance(existing, dict):
+        raise ReloginError(f"CC Switch 中已不存在账号 {account_id}")
+    if existing.get("refresh_token") != old_meta.get("refresh_token"):
+        raise ReloginError("登录期间 CC Switch OAuth 存储已变化，已取消写入以避免覆盖更新的 token，请重试")
+
+    id_token = tokens["id_token"]
+    claims = _claims(id_token)
+    auth = claims.get("https://api.openai.com/auth") or {}
+    new_workspace = auth.get("chatgpt_account_id") or existing.get("chatgpt_account_id") or ""
+    old_workspace = existing.get("chatgpt_account_id") or ""
+    old_sub = _claims(existing.get("id_token") or "").get("sub")
+    new_sub = claims.get("sub")
+    if old_sub and new_sub != old_sub:
+        raise ReloginError("登录的 ChatGPT 用户与原账号不一致")
+    old_email = (existing.get("email") or "").strip().lower()
+    new_email_claim = (claims.get("email") or "").strip().lower()
+    if old_email and new_email_claim and old_email != new_email_claim:
+        raise ReloginError(f"登录的邮箱 ({new_email_claim}) 与原账号 ({old_email}) 不一致")
+    if old_workspace and new_workspace != old_workspace:
+        log(f"  INFO workspace 已从 {old_workspace} 变为 {new_workspace}（同一 ChatGPT 用户，更新绑定）")
+    new_identity = _user_identity(id_token)
+    if new_identity:
+        for other_id, other in accounts.items():
+            if other_id == account_id:
+                continue
+            if (other.get("chatgpt_account_id") == new_workspace and
+                    _user_identity(other.get("id_token") or "") == new_identity):
+                raise ReloginError(f"该 ChatGPT 用户已绑定到账号 {other_id}，拒绝重复写入")
+    email = (claims.get("email") or existing.get("email") or old_meta.get("email") or "").strip()
+
+    is_real_store = Path(oauth_path).resolve() == DEFAULT_OAUTH.resolve()
+    gui_pids = _gui_pids() if is_real_store else []
+    gui_exe = "/usr/bin/cc-switch"
+    if gui_pids and args.no_restart_gui:
+        raise ReloginError("CC Switch GUI 正在运行；为避免它用旧的内存 token 覆盖新登录，需要允许脚本临时重启 GUI（去掉 --no-restart-gui）或先手动关闭 GUI")
+    if gui_pids:
+        log("  临时关闭并将在写入后重启 CC Switch GUI，避免旧内存 token 覆盖新登录…")
+        for pid in gui_pids:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+        deadline = time.time() + 8
+        while time.time() < deadline and _gui_pids():
+            time.sleep(0.25)
+        for pid in _gui_pids():
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        time.sleep(0.3)
+
+    quota_lock = (Path.home() / ".local/state/codex-auto-switch/quota.lock"
+                  if is_real_store else oauth_path.with_suffix(".quota.lock"))
+    state_lock = oauth_path.parent / "state-mutation.lock"
+    live_updated = False
+    try:
+        with FileLock(quota_lock), FileLock(state_lock):
+            # Re-read under the locks and re-check CAS / GUI absence.
+            store = json.loads(oauth_path.read_text(encoding="utf-8"))
+            accounts = store.get("accounts") or {}
+            existing = accounts.get(account_id)
+            if not isinstance(existing, dict) or existing.get("refresh_token") != old_meta.get("refresh_token"):
+                raise ReloginError("写入前 OAuth 存储再次变化，已取消写入")
+            if is_real_store and _gui_pids():
+                raise ReloginError("CC Switch GUI 未能关闭，已取消写入")
+            backup_dir = oauth_path.parent / "backups"
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            backup = backup_dir / f"codex_oauth_auth.pre-relogin-{time.strftime('%Y%m%d-%H%M%S')}.json"
+            backup.write_text(oauth_path.read_text(encoding="utf-8"), encoding="utf-8")
+            try:
+                os.chmod(backup, 0o600)
+            except OSError:
+                pass
+            now_s = int(time.time())
+            now_ms = int(time.time() * 1000)
+            updated = dict(existing)
+            updated.update({
+                "account_id": account_id,
+                "chatgpt_account_id": new_workspace,
+                "email": email,
+                "refresh_token": tokens["refresh_token"],
+                "authenticated_at": now_s,
+                "id_token": id_token,
+                "token_updated_at_ms": now_ms,
+            })
+            accounts[account_id] = updated
+            store["version"] = store.get("version") or 2
+            store["accounts"] = accounts
+            tmp = oauth_path.with_suffix(".json.relogin.tmp")
+            tmp.write_text(json.dumps(store, ensure_ascii=False, indent=2), encoding="utf-8")
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp, oauth_path)
+
+            # If the re-logged account is the live Codex login, refresh ~/.codex/auth.json too.
+            marker_path = oauth_path.parent / "codex_managed_oauth_live_auth.json"
+            live_updated = False
+            try:
+                if not marker_path.exists():
+                    raise FileNotFoundError("no live-auth marker")
+                marker = json.loads(marker_path.read_text(encoding="utf-8"))
+                codex_auth_path = Path.home() / ".codex/auth.json"
+                if (marker.get("account_id") == account_id and
+                        marker.get("chatgpt_account_id") == new_workspace and
+                        codex_auth_path.exists()):
+                    auth_doc = json.loads(codex_auth_path.read_text(encoding="utf-8"))
+                    toks = auth_doc.get("tokens") or {}
+                    toks.update({
+                        "id_token": id_token,
+                        "access_token": tokens.get("access_token") or toks.get("access_token") or "",
+                        "refresh_token": tokens["refresh_token"],
+                        "account_id": new_workspace,
+                    })
+                    auth_doc["tokens"] = toks
+                    auth_doc["last_refresh"] = _now_rfc3339()
+                    tmp2 = codex_auth_path.with_suffix(".json.relogin.tmp")
+                    tmp2.write_text(json.dumps(auth_doc, ensure_ascii=False, indent=2), encoding="utf-8")
+                    try:
+                        os.chmod(tmp2, 0o600)
+                    except OSError:
+                        pass
+                    os.replace(tmp2, codex_auth_path)
+                    live_updated = True
+            except FileNotFoundError:
+                pass
+            except Exception as e:
+                log(f"  WARN 同步当前 Codex live auth 失败（不影响 OAuth 存储）: {e}")
+    finally:
+        if gui_pids and not args.no_restart_gui:
+            try:
+                subprocess.Popen([gui_exe], stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 start_new_session=True)
+            except OSError as e:
+                log(f"  WARN 重启 CC Switch GUI 失败: {e}")
+    if live_updated:
+        # Current account login changed: ask the daemon to pick it up (best effort).
+        try:
+            r = subprocess.run(["codex", "app-server", "daemon", "restart"],
+                               capture_output=True, text=True, timeout=300)
+            log(f"  当前账号 live auth 已同步；daemon restart rc={r.returncode}")
+        except Exception as e:
+            log(f"  WARN 同步 live auth 后重启 daemon 失败: {e}")
+    return account_meta(updated)
 
 
 # ---------------- Moltskin API ----------------
@@ -492,27 +859,45 @@ def relogin_one(args, meta):
     log(f"\n== 重新登录 {email} ==")
     mk = Moltskin(args.moltskin_data)
     mk._discover()
-    try:
-        mk.ensure_service()
-    except ReloginError:
-        raise
+    mk.ensure_service()
     pid, prof_name = mk.find_profile(email)
     log(f"  Moltskin 配置: {prof_name} ({pid})")
-    if not args.link:
-        log(f"  请现在在 CC Switch 授权中心为 {email} 点击“重新登录”（浏览器登录）并保持等待授权。")
-    link = wait_login_link(args.link, args.timeout, args.seen_links)
-    args.seen_links.add(link)
-    if not port_open(CALLBACK_PORT):
-        raise ReloginError("CC Switch 浏览器登录回调未监听 localhost:1455；请确认 CC Switch 仍停留在该账号的“等待授权”状态（登录链接已被替换或流程已取消时需重新点击重新登录）。")
-    log("  已获取 CC Switch 登录链接，启动浏览器并完成授权…")
+    if args.auto:
+        if args.link:
+            raise ReloginError("--auto 与 --link 不能同时使用")
+        if port_open(CALLBACK_PORT):
+            raise ReloginError(f"localhost:{CALLBACK_PORT} 已被占用（可能有 CC Switch/Codex 登录正在等待回调），请先完成或取消它")
+        url, verifier, state = build_authorize_url()
+        cb = CallbackServer(state)
+        cb.start()
+    else:
+        if not args.link:
+            log(f"  请现在在 CC Switch 授权中心为 {email} 点击“重新登录”（浏览器登录）并保持等待授权。")
+        link = wait_login_link(args.link, args.timeout, args.seen_links)
+        args.seen_links.add(link)
+        if not port_open(CALLBACK_PORT):
+            raise ReloginError("CC Switch 浏览器登录回调未监听 localhost:1455；请确认 CC Switch 仍停留在该账号的“等待授权”状态（登录链接已被替换或流程已取消时需重新点击重新登录）。")
+        cb = None
+        url = link
+    log("  启动 Moltskin 浏览器并完成授权…")
     started = mk.ensure_profile(pid)
     before_id = meta.get("id_token") or ""
     before_ms = meta.get("token_updated_at_ms") or 0
     tid = None
     try:
-        tid, _ = drive_browser_login(mk, pid, link, email,
+        tid, _ = drive_browser_login(mk, pid, url, email,
                                      meta.get("chatgpt_account_id") or "",
                                      meta.get("plan_type") or "", timeout=args.login_timeout)
+        if args.auto:
+            log("  浏览器侧已到达回调，交换 OAuth token 并写入 CC Switch…")
+            code = cb.wait(15)
+            tokens = exchange_code(code, verifier)
+            new_meta = commit_oauth_login(args, meta["id"], meta, tokens)
+            new_email = (new_meta.get("email") or "").lower()
+            if new_email and new_email != email.lower():
+                raise ReloginError(f"登录的账号变成了 {new_email}，与目标 {email} 不一致")
+            log(f"  ✓ 已自动重新登录 {email}（token_updated_at_ms {before_ms} -> {new_meta['token_updated_at_ms']}）")
+            return True
         log("  浏览器侧已到达 localhost:1455 回调，等待 CC Switch 完成 token 交换…")
         new_meta = wait_store_commit(args.oauth_store, meta["id"], before_ms, before_id)
         new_email = (new_meta.get("email") or "").lower()
@@ -521,6 +906,8 @@ def relogin_one(args, meta):
         log(f"  ✓ 已重新登录 {email}（token_updated_at_ms {before_ms} -> {new_meta['token_updated_at_ms']}）")
         return True
     finally:
+        if cb is not None:
+            cb.stop()
         if tid:
             mk.close_page(pid, tid)
         if started and not args.keep_profile:
@@ -533,6 +920,8 @@ def main(argv=None):
     ap.add_argument("--all", action="store_true", help="依次处理所有 token 失效账号")
     ap.add_argument("--list", action="store_true", help="仅列出疑似 token 失效的账号")
     ap.add_argument("--link", help="直接指定 CC Switch 浏览器登录链接（不读剪贴板）")
+    ap.add_argument("--auto", action="store_true", help="全自动：脚本自行生成 CC Switch 同款 OAuth 浏览器登录链接、完成回调并写入 CC Switch（无需 GUI 点击，需临时重启运行中的 CC Switch GUI）")
+    ap.add_argument("--no-restart-gui", action="store_true", help="--auto 写入时若 CC Switch GUI 在运行则拒绝写入（不临时关闭/重启 GUI）")
     ap.add_argument("--timeout", type=int, default=180, help="等待剪贴板登录链接的秒数")
     ap.add_argument("--login-timeout", type=int, default=90, help="浏览器内完成授权的超时秒数")
     ap.add_argument("--keep-profile", action="store_true", help="结束后不停止脚本启动的 Moltskin 配置")

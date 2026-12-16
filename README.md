@@ -317,19 +317,33 @@ when the account uses one).
 
 ```bash
 tools/relogin-moltskin.py --list
+# fully automatic: own PKCE browser flow + localhost:1455 callback + token exchange + commit
+tools/relogin-moltskin.py --auto --account user@example.com
+tools/relogin-moltskin.py --auto --all
+# clipboard mode: consume the link copied by CC Switch GUI instead of self-committing
 tools/relogin-moltskin.py --account user@example.com
 tools/relogin-moltskin.py --all
 ```
 
-For each account: keep the CC Switch GUI open, turn off "open browser on
+`--auto` needs no CC Switch GUI clicks: the script builds the same browser
+authorize URL as CC Switch, opens it in the Moltskin profile named after the
+account email, picks the account and workspace, receives the callback on
+`localhost:1455`, exchanges the code for tokens, validates user/workspace
+identity, atomically updates the CC Switch OAuth store (backup kept;
+CAS-checked; holds `quota.lock` + `state-mutation.lock`), and temporarily
+restarts any running CC Switch GUI so its in-memory token cache cannot
+overwrite the new generation. `--no-restart-gui` refuses to write while the
+GUI is running instead. If a workspace ID changed for the same ChatGPT user,
+the binding is updated. Device-code login is never used (Team workspaces
+disable it).
+
+Without `--auto`: keep the CC Switch GUI open, turn off "open browser on
 login" in Auth Center (or use the pending login's "Copy link"), click
-**Re-login** on that account, and leave it waiting. The script reads the
-copied authorize link from the clipboard (`wl-paste`/`xclip`), opens it in
-the Moltskin profile named after the account email, selects the account and
-workspace, and waits for CC Switch to commit the new token generation. It
-does not use device-code login (Team workspaces disable it) and never writes
-the CC Switch OAuth store. Requires a running Moltskin service (the script
-starts `moltskin --serve` if needed) and a profile per account email.
+**Re-login** on that account, and leave it waiting; the script reads the
+copied authorize link from the clipboard (`wl-paste`/`xclip`), drives the
+Moltskin browser and waits for CC Switch to commit. Requires a running
+Moltskin service (the script starts `moltskin --serve` if needed) and a
+profile per account email.
 
 ## Limitations
 

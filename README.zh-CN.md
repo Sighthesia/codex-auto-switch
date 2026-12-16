@@ -269,15 +269,25 @@ PKCE、`localhost:1455` 回调、token 交换与 provider 绑定仍全部由 CC 
 
 ```bash
 tools/relogin-moltskin.py --list
+# 全自动：脚本自行完成 PKCE 授权链接 + localhost:1455 回调 + token 交换 + 写入
+tools/relogin-moltskin.py --auto --account user@example.com
+tools/relogin-moltskin.py --auto --all
+# 剪贴板模式：消费 CC Switch GUI 复制的登录链接
 tools/relogin-moltskin.py --account user@example.com
 tools/relogin-moltskin.py --all
 ```
 
-用法：保持 CC Switch GUI 打开；在授权中心关闭“登录时自动打开浏览器”（或在等待授权页面点“复制链接”），
-对目标账号点击“重新登录”并保持等待授权。脚本从剪贴板读取登录链接（依赖 `wl-paste`/`xclip`），
-在邮箱同名的 Moltskin 配置中完成账号与工作区选择，最后等待 CC Switch 写入新的 token 代次。
-脚本不会写 CC Switch OAuth 存储；需要 Moltskin 服务在运行（未运行时会自动执行 `moltskin --serve`），
-且每个账号有同名浏览器配置。
+`--auto` 不需要在 CC Switch GUI 点击：脚本生成与 CC Switch 相同的浏览器授权链接，在邮箱同名的
+Moltskin 配置中完成账号与工作区选择，监听 `localhost:1455` 收到回调，用 PKCE 交换 token，
+校验用户/工作区身份后原子更新 CC Switch OAuth 存储（保留备份、CAS 校验、持有 `quota.lock` 与
+`state-mutation.lock`），并临时重启运行中的 CC Switch GUI，避免其内存里的旧 token 覆盖新登录；
+`--no-restart-gui` 则改为 GUI 运行中拒绝写入。同一 ChatGPT 用户的 workspace ID 变化时会更新绑定。
+全程不使用设备码登录（Team 工作区禁用）。
+
+非 `--auto` 模式：保持 CC Switch GUI 打开，在授权中心关闭“登录时自动打开浏览器”（或在等待授权
+页面点“复制链接”），对目标账号点击“重新登录”并保持等待授权；脚本从剪贴板读取链接（依赖
+`wl-paste`/`xclip`），驱动 Moltskin 浏览器并等待 CC Switch 写入。需要 Moltskin 服务在运行
+（未运行时会自动执行 `moltskin --serve`），且每个账号有同名浏览器配置。
 
 ## 局限
 
