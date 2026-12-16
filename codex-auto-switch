@@ -2559,9 +2559,13 @@ def handle_exhausted(st, affected, cfg):
         if not ok:
             # Switch refused/failed (guard or cc-switch error; both already
             # notified): restore waiting so later cycles retry instead of
-            # going silent with the exhausted panes forgotten.
+            # going silent with the exhausted panes forgotten. Union with
+            # any previously waiting sessions (multi-pane races).
+            merged = dict((was_waiting or {}).get("sessions") or {})
+            merged.update(affected)
             st["waiting"] = {"since": (was_waiting or {}).get("since", time.time()),
-                             "panes": pane_ids, "sessions": affected,
+                             "panes": sorted(k for k in merged if not k.startswith("sess:")),
+                             "sessions": merged,
                              "earliest_reset": None}
             save_state(st)
         return ok
