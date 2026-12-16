@@ -246,7 +246,7 @@ Codex 给每个新会话打上创建者账号标签，原生续聊列表只显�
 | `pinned_account` | `null` | 置顶账号（id/邮箱/名称），可用时优先选择。用 `pool pin` 或 `switch --pin` 设置。 |
 | `min_five_hour_remaining` | `null`（关） | 候选账号的 5 小时剩余额度须 ≥ 此百分比（0–100）；`null` = 无下限。 |
 | `min_weekly_remaining` | `null`（关） | 候选账号的 7 天剩余额度须 ≥ 此百分比（0–100）；`null` = 无下限。 |
-| `max_switches_per_hour` | `3` | 防抖守卫。 |
+| `max_switches_per_hour` | `0` | 防抖守卫（`0` = 不开启，默认）。 |
 | `poll_sec` / `wait_poll_sec` / `trigger_cooldown_sec` / `quota_periodic_sec` | 15 / 120 / 600 / 300 | 检测循环、无账号复查、每 pane 触发冷却、周期额度警告。 |
 | `exit_when_idle` | 代码默认 `false`，已安装配置默认 `true` | 无 Codex 客户端时退出看门狗循环（与 timer 配合实现按需启动）。 |
 | `idle_grace_sec` | `300` | 最后一个 Codex 客户端消失后继续存活的宽限期。 |

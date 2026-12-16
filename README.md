@@ -301,7 +301,7 @@ prefix), account email, or provider name.
 | `pinned_account` | `null` | Account (id/email/name) tried first whenever usable. Set via `pool pin` or `switch --pin`. |
 | `min_five_hour_remaining` | `null` (off) | Candidates need at least this % of the 5h quota remaining (0–100); `null` = no floor. |
 | `min_weekly_remaining` | `null` (off) | Candidates need at least this % of the 7-day quota remaining (0–100); `null` = no floor. |
-| `max_switches_per_hour` | `3` | Anti-flap guard. |
+| `max_switches_per_hour` | `0` | Anti-flap guard (`0` = disabled, default). |
 | `poll_sec` / `wait_poll_sec` / `trigger_cooldown_sec` / `quota_periodic_sec` | 15 / 120 / 600 / 300 | Detection loop, no-account recheck, per-pane trigger cooldown, periodic quota warning. |
 | `exit_when_idle` | `false` in code, `true` in the installed default config | Exit the watch loop when no Codex client is present (paired with the timer for on-demand startup). |
 | `idle_grace_sec` | `300` | How long to stay alive after the last Codex client disappears. |

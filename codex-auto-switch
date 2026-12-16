@@ -76,7 +76,7 @@ DEFAULT_CONFIG = {
     "min_five_hour_remaining": None,  # None = off (no remaining-quota floor)
     "min_weekly_remaining": None,  # None = off
     "pinned_account": None,
-    "max_switches_per_hour": 3,
+    "max_switches_per_hour": 0,  # 0 = anti-flap guard disabled (default)
     "poll_sec": 15,
     "wait_poll_sec": 120,
     "trigger_cooldown_sec": 600,
@@ -2199,6 +2199,7 @@ def process_exec_pending(st, cfg):
                 continue
             conflict = False
             limit_hit = False
+            tail = ""
             try:
                 tail = Path(e.get("log", "")).read_text(errors="ignore")[-4000:]
                 conflict = "active writer" in tail
@@ -2212,6 +2213,23 @@ def process_exec_pending(st, cfg):
                 log(f"ERROR exec resume dropped (account limit) session={sid[:8]} log={e.get('log', '')}")
                 notify("Codex 续跑未能完成",
                        f"会话 {_session_label(sid)} 续跑时账号额度已满，未能自动续跑；工具将持续检测，长时间未恢复请手动运行 codex resume {sid}。", "normal")
+                del pending[sid]
+                changed = True
+                continue
+            fatal = next((p for p in ("cannot resume an unloaded multi-agent v2 sub-agent",
+                                     "cutoff byte offset is past the source rollout")
+                          if p in tail), None)
+            if fatal:
+                # Deterministic failures: retrying will never succeed, and
+                # exhausting all attempts first only delays the notice.
+                log(f"ERROR exec resume dropped (non-retryable) session={sid[:8]} fatal={fatal[:40]} log={e.get('log', '')}")
+                if "sub-agent" in fatal:
+                    body = (f"会话 {_session_label(sid)} 是子代理会话，无法经父会话直接无头续跑（重试无效）；"
+                            "请先续跑其父会话，之后再检查该子会话。")
+                else:
+                    body = (f"会话 {_session_label(sid)} 无头续跑失败（谱系偏移损坏，重试无效），"
+                            f"请手动运行 codex resume {sid} 检查。")
+                notify("Codex 续跑未能完成", body, "normal")
                 del pending[sid]
                 changed = True
                 continue
@@ -2402,18 +2420,31 @@ def handle_resume_only(st, affected, cfg):
         exec_resume_session(sid, candidate, "", st, cfg)
     return True
 
-def switch_and_resume(candidate, pane_ids, st, cfg, previous_email="", exec_sessions=(),
-                      pane_sessions=None):
+def _switch_guard_tripped(st, cfg):
     now = time.time()
     recent = [t for t in st.get("switch_times", []) if now - t < 3600]
     st["switch_times"] = recent
-    if len(recent) >= cfg.get("max_switches_per_hour", 3):
+    max_sw = cfg.get("max_switches_per_hour",
+                     DEFAULT_CONFIG["max_switches_per_hour"])
+    if not max_sw or max_sw <= 0:
+        return False  # guard disabled by default (0); opt-in via config
+    return len(recent) >= max_sw
+
+def _notify_switch_guard(st):
+    now = time.time()
+    if now - st.get("last_switch_guard_warn", 0) > 3600:
+        if notify("Codex 切号未能完成",
+                  "一小时内切号次数过多，已暂停自动切换，后续将自动重试；如持续失败请人工检查。"):
+            st["last_switch_guard_warn"] = now
+
+def switch_and_resume(candidate, pane_ids, st, cfg, previous_email="", exec_sessions=(),
+                      pane_sessions=None):
+    now = time.time()
+    if _switch_guard_tripped(st, cfg):
         log("GUARD too many switches in last hour; pausing")
-        if now - st.get("last_switch_guard_warn", 0) > 3600:
-            if notify("Codex 切号未能完成",
-                      "一小时内切号次数过多，已暂停自动切换，后续将自动重试；如持续失败请人工检查。"):
-                st["last_switch_guard_warn"] = now
+        _notify_switch_guard(st)
         return False
+    recent = st.get("switch_times", [])
     log(f"ACTION switch -> {candidate['name']} ({candidate['id']}) five={candidate['five']} seven={candidate['seven']}")
     if DRY_RUN:
         log(f"DRY-RUN would prompt {cfg.get('continue_prompt')!r} to panes: {pane_ids} exec_sessions: {list(exec_sessions)}")
@@ -2479,6 +2510,23 @@ def handle_exhausted(st, affected, cfg):
         _notify_exhausted(st,
                           "当前账号额度已用尽，且 auto_switch 已关闭：不会自动切换账号。请手动切换账号后继续会话。",
                           key="last_exhausted_warn", throttle_sec=3600)
+        return False
+    # Guard pre-check: if the anti-flap guard would trip anyway, skip the
+    # ~35s candidate scan and the progress notice; park in waiting (the
+    # retry succeeds once the oldest switch ages out) and notify once.
+    if _switch_guard_tripped(st, cfg):
+        log("GUARD too many switches in last hour; pausing (pre-check)")
+        _notify_switch_guard(st)
+        w = st.get("waiting")
+        if w:
+            merged = dict(w.get("sessions") or {})
+            merged.update(affected)
+            w["sessions"] = merged
+            w["panes"] = sorted(k for k in merged if not k.startswith("sess:"))
+        else:
+            st["waiting"] = {"since": time.time(), "panes": pane_ids,
+                             "sessions": affected, "earliest_reset": None}
+        save_state(st)
         return False
     # Progress notice up front: the candidate scan below queries every
     # account sequentially (~30s), and daemon restart/pane settle can add
