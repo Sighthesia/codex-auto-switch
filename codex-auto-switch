@@ -280,6 +280,7 @@ _STR = {
         "status_title": "CC Switch 官方账号额度",
         "policy_summary": "策略: selection={selection} 门槛 5h剩≥{f5} 周剩≥{f7} 自动切换={sw} 续跑提示词={prompt}",
         "col_account": "账号", "col_reset5": "5h 重置", "col_reset7": "7d 重置", "col_status": "状态",
+        "col_five_used": "5h用量", "col_seven_used": "7d用量", "col_updated": "上次更新",
         "st_usable": "可用", "st_pinned": "可用·置顶", "st_current": "当前·可用",
         "st_disabled": "停用(不自动切)", "st_full": "已满/低于门槛",
         "st_unavail": "不可用(登录失效/无数据)", "st_loading": "查询中…",
@@ -337,6 +338,7 @@ _STR = {
         "status_title": "CC Switch official accounts quota",
         "policy_summary": "Policy: selection={selection} floors 5h>={f5} weekly>={f7} auto-switch={sw} resume prompt={prompt}",
         "col_account": "Account", "col_reset5": "5h reset", "col_reset7": "7d reset", "col_status": "Status",
+        "col_five_used": "5h used", "col_seven_used": "7d used", "col_updated": "Updated",
         "st_usable": "Available", "st_pinned": "Available·pinned", "st_current": "Current·available",
         "st_disabled": "Disabled (not auto)", "st_full": "Full/below floor",
         "st_unavail": "Unavailable (login expired/no data)", "st_loading": "Loading…",
@@ -2815,6 +2817,15 @@ def run_tui():
 
             wide = w >= 112
             y = section(2, "sec_accounts")
+            _hdr = ("    " + pad_disp(trunc_disp(s("col_account", cfg), 30), 30)
+                    + " " + pad_disp(trunc_disp(s("col_status", cfg), 14), 14) + " p   "
+                    + "5h " + pad_disp(trunc_disp(s("col_five_used", cfg), 15), 15) + " "
+                    + pad_disp(trunc_disp(s("col_reset5", cfg), 12), 12)
+                    + "  7d " + pad_disp(trunc_disp(s("col_seven_used", cfg), 15), 15) + " "
+                    + pad_disp(trunc_disp(s("col_reset7", cfg), 11), 11)
+                    + " " + s("col_updated", cfg))
+            safe(y, 0, _hdr, pair(3))
+            y += 1
             si = -1
             rows_list = build_rows()
             i = 0
@@ -2866,6 +2877,9 @@ def run_tui():
                     else:
                         # Loading/unavailable state already shown once in `mid`.
                         line = f"{left} {mid}"
+                    _upd = (time.strftime("%H:%M:%S", time.localtime(q["queried_at"]))
+                            if q.get("queried_at") else "--:--:--")
+                    line = pad_disp(line, 117) + " " + _upd
                     safe(y, 0, line, attr if si == sel else sattr)
                 elif row["kind"] == "enum":
                     v = cfg.get(row["key"])

@@ -10,7 +10,7 @@ tokens, or network quota calls are involved (the stub answers locally).
 Requires: pillow   (pip install pillow)
 Usage: python3 tools/render_demo.py
 """
-import json, os, sqlite3, sys, tempfile, unicodedata
+import json, os, sqlite3, sys, tempfile, time, unicodedata
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -165,6 +165,14 @@ def build_lines(mod, cfg, results, cands):
         lines.append([(txt + "─" * max(0, COLS - 1 - mod._disp_width(txt)), CYAN, None, None)])
 
     section("sec_accounts")
+    _hdr = ("    " + mod.pad_disp(mod.trunc_disp(s("col_account"), 30), 30)
+            + " " + mod.pad_disp(mod.trunc_disp(s("col_status"), 14), 14) + " p   "
+            + "5h " + mod.pad_disp(mod.trunc_disp(s("col_five_used"), 15), 15) + " "
+            + mod.pad_disp(mod.trunc_disp(s("col_reset5"), 12), 12)
+            + "  7d " + mod.pad_disp(mod.trunc_disp(s("col_seven_used"), 15), 15) + " "
+            + mod.pad_disp(mod.trunc_disp(s("col_reset7"), 11), 11)
+            + " " + s("col_updated"))
+    lines.append([(_hdr, DIM, None, None)])
     for idx, q in enumerate(results):
         acfg = mod.account_cfg_for(q, cfg)
         en = acfg.get("enabled", True)
@@ -187,14 +195,18 @@ def build_lines(mod, cfg, results, cands):
         left = f"{cursor}{marker} {mod.pad_disp(mod.trunc_disp(email, 30), 30)}"
         mid = f"{mod.pad_disp(state, 14)} p{prio:<2}"
         if q.get("ok"):
-            five_s = f" 5h {mod.bar(q['five'])} {q['five']:3.0f}% {mod.short_reset(q.get('resets5'), cfg)}"
+            five_s = f"5h {mod.bar(q['five'])} {q['five']:3.0f}% {mod.short_reset(q.get('resets5'), cfg, rel_sec=mod._q_rel_sec(q, 'resets5_rel_sec', 'resets5'))}"
             seven_s = (f"  7d {mod.bar(q['seven'])} {q['seven']:3.0f}% "
                        f"{mod.short_reset(q.get('resets7'), cfg, date_only=True)}"
                        if q.get("seven") is not None else "")
-            segs = [(left, FG, None, None), (mid, color, None, None),
-                    (five_s + seven_s, FG, None, None)]
+            segs = [(left, FG, None, None), (" " + mid, color, None, None),
+                    (" " + five_s + seven_s, FG, None, None)]
         else:
-            segs = [(left, FG, None, None), (mid, color, None, None)]
+            segs = [(left, FG, None, None), (" " + mid, color, None, None)]
+        _cur_w = sum(mod._disp_width(t) for t, _f, _b, _sc in segs)
+        _upd = (time.strftime("%H:%M:%S", time.localtime(q["queried_at"]))
+                if q.get("queried_at") else "--:--:--")
+        segs.append((" " * max(1, 117 - _cur_w) + _upd, FG, None, None))
         if idx == 0:  # selection highlight on first account, like the real TUI
             segs = [(t, SELECT_FG, SELECT_BG, sc) for (t, _f, _b, sc) in segs]
         lines.append(segs)
