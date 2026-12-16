@@ -10,7 +10,7 @@ tokens, or network quota calls are involved (the stub answers locally).
 Requires: pillow   (pip install pillow)
 Usage: python3 tools/render_demo.py
 """
-import json, os, sqlite3, sys, tempfile, time, unicodedata
+import base64, json, os, sqlite3, sys, tempfile, time, unicodedata
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -20,14 +20,20 @@ OUT = ROOT / "docs" / "tui-demo.png"
 COLS = 124
 
 ACCOUNTS = [
-    # email, five_used, seven_used, five_reset_h, seven_reset_d, stub_status, is_current
-    ("alice@example.com", 13, 47, 3.2, 5.1, "ok", True),
-    ("bob@example.com", 100, 78, 1.5, 4.2, "ok", False),
-    ("carol@example.com", 0, 99, 4.9, 3.8, "ok", False),
-    ("dave@example.com", None, None, 0, 0, "login_expired", False),
-    ("erin@example.com", 42, 10, 2.4, 6.3, "ok", False),
-    ("frank@example.com", 5, 20, 4.0, 5.6, "ok", False),
+    # email, five_used, seven_used, five_reset_h, seven_reset_d, stub_status, is_current, plan
+    ("alice@example.com", 13, 47, 3.2, 5.1, "ok", True, "team"),
+    ("bob@example.com", 100, 78, 1.5, 4.2, "ok", False, "team"),
+    ("carol@example.com", 0, 99, 4.9, 3.8, "ok", False, "plus"),
+    ("dave@example.com", None, None, 0, 0, "login_expired", False, "plus"),
+    ("erin@example.com", 42, 10, 2.4, 6.3, "ok", False, "self_serve_business_prolite"),
+    ("frank@example.com", 5, 20, 4.0, 5.6, "ok", False, "pro"),
 ]
+
+
+def _fake_id_token(plan):
+    payload = base64.urlsafe_b64encode(json.dumps(
+        {"https://api.openai.com/auth": {"chatgpt_plan_type": plan}}).encode()).decode().rstrip("=")
+    return f"fake.{payload}.token"
 
 
 def build_fixture(base: Path):
@@ -39,7 +45,7 @@ def build_fixture(base: Path):
     bindir.mkdir()
     now = datetime.now(timezone.utc)
     providers, oauth_accounts, canned = [], {}, {}
-    for i, (email, five, seven, fh, sd, status, is_cur) in enumerate(ACCOUNTS):
+    for i, (email, five, seven, fh, sd, status, is_cur, plan) in enumerate(ACCOUNTS):
         pid = f"demo-official-{i}"
         acct_id = f"00000000-0000-4000-8000-{i:012d}"
         meta = {
@@ -55,7 +61,7 @@ def build_fixture(base: Path):
             "chatgpt_account_id": f"11111111-1111-4111-8111-{i:012d}",
             "email": email,
             "refresh_token": "" if status != "ok" else f"fake-refresh-{i}",
-            "id_token": "fake.id.token",
+            "id_token": _fake_id_token(plan),
             "authenticated_at": int(now.timestamp()) - 86400,
             "token_updated_at_ms": int(now.timestamp() * 1000),
         }
@@ -63,7 +69,7 @@ def build_fixture(base: Path):
             canned[pid] = {
                 "status": "ok", "available": True,
                 "providerName": f"OpenAI Official ({email})",
-                "queriedAt": int(now.timestamp() * 1000),
+                "queriedAt": int((now - timedelta(seconds=8 + i * 97)).timestamp() * 1000),
                 "result": {"type": "subscription", "quota": {"tiers": [
                     {"name": "five_hour", "utilization": five,
                      "resetsAt": (now + timedelta(hours=fh)).isoformat()},
@@ -153,7 +159,7 @@ def build_lines(mod, cfg, results, cands):
         if q.get("queried_at"):
             queried.append(q["queried_at"])
         if q["id"] == cur:
-            cur_email = mod.account_email(q["id"], q.get("name", ""))
+            cur_email = q.get("email") or mod.account_email(q["id"], q.get("name", ""))
     when = datetime.fromtimestamp(max(queried)).strftime("%H:%M:%S") if queried else "--:--:--"
     lines = []
     lines.append([(s("tui_title").format(ver=mod.VERSION, cur=cur_email or cur or "?") + f" · {when}", CYAN, None, None)])
@@ -166,19 +172,16 @@ def build_lines(mod, cfg, results, cands):
 
     section("sec_accounts")
     _hdr = ("    " + mod.pad_disp(mod.trunc_disp(s("col_account"), 30), 30)
-            + " " + mod.pad_disp(mod.trunc_disp(s("col_status"), 14), 14) + " p   "
-            + "5h " + mod.pad_disp(mod.trunc_disp(s("col_five_used"), 15), 15) + " "
-            + mod.pad_disp(mod.trunc_disp(s("col_reset5"), 12), 12)
-            + "  7d " + mod.pad_disp(mod.trunc_disp(s("col_seven_used"), 15), 15) + " "
-            + mod.pad_disp(mod.trunc_disp(s("col_reset7"), 11), 11)
-            + " " + s("col_updated"))
+            + " " + mod.pad_disp(mod.trunc_disp(s("col_plan"), 10), 10)
+            + " " + mod.pad_disp(mod.trunc_disp(s("col_status"), 16), 16)
+            + " p    " + s("col_updated"))
     lines.append([(_hdr, DIM, None, None)])
     for idx, q in enumerate(results):
         acfg = mod.account_cfg_for(q, cfg)
         en = acfg.get("enabled", True)
         prio = acfg.get("priority", 0)
-        email = mod.account_email(q["id"], q.get("name", ""))
-        # state text + color, mirroring account_state()
+        email = q.get("email") or mod.account_email(q["id"], q.get("name", ""))
+        plan = q.get("plan") or mod.account_plan(q["id"])
         if not q.get("ok"):
             state, color = mod._unavail_label(q, cfg), RED
         elif not en:
@@ -192,25 +195,39 @@ def build_lines(mod, cfg, results, cands):
             state, color = mod._ineligible_reason(q, cfg), RED
         marker = "✕" if not q.get("ok") else ("●" if q["id"] == cur else ("○" if en else "·"))
         cursor = "› " if idx == 0 else "  "
-        left = f"{cursor}{marker} {mod.pad_disp(mod.trunc_disp(email, 30), 30)}"
-        mid = f"{mod.pad_disp(state, 14)} p{prio:<2}"
+        age = mod._fmt_rel_age(q.get("queried_at"), cfg)
+        line1 = (f"{cursor}{marker} {mod.pad_disp(mod.trunc_disp(email, 30), 30)} "
+                 f"{mod.pad_disp(mod.trunc_disp(plan, 10), 10)} "
+                 f"{mod.pad_disp(state, 16)} p{prio:<2} {age}")
+        segs1 = [(line1, FG, None, None)]
+        if idx == 0:
+            segs1 = [(t, SELECT_FG, SELECT_BG, sc) for (t, _f, _b, sc) in segs1]
+        lines.append(segs1)
         if q.get("ok"):
-            five_s = f"5h {mod.bar(q['five'])} {q['five']:3.0f}% {mod.short_reset(q.get('resets5'), cfg, rel_sec=mod._q_rel_sec(q, 'resets5_rel_sec', 'resets5'))}"
-            seven_s = (f"  7d {mod.bar(q['seven'])} {q['seven']:3.0f}% "
+            five_s = (f"5h {mod.bar(q['five'])} {q['five']:3.0f}% "
+                      f"{mod.short_reset(q.get('resets5'), cfg, rel_sec=mod._q_rel_sec(q, 'resets5_rel_sec', 'resets5'))}")
+            seven_s = (f"7d {mod.bar(q['seven'])} {q['seven']:3.0f}% "
                        f"{mod.short_reset(q.get('resets7'), cfg, date_only=True)}"
                        if q.get("seven") is not None else "")
-            segs = [(left, FG, None, None), (" " + mid, color, None, None),
-                    (" " + five_s + seven_s, FG, None, None)]
+            line2 = f"    {mod.pad_disp(five_s, 44)}{seven_s}"
         else:
-            segs = [(left, FG, None, None), (" " + mid, color, None, None)]
-        _cur_w = sum(mod._disp_width(t) for t, _f, _b, _sc in segs)
-        _upd = (time.strftime("%H:%M:%S", time.localtime(q["queried_at"]))
-                if q.get("queried_at") else "--:--:--")
-        segs.append((" " * max(1, 117 - _cur_w) + _upd, FG, None, None))
-        if idx == 0:  # selection highlight on first account, like the real TUI
-            segs = [(t, SELECT_FG, SELECT_BG, sc) for (t, _f, _b, sc) in segs]
-        lines.append(segs)
-    section("sec_policy")
+            line2 = "    —"
+        segs2 = [(line2, FG, None, None)]
+        if idx == 0:
+            segs2 = [(t, SELECT_FG, SELECT_BG, sc) for (t, _f, _b, sc) in segs2]
+        lines.append(segs2)
+
+    def prow(label, value, dim=False):
+        lines.append([(f"  {mod.pad_disp(label, 14)} {value}", DIM if dim else FG, None, None)])
+
+    section("sec_actions")
+    prow(s("row_check_update"), s("check_now"), dim=True)
+    prow(s("row_service_toggle"), s("running"))
+    prow(s("row_relogin"), s("relogin_hint"), dim=True)
+    section("sec_info")
+    prow(s("row_version"), f"v{mod.VERSION}", dim=True)
+    prow(s("row_autostart"), s("scheme_ondemand"))
+    section("sec_settings")
     bool_items = [("auto_switch", "pol_auto_switch"), ("auto_continue", "pol_auto_continue"),
                   ("restart_daemon", "pol_restart_daemon"),
                   ("merge_sessions_on_switch", "pol_merge_sessions"), ("notify", "pol_notify")]
@@ -221,18 +238,12 @@ def build_lines(mod, cfg, results, cands):
             val = s("on") if cfg.get(key) else s("off")
             segs.append((f"  {mod.pad_disp(s(lkey), 14)} {val}", FG, None, ci * cellw))
         lines.append(segs)
-    def prow(label, value, dim=False):
-        lines.append([(f"  {mod.pad_disp(label, 14)} {value}", DIM if dim else FG, None, None)])
     prow(s("pol_selection"), str(cfg.get("selection")))
+    prow(s("pol_resume_backend"), str(cfg.get("resume_backend")))
     prow(s("pol_five_floor"), mod.fmt_floor(cfg.get("min_five_hour_remaining"), cfg))
     prow(s("pol_weekly_floor"), mod.fmt_floor(cfg.get("min_weekly_remaining"), cfg))
     prow(s("pol_continue_prompt"), repr(cfg.get("continue_prompt")))
     prow(s("pol_language"), s("lang_auto") if cfg.get("language") is None else str(cfg.get("language")).upper())
-    prow(s("row_version"), f"v{mod.VERSION}", dim=True)
-    prow(s("row_autostart"), s("scheme_ondemand"))
-    prow(s("row_check_update"), s("check_now"), dim=True)
-    prow(s("row_service_toggle"), s("running"))
-    prow(s("row_relogin"), s("relogin_hint"), dim=True)
     lines.append([])
     lines.append([(s("loaded"), FG, None, None)])
     lines.append([(s("footer_help"), FG, None, None)])

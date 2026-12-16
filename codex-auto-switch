@@ -16,7 +16,7 @@ an interactive terminal opens the TUI; non-TTY (e.g. systemd) runs the watch
 loop. The explicit `watch` subcommand always runs the loop. Subcommands:
 status, tui, config, pool, switch. See README "Configuration".
 """
-import argparse, json, os, re, shutil, signal, sqlite3, stat, subprocess, sys, tempfile, time, unicodedata
+import argparse, base64, json, os, re, shutil, signal, sqlite3, stat, subprocess, sys, tempfile, time, unicodedata
 import urllib.request
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -283,9 +283,9 @@ _STR = {
         "col_account": "账号", "col_reset5": "5h 重置", "col_reset7": "7d 重置", "col_status": "状态",
         "col_five_used": "5h用量", "col_seven_used": "7d用量", "col_updated": "上次更新",
         "st_usable": "可用", "st_pinned": "可用·置顶", "st_current": "当前·可用",
-        "st_disabled": "停用(不自动切)", "st_full": "已满/低于门槛",
-        "st_unavail": "不可用(登录失效/无数据)", "st_loading": "查询中…",
-        "st_unavail_expired": "不可用(登录失效)", "st_unavail_nodata": "不可用(无数据)",
+        "st_disabled": "已停用", "st_full": "额度不足",
+        "st_unavail": "不可用", "st_loading": "查询中…",
+        "st_unavail_expired": "登录失效", "st_unavail_nodata": "无数据",
         "reason_five_full": "5h已满", "reason_seven_full": "周已满", "reason_both_full": "5h·周已满",
         "reason_five_floor": "5h低于门槛", "reason_seven_floor": "周低于门槛", "reason_both_floor": "5h·周低于门槛",
         "best_line": "最佳可切换: {email} (5h {five:.0f}%, 7d {seven:.0f}%)",
@@ -296,6 +296,8 @@ _STR = {
         "loading_hint": "额度查询中…",
         "loaded": "额度已加载", "refreshed": "额度已刷新",
         "refreshing": "正在刷新额度…",
+        "refreshing_one": "正在查询 {email}…", "refreshed_one": "已查询 {email}",
+        "refreshing_all": "正在查询全部账号…", "refreshed_all": "全部账号已刷新",
         "load_failed": "额度查询失败: {err}",
         "accounts_hint": "账号（↑↓选择 · 空格启用/停用 · p置顶 · Enter手动切换 · ←→调优先级）",
         "pol_auto_switch": "自动切换", "pol_auto_continue": "自动续跑",
@@ -319,7 +321,7 @@ _STR = {
         "executing": "执行中：切换到 {email} …",
         "switched": "已切换到 {email}", "switch_failed": "切换失败 rc={rc}",
         "switch_cancelled": "已取消切换",
-        "footer_help": "↑↓ 选择 · 空格 开关/启用 · Enter 编辑/切换 · p 置顶 · ←→ 调节 · S 会话 · r 刷新 · q 退出",
+        "footer_help": "↑↓ 选择 · 空格 开关/启用 · Enter 编辑/切换 · p 置顶 · ←→ 调节 · S 会话 · r 查询选中 · R 全部查询 · q 退出",
         "saved": "{label} 已保存", "edit_cancelled": "已取消编辑", "updated": "{label} 已更新",
         "enabled_done": "{email} 已启用", "disabled_done": "{email} 已停用",
         "pin_updated": "置顶已更新",
@@ -329,7 +331,8 @@ _STR = {
         "svc_failed": "服务启停失败: {err}",
         "autostart_applied": "自启动方案已应用: {scheme}",
         "notify_switch_title": "Codex 已切换账号",
-        "notify_switch_body": "已切换到 {email}（5h {five} · 周 {seven}）",
+        "notify_switch_body": "已切换到 {email}（5h {five} · 周 {seven}）{sessions}",
+        "notify_switch_sessions": "\n续跑会话：{sessions}",
         "sess_header": "Codex 会话（全部账号）", "sess_updated": "更新",
         "sess_account": "账号", "sess_title": "标题", "sess_merged": "无主/已合并",
         "sess_hint": "↑↓ 选择 · Enter 在此终端续聊 · Esc 返回",
@@ -338,8 +341,11 @@ _STR = {
         "snap_info": "上次查询: {queried} · 缓存至下次重置 {valid} 前有效",
         "snap_valid": "缓存至 {valid}",
         "pol_merge_sessions": "自动合并会话",
-        "sec_accounts": "账号", "sec_policy": "策略", "reset_past": "已过",
-        "tip_merge_off": "提示：多账号 session 在原生列表中按账号隔离；开启「自动合并会话」可在切号后自动合并（或按 S 跨账号查找）。",
+        "sec_accounts": "账号", "sec_actions": "操作", "sec_info": "信息", "sec_settings": "设置",
+        "col_plan": "订阅", "reset_past": "已过",
+        "rel_just_now": "刚刚", "rel_min_ago": "{n}分钟前", "rel_hour_ago": "{n}小时前", "rel_day_ago": "{n}天前",
+        "plan_business_lite": "Business Lite", "plan_business": "Business", "plan_enterprise": "Enterprise",
+        "tip_merge_off": "提示：开启「自动合并会话」可跨账号显示会话（或按 S 查找）。",
         "merge_on_msg": "自动合并已开启：下次切号后自动合并已关闭的会话（打开中的跳过）。",
     },
     "en": {
@@ -348,9 +354,9 @@ _STR = {
         "col_account": "Account", "col_reset5": "5h reset", "col_reset7": "7d reset", "col_status": "Status",
         "col_five_used": "5h used", "col_seven_used": "7d used", "col_updated": "Updated",
         "st_usable": "Available", "st_pinned": "Available·pinned", "st_current": "Current·available",
-        "st_disabled": "Disabled (not auto)", "st_full": "Full/below floor",
-        "st_unavail": "Unavailable (login expired/no data)", "st_loading": "Loading…",
-        "st_unavail_expired": "Unavailable (login expired)", "st_unavail_nodata": "Unavailable (no data)",
+        "st_disabled": "Disabled", "st_full": "Below quota",
+        "st_unavail": "Unavailable", "st_loading": "Loading…",
+        "st_unavail_expired": "Login expired", "st_unavail_nodata": "No data",
         "reason_five_full": "5h full", "reason_seven_full": "Weekly full", "reason_both_full": "Both full",
         "reason_five_floor": "5h<floor", "reason_seven_floor": "Weekly<floor", "reason_both_floor": "Both<floor",
         "best_line": "Best candidate: {email} (5h {five:.0f}%, 7d {seven:.0f}%)",
@@ -361,6 +367,8 @@ _STR = {
         "loading_hint": "Loading quotas…",
         "loaded": "Quotas loaded", "refreshed": "Quotas refreshed",
         "refreshing": "Refreshing quotas…",
+        "refreshing_one": "Querying {email}…", "refreshed_one": "Queried {email}",
+        "refreshing_all": "Querying all accounts…", "refreshed_all": "All accounts refreshed",
         "load_failed": "Quota load failed: {err}",
         "accounts_hint": "Accounts (↑↓ select · Space enable/disable · p pin · Enter switch manually · ←→ priority)",
         "pol_auto_switch": "Auto-switch", "pol_auto_continue": "Auto-continue",
@@ -384,7 +392,7 @@ _STR = {
         "executing": "Switching to {email}…",
         "switched": "Switched to {email}", "switch_failed": "Switch failed rc={rc}",
         "switch_cancelled": "Switch cancelled",
-        "footer_help": "↑↓ select · Space toggle · Enter edit/switch · p pin · ←→ adjust · S sessions · r refresh · q quit",
+        "footer_help": "↑↓ select · Space toggle · Enter edit/switch · p pin · ←→ adjust · S sessions · r query selected · R query all · q quit",
         "saved": "{label} saved", "edit_cancelled": "Edit cancelled", "updated": "{label} updated",
         "enabled_done": "{email} enabled", "disabled_done": "{email} disabled",
         "pin_updated": "Pin updated",
@@ -394,7 +402,8 @@ _STR = {
         "svc_failed": "Service toggle failed: {err}",
         "autostart_applied": "Autostart applied: {scheme}",
         "notify_switch_title": "Codex account switched",
-        "notify_switch_body": "Switched to {email} (5h {five} · weekly {seven})",
+        "notify_switch_body": "Switched to {email} (5h {five} · weekly {seven}){sessions}",
+        "notify_switch_sessions": "\nResuming: {sessions}",
         "sess_header": "Codex sessions (all accounts)", "sess_updated": "Updated",
         "sess_account": "Account", "sess_title": "Title", "sess_merged": "merged",
         "sess_hint": "↑↓ select · Enter resume here · Esc back",
@@ -403,8 +412,11 @@ _STR = {
         "snap_info": "Last queried: {queried} · cached until next reset {valid}",
         "snap_valid": "cached to {valid}",
         "pol_merge_sessions": "Auto-merge sessions",
-        "sec_accounts": "Accounts", "sec_policy": "Policy", "reset_past": "past",
-        "tip_merge_off": "Tip: sessions are isolated per account in the native picker; enable Auto-merge sessions in the TUI to merge them after switching (or press S to browse all).",
+        "sec_accounts": "Accounts", "sec_actions": "Actions", "sec_info": "Info", "sec_settings": "Settings",
+        "col_plan": "Plan", "reset_past": "past",
+        "rel_just_now": "just now", "rel_min_ago": "{n}m ago", "rel_hour_ago": "{n}h ago", "rel_day_ago": "{n}d ago",
+        "plan_business_lite": "Business Lite", "plan_business": "Business", "plan_enterprise": "Enterprise",
+        "tip_merge_off": "Tip: enable Auto-merge sessions to share sessions across accounts (or press S).",
         "merge_on_msg": "Auto-merge on: closed sessions will merge after the next switch (open ones skipped).",
     },
 }
@@ -635,6 +647,33 @@ def cc_quota(provider_id, max_age=10):
     _QUOTA_RECENT[provider_id] = (time.time(), dict(q))
     return q
 
+def query_one_live(provider_id):
+    """One live CLI quota query (serialized by quota.lock)."""
+    with _quota_scan_lock():
+        q = _cc_quota_cli(provider_id)
+    _QUOTA_RECENT[provider_id] = (time.time(), dict(q))
+    return q
+
+def rebuild_quota_view(results, cfg):
+    """Recompute current/candidates/snap_state/rel fields after a row update."""
+    cur = current_provider_id()
+    for q in results:
+        q["current"] = (q["id"] == cur)
+        if not q.get("email"):
+            q["email"] = account_email(q["id"], q.get("name", ""))
+        if "plan" not in q:
+            q["plan"] = account_plan(q["id"])
+    cands = [q for q in results if usable(q, cfg) and not q["current"]]
+    sort_candidates(cands, cfg)
+    cand_ids = {c["id"] for c in cands}
+    for q in results:
+        for sec_key, iso_key in (("resets5_rel_sec", "resets5"), ("resets7_rel_sec", "resets7")):
+            dt = parse_iso(q.get(iso_key) or "")
+            q[sec_key] = (int(dt.timestamp() - q["queried_at"])
+                          if dt is not None and q.get("queried_at") else None)
+        q["snap_state"] = _snap_state_key(q, cfg, cand_ids)
+    return cands
+
 def _live_quota_raw():
     raw = []
     with _quota_scan_lock():
@@ -660,6 +699,7 @@ def _quota_view(raw, cfg):
     cand_ids = {c["id"] for c in cands}
     for q in results:
         q["email"] = account_email(q["id"], q.get("name", ""))
+        q["plan"] = account_plan(q["id"])
         for _sec, _iso in (("resets5_rel_sec", "resets5"), ("resets7_rel_sec", "resets7")):
             _dt = parse_iso(q.get(_iso) or "")
             q[_sec] = (int(_dt.timestamp() - q["queried_at"])
@@ -1079,6 +1119,171 @@ def thread_info(sid):
     except Exception:
         return None
 
+def _session_title(sid):
+    if not sid:
+        return ""
+    try:
+        con = sqlite3.connect(f"file:{STATE_DB}?mode=ro", uri=True)
+        row = con.execute("SELECT title, first_user_message FROM threads WHERE id=?",
+                          (sid,)).fetchone()
+        con.close()
+        if row:
+            txt = row[0] or row[1] or ""
+            return str(txt).splitlines()[0].strip() if txt else ""
+    except Exception:
+        pass
+    return ""
+
+def _session_label(sid, max_title=32):
+    if not sid:
+        return "?"
+    title = _session_title(sid)
+    if title:
+        if len(title) > max_title:
+            title = title[:max_title - 1] + "…"
+        return f"{title} [{sid[:8]}]"
+    return sid[:8]
+
+def _format_session_list(sids, max_items=3):
+    seen, labels = set(), []
+    for sid in sids or []:
+        if not sid or sid in seen:
+            continue
+        seen.add(sid)
+        labels.append(_session_label(sid))
+    if not labels:
+        return ""
+    if len(labels) > max_items:
+        shown = labels[:max_items]
+        return "、".join(shown) + f" +{len(labels) - max_items}"
+    return "、".join(labels)
+
+def _fmt_duration(sec):
+    try:
+        sec = max(0, int(time.time() - float(sec)))
+    except Exception:
+        return "?"
+    if sec < 60:
+        return f"{sec}s"
+    if sec < 3600:
+        return f"{sec // 60}m{sec % 60:02d}s"
+    return f"{sec // 3600}h{(sec % 3600) // 60:02d}m"
+
+def _rollout_changed_since(sid, since):
+    if not sid:
+        return False
+    info = thread_info(sid)
+    if not info:
+        return False
+    try:
+        return os.path.getmtime(info[0]) >= (since - 2)
+    except OSError:
+        return False
+
+def _add_resume_watch(st, kind, pane, sid, email, seen_busy=False):
+    key = f"{kind}:{sid or pane}"
+    watch = st.setdefault("resume_watch", {})
+    watch[key] = {
+        "kind": kind,
+        "pane": pane or "",
+        "sid": sid or "",
+        "email": email or "",
+        "started": time.time(),
+        "seen_busy": bool(seen_busy),
+    }
+    save_state(st)
+    log(f"WATCH resume {kind} key={key} busy={bool(seen_busy)}")
+
+def _notify_resume_done(w, headless=False):
+    sid = w.get("sid") or ""
+    label = _session_label(sid) if sid else (w.get("pane") or "?")
+    elapsed = _fmt_duration(w.get("started", time.time()))
+    email = w.get("email") or ""
+    prefix = f"{email} · " if email else ""
+    if headless:
+        notify("Codex 无头续跑完成",
+               f"{prefix}会话 {label} 已完成续跑（耗时 {elapsed}）；运行 codex resume {sid} 查看。",
+               "normal")
+    else:
+        notify("Codex 续跑完成",
+               f"{prefix}会话 {label} 已续跑完成（耗时 {elapsed}）。",
+               "normal")
+
+def check_resume_watch(st, cfg):
+    """Watch Herdr panes whose resume prompt was sent; notify when the turn
+    finishes (or clearly failed to start) so a long resume does not look dead."""
+    watch = st.get("resume_watch") or {}
+    if not watch:
+        return
+    now = time.time()
+    changed = False
+    for key, w in list(watch.items()):
+        if w.get("kind") != "herdr":
+            continue
+        pane = w.get("pane")
+        if not pane:
+            del watch[key]
+            changed = True
+            continue
+        st_info = pane_status(pane)
+        status = st_info.get("agent_status")
+        busy = status not in ("idle", "done", "blocked", None, "")
+        started = w.get("started", now)
+        if busy and not w.get("seen_busy"):
+            w["seen_busy"] = True
+            changed = True
+            log(f"resume progress pane={pane} session={(w.get('sid') or '')[:8]} status={status}")
+        if status in ("idle", "done"):
+            if w.get("seen_busy"):
+                log(f"resume finished pane={pane} session={(w.get('sid') or '')[:8]} dt={now - started:.0f}s")
+                _notify_resume_done(w)
+                del watch[key]
+                changed = True
+            elif now - started >= 30:
+                if _rollout_changed_since(w.get("sid"), started):
+                    log(f"resume finished (fast) pane={pane} session={(w.get('sid') or '')[:8]}")
+                    _notify_resume_done(w)
+                else:
+                    log(f"WARN resume not started pane={pane} status={status}")
+                    notify("Codex 续跑未开始",
+                           f"会话 {_session_label(w.get('sid'))} 未检测到续跑开始，请检查 pane {pane}。",
+                           "normal")
+                del watch[key]
+                changed = True
+        elif now - started > 4 * 3600:
+            notify("Codex 续跑超时",
+                   f"会话 {_session_label(w.get('sid'))} 超过 4 小时仍未完成，请检查 pane {pane}。",
+                   "normal")
+            del watch[key]
+            changed = True
+    if changed:
+        save_state(st)
+
+def cleanup_exec_running(st):
+    running = st.get("exec_running") or {}
+    if not running:
+        return
+    changed = False
+    for sid, info in list(running.items()):
+        info = info or {}
+        pid = info.get("pid")
+        started = info.get("started", 0) or 0
+        alive = _pid_alive(pid)
+        if alive and time.time() - started < 6 * 3600:
+            continue
+        log(f"exec resume finished session={sid[:8]} pid={pid} log={info.get('log', '')} dt={time.time()-started:.0f}s")
+        if alive:
+            notify("Codex 无头续跑仍在运行",
+                   f"会话 {_session_label(sid)} 已运行超过 6 小时，已停止跟踪；日志 {info.get('log', '')}",
+                   "normal")
+        else:
+            w = {"sid": sid, "email": info.get("email", ""), "started": started}
+            _notify_resume_done(w, headless=True)
+        del running[sid]
+        changed = True
+    if changed:
+        save_state(st)
+
 def _tail_has_fresh_limit_event(path, since_ts):
     """True if the rollout tail holds a usage-limit task_complete at/after since_ts."""
     try:
@@ -1471,16 +1676,21 @@ def cmd_sessions(args):
 
 # ---------------- Actions ----------------
 
-def notify_switch(candidate, cfg):
-    """Desktop notification showing the account just switched to (with quota)."""
+def notify_switch(candidate, cfg, sessions=None):
+    """Desktop notification showing the account switched to (quota + resumed sessions)."""
     if not cfg or not cfg.get("notify", True):
         return
     email = account_email(candidate["id"], candidate.get("name", ""))
     def pct(v):
         return f"{v:.0f}%" if isinstance(v, (int, float)) else "-"
+    sess_txt = ""
+    labels = _format_session_list(sessions or [])
+    if labels:
+        sess_txt = s("notify_switch_sessions", cfg).format(sessions=labels)
     notify(s("notify_switch_title", cfg),
            s("notify_switch_body", cfg).format(
-               email=email, five=pct(candidate.get("five")), seven=pct(candidate.get("seven"))),
+               email=email, five=pct(candidate.get("five")),
+               seven=pct(candidate.get("seven")), sessions=sess_txt),
            "normal")
 
 def render_prompt(template, candidate, previous_email, pane):
@@ -1687,7 +1897,8 @@ def process_exec_pending(st, cfg):
             if _pid_alive(pid):
                 if time.time() - astart > 20:
                     st.setdefault("exec_running", {})[sid] = {
-                        "pid": pid, "started": astart, "log": e.get("log", "")}
+                        "pid": pid, "started": astart, "log": e.get("log", ""),
+                        "email": e.get("email", "")}
                     log(f"exec resume running session={sid[:8]} pid={pid} after {e.get('attempts')} attempt(s)")
                     del pending[sid]
                     changed = True
@@ -1706,14 +1917,14 @@ def process_exec_pending(st, cfg):
                 # the regular waiting flow covers pane sessions.
                 log(f"ERROR exec resume dropped (account limit) session={sid[:8]} log={e.get('log', '')}")
                 notify("Codex 无头续跑未执行",
-                       f"会话 {sid[:8]} 续跑时账号额度已满，请待恢复后手动运行 codex resume {sid}。", "normal")
+                       f"会话 {_session_label(sid)} 续跑时账号额度已满，请待恢复后手动运行 codex resume {sid}。", "normal")
                 del pending[sid]
                 changed = True
                 continue
             if e.get("attempts", 0) >= 12 or time.time() - (e.get("first_try") or time.time()) > 600:
                 log(f"ERROR exec resume gave up session={sid[:8]} attempts={e.get('attempts')} log={e.get('log', '')}")
                 notify("Codex 无头续跑失败",
-                       f"会话 {sid[:8]} 未能自动续跑，请手动运行 codex resume {sid}。", "normal")
+                       f"会话 {_session_label(sid)} 未能自动续跑，请手动运行 codex resume {sid}。", "normal")
                 del pending[sid]
             else:
                 e["pid"] = None
@@ -1757,32 +1968,17 @@ def exec_resume_session(sid, candidate, previous_email, st, cfg):
         log(f"ACTION terminate holder pid(s) {pids} for session={sid[:8]} (exec backend)")
         _terminate_pids(pids)
     now = time.time()
+    email = account_email(candidate["id"], candidate.get("name", "")) if candidate.get("id") else ""
     pending[sid] = {"prompt": prompt, "cwd": cwd, "attempts": 0,
-                    "next_try": now, "first_try": now}
+                    "next_try": now, "first_try": now,
+                    "email": email, "title": _session_title(sid)}
     save_state(st)
     log(f"ACTION exec resume queued session={sid[:8]} prompt={prompt!r}")
     notify("Codex 已切号，等待无头续跑",
-           f"会话 {sid[:8]} 的 TUI 已关闭，正在后台无头续跑。完成后运行 codex resume {sid} 查看。",
+           f"会话 {_session_label(sid)} 的 TUI 已关闭，正在后台无头续跑；完成后会再次通知。",
            "normal")
     _try_spawn_exec(sid, st)
     return True
-
-def cleanup_exec_running(st):
-    running = st.get("exec_running") or {}
-    if not running:
-        return
-    changed = False
-    for sid, info in list(running.items()):
-        info = info or {}
-        pid = info.get("pid")
-        started = info.get("started", 0) or 0
-        if _pid_alive(pid) and time.time() - started < 6 * 3600:
-            continue
-        log(f"exec resume finished session={sid[:8]} pid={pid} log={info.get('log', '')} dt={time.time()-started:.0f}s")
-        del running[sid]
-        changed = True
-    if changed:
-        save_state(st)
 
 def _resume_dispatch(affected, cfg):
     """Split affected {pane|'sess:<id>': sid} into (herdr pane_ids,
@@ -1799,7 +1995,7 @@ def _resume_dispatch(affected, cfg):
         exec_sids = []
     return pane_ids, exec_sids
 
-def _resume_herdr_panes(pane_ids, candidate, previous_email, cfg):
+def _resume_herdr_panes(pane_ids, candidate, previous_email, cfg, st=None, pane_sessions=None):
     """Dismiss limit dialogs and prompt each pane to continue (Herdr)."""
     prompt_template = cfg.get("continue_prompt", "continue")
     for pane in pane_ids:
@@ -1846,8 +2042,17 @@ def _resume_herdr_panes(pane_ids, candidate, previous_email, cfg):
                 log(f"continue pane={pane} not started (status={st_now}); resending once")
                 r2 = run(["herdr", "agent", "prompt", pane, text], timeout=60)
                 log(f"continue pane={pane} resend rc={r2.returncode}")
-            else:
+                time.sleep(2)
+                st_now = pane_status(pane).get("agent_status")
+            busy = st_now not in ("idle", "done", "blocked", None, "")
+            if busy:
                 log(f"continue pane={pane} queued status={st_now}")
+            elif st is not None:
+                log(f"WARN continue pane={pane} status={st_now} after resend")
+            if st is not None:
+                sid = (pane_sessions or {}).get(pane, "")
+                email = account_email(candidate["id"], candidate.get("name", "")) if candidate.get("id") else ""
+                _add_resume_watch(st, "herdr", pane, sid, email, seen_busy=busy)
         except Exception as e:
             log(f"WARN continue pane={pane}: {e}")
 
@@ -1872,12 +2077,14 @@ def handle_resume_only(st, affected, cfg):
     if not str(cfg.get("continue_prompt", "continue")).strip():
         log("SKIP resume-only (empty continue_prompt)")
         return False
-    _resume_herdr_panes(pane_ids, candidate, "", cfg)
+    pane_sessions = {pane: sid for pane, sid in affected.items() if not pane.startswith("sess:")}
+    _resume_herdr_panes(pane_ids, candidate, "", cfg, st=st, pane_sessions=pane_sessions)
     for sid in exec_sids:
         exec_resume_session(sid, candidate, "", st, cfg)
     return True
 
-def switch_and_resume(candidate, pane_ids, st, cfg, previous_email="", exec_sessions=()):
+def switch_and_resume(candidate, pane_ids, st, cfg, previous_email="", exec_sessions=(),
+                      pane_sessions=None):
     now = time.time()
     recent = [t for t in st.get("switch_times", []) if now - t < 3600]
     st["switch_times"] = recent
@@ -1895,7 +2102,21 @@ def switch_and_resume(candidate, pane_ids, st, cfg, previous_email="", exec_sess
         return False
     recent.append(now)
     st["switch_times"] = recent
-    notify_switch(candidate, cfg)
+    prompt_template = cfg.get("continue_prompt", "continue")
+    backend = cfg.get("resume_backend", "auto")
+    will_resume = (cfg.get("auto_continue", True)
+                   and bool(str(prompt_template).strip())
+                   and backend != "none")
+    herdr_panes = [] if backend == "exec" else list(pane_ids)
+    exec_sids = [s for s in exec_sessions if backend in ("auto", "exec")]
+    resume_ids = []
+    if will_resume:
+        for pane in herdr_panes:
+            sid = (pane_sessions or {}).get(pane)
+            if sid:
+                resume_ids.append(sid)
+        resume_ids.extend(exec_sids)
+    notify_switch(candidate, cfg, sessions=resume_ids)
     if cfg.get("restart_daemon", True):
         restart_daemon_verified()
     else:
@@ -1904,17 +2125,14 @@ def switch_and_resume(candidate, pane_ids, st, cfg, previous_email="", exec_sess
     if not cfg.get("auto_continue", True):
         log("SKIP continue prompts (auto_continue=false)")
         return True
-    prompt_template = cfg.get("continue_prompt", "continue")
     if not str(prompt_template).strip():
         log("SKIP continue prompts (empty continue_prompt)")
         return True
-    backend = cfg.get("resume_backend", "auto")
     if backend == "none":
         log("SKIP resume (resume_backend=none)")
         return True
-    herdr_panes = [] if backend == "exec" else list(pane_ids)
-    exec_sids = [s for s in exec_sessions if backend in ("auto", "exec")]
-    _resume_herdr_panes(herdr_panes, candidate, previous_email, cfg)
+    _resume_herdr_panes(herdr_panes, candidate, previous_email, cfg, st=st,
+                        pane_sessions=pane_sessions)
     for sid in exec_sids:
         exec_resume_session(sid, candidate, previous_email, st, cfg)
     return True
@@ -1957,8 +2175,10 @@ def handle_exhausted(st, affected, cfg):
                    "normal")
         st["waiting"] = None
         save_state(st)
+        pane_sessions = {pane: sid for pane, sid in affected.items()
+                         if not pane.startswith("sess:")}
         return switch_and_resume(cands[0], pane_ids_for_switch, st, cfg, previous_email,
-                                 exec_sessions=exec_sessions)
+                                 exec_sessions=exec_sessions, pane_sessions=pane_sessions)
     earliest = None
     earliest_q = None
     for q in results:
@@ -2012,6 +2232,64 @@ def account_email(provider_id, provider_name):
     if m:
         return m.group(1)
     return provider_name or provider_id
+
+def _jwt_claims(token):
+    try:
+        payload = str(token).split(".")[1]
+        payload += "=" * (-len(payload) % 4)
+        d = json.loads(base64.urlsafe_b64decode(payload))
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+def _plan_label(raw):
+    p = str(raw or "").strip().lower()
+    if not p:
+        return ""
+    mapping = {
+        "plus": "Plus", "pro": "Pro", "team": "Team", "business": "Business",
+        "enterprise": "Enterprise", "edu": "Edu", "education": "Edu", "free": "Free",
+        "self_serve_business_prolite": "Business Lite",
+        "self_serve_business": "Business",
+    }
+    return mapping.get(p, p.replace("_", " ").title())
+
+def account_plan(provider_id):
+    """Subscription display name from the bound OAuth id_token plan_type."""
+    try:
+        con = sqlite3.connect(f"file:{CC_DB}?mode=ro", uri=True)
+        row = con.execute("SELECT meta FROM providers WHERE id=? AND app_type='codex'",
+                          (provider_id,)).fetchone()
+        con.close()
+        if not row or not row[0]:
+            return ""
+        meta = json.loads(row[0])
+        acct = (meta.get("authBinding") or {}).get("accountId")
+        if not acct or not OAUTH_DB.exists():
+            return ""
+        oauth = json.loads(OAUTH_DB.read_text(encoding="utf-8"))
+        rec = (oauth.get("accounts") or {}).get(acct) or {}
+        claims = _jwt_claims(rec.get("id_token") or "")
+        auth = claims.get("https://api.openai.com/auth") or {}
+        return _plan_label(auth.get("chatgpt_plan_type"))
+    except Exception:
+        return ""
+
+def _fmt_rel_age(ts, cfg):
+    try:
+        ts = float(ts or 0)
+    except Exception:
+        ts = 0
+    if ts <= 0:
+        return "--"
+    sec = max(0, int(time.time() - ts))
+    if sec < 60:
+        return s("rel_just_now", cfg)
+    if sec < 3600:
+        return s("rel_min_ago", cfg).format(n=sec // 60)
+    if sec < 86400:
+        return s("rel_hour_ago", cfg).format(n=sec // 3600)
+    return s("rel_day_ago", cfg).format(n=sec // 86400)
 
 def _unavail_key(q):
     err = str(q.get("error") or "")
@@ -2734,6 +3012,12 @@ def _relogin_worker(holder, script):
         holder["result"] = ("err", str(e)[:160])
 
 
+def _single_quota_worker(holder, provider_id):
+    try:
+        holder["result"] = query_one_live(provider_id)
+    except Exception as e:  # noqa: BLE001
+        holder["error"] = str(e)[:160]
+
 def run_tui():
     global _QUIET_LOG
     if not sys.stdout.isatty() or not sys.stdin.isatty():
@@ -2795,7 +3079,15 @@ def run_tui():
                         "resets5": None, "resets7": None, "current": pid == cur0, "_loading": True}
                        for pid, name in official_providers()]
             cands = []
-        worker = {"thread": None, "results": None, "cands": None, "error": None, "initial": True}
+        for q in results:
+            if not q.get("email"):
+                q["email"] = account_email(q["id"], q.get("name", ""))
+            if "plan" not in q:
+                q["plan"] = account_plan(q["id"])
+        worker = {"thread": None, "results": None, "cands": None, "error": None,
+                  "initial": True, "full": False}
+        loading_ids = set()
+        single_jobs = {}
 
         def _load_worker(force=False):
             try:
@@ -2806,13 +3098,17 @@ def run_tui():
 
         def start_load(initial=False, force=False):
             worker["initial"] = initial
+            worker["full"] = bool(force)
             worker["error"] = None
+            loading_ids.update(q["id"] for q in results)
+            for pid, _name in official_providers():
+                loading_ids.add(pid)
             t = threading.Thread(target=_load_worker, args=(force,), daemon=True)
             worker["thread"] = t
             t.start()
 
         if _snap_fresh:
-            last_load_at = _snap[0]  # TTL anchor: auto-refresh queries only after expiry
+            last_load_at = _snap[0]
         else:
             start_load(initial=True)
             last_load_at = time.time()
@@ -2837,7 +3133,19 @@ def run_tui():
 
         def build_rows():
             rows = [{"kind": "account", "q": q} for q in results]
-            rows.append({"kind": "sep"})
+            rows.append({"kind": "section", "key": "sec_actions"})
+            rows.append({"kind": "action", "key": "check_update", "label": s("row_check_update", cfg),
+                         "value": sys_state["check"] or s("check_now", cfg)})
+            rows.append({"kind": "action", "key": "service_toggle", "label": s("row_service_toggle", cfg),
+                         "value": s("running", cfg) if sys_state["active"] else s("stopped", cfg)})
+            rows.append({"kind": "action", "key": "relogin", "label": s("row_relogin", cfg),
+                         "value": s("relogin_running", cfg) if relogin_worker["thread"] is not None
+                         else s("relogin_hint", cfg)})
+            rows.append({"kind": "section", "key": "sec_info"})
+            rows.append({"kind": "info", "key": "version", "label": s("row_version", cfg), "value": f"v{VERSION}"})
+            rows.append({"kind": "autostart", "label": s("row_autostart", cfg),
+                         "value": s("scheme_" + sys_state["autostart"], cfg)})
+            rows.append({"kind": "section", "key": "sec_settings"})
             for key, lkey in (("auto_switch", "pol_auto_switch"), ("auto_continue", "pol_auto_continue"),
                               ("restart_daemon", "pol_restart_daemon"),
                               ("merge_sessions_on_switch", "pol_merge_sessions"), ("notify", "pol_notify")):
@@ -2848,16 +3156,6 @@ def run_tui():
             rows.append({"kind": "int", "key": "min_weekly_remaining", "label": s("pol_weekly_floor", cfg)})
             rows.append({"kind": "text", "key": "continue_prompt", "label": s("pol_continue_prompt", cfg)})
             rows.append({"kind": "enum", "key": "language", "label": s("pol_language", cfg), "options": [None, "zh", "en"]})
-            rows.append({"kind": "info", "key": "version", "label": s("row_version", cfg), "value": f"v{VERSION}"})
-            rows.append({"kind": "autostart", "label": s("row_autostart", cfg),
-                         "value": s("scheme_" + sys_state["autostart"], cfg)})
-            rows.append({"kind": "action", "key": "check_update", "label": s("row_check_update", cfg),
-                         "value": sys_state["check"] or s("check_now", cfg)})
-            rows.append({"kind": "action", "key": "service_toggle", "label": s("row_service_toggle", cfg),
-                         "value": s("running", cfg) if sys_state["active"] else s("stopped", cfg)})
-            rows.append({"kind": "action", "key": "relogin", "label": s("row_relogin", cfg),
-                         "value": s("relogin_running", cfg) if relogin_worker["thread"] is not None
-                         else s("relogin_hint", cfg)})
             return rows
 
         def account_state(q, cfg_now, cand_ids, cur):
@@ -2909,12 +3207,9 @@ def run_tui():
             wide = w >= 112
             y = section(2, "sec_accounts")
             _hdr = ("    " + pad_disp(trunc_disp(s("col_account", cfg), 30), 30)
-                    + " " + pad_disp(trunc_disp(s("col_status", cfg), 14), 14) + " p   "
-                    + "5h " + pad_disp(trunc_disp(s("col_five_used", cfg), 15), 15) + " "
-                    + pad_disp(trunc_disp(s("col_reset5", cfg), 12), 12)
-                    + "  7d " + pad_disp(trunc_disp(s("col_seven_used", cfg), 15), 15) + " "
-                    + pad_disp(trunc_disp(s("col_reset7", cfg), 11), 11)
-                    + " " + s("col_updated", cfg))
+                    + " " + pad_disp(trunc_disp(s("col_plan", cfg), 10), 10)
+                    + " " + pad_disp(trunc_disp(s("col_status", cfg), 16), 16)
+                    + " p    " + s("col_updated", cfg))
             safe(y, 0, _hdr, pair(3))
             y += 1
             si = -1
@@ -2922,8 +3217,9 @@ def run_tui():
             i = 0
             while i < len(rows_list):
                 row = rows_list[i]
-                if row["kind"] == "sep":
-                    y = section(y, "sec_policy")
+                if row["kind"] in ("sep", "section"):
+                    if row["kind"] == "section":
+                        y = section(y, row["key"])
                     i += 1
                     continue
                 if row["kind"] == "bool":
@@ -2950,7 +3246,11 @@ def run_tui():
                     prio = acfg.get("priority", 0)
                     state, sattr = account_state(q, cfg, cand_ids, cur)
                     email = q.get("email") or account_email(q["id"], q.get("name", ""))
-                    if not q.get("ok") and not q.get("_loading"):
+                    loading = q["id"] in loading_ids or bool(q.get("_loading"))
+                    spin = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[int(time.time() * 8) % 10] if loading else ""
+                    if loading:
+                        marker = spin
+                    elif not q.get("ok") and not q.get("_loading"):
                         marker = "✕"
                     elif q["id"] == cur:
                         marker = "●"
@@ -2958,20 +3258,32 @@ def run_tui():
                         marker = "○"
                     else:
                         marker = "·"
-                    left = f"{cursor}{marker} {pad_disp(trunc_disp(email, 30), 30)}"
-                    mid = f"{pad_disp(state, 14)} p{prio:<2}"
+                    plan = q.get("plan") or ""
+                    age = _fmt_rel_age(q.get("queried_at"), cfg)
+                    line1 = (f"{cursor}{marker} {pad_disp(trunc_disp(email, 30), 30)} "
+                             f"{pad_disp(trunc_disp(plan, 10), 10)} "
+                             f"{pad_disp(trunc_disp(state, 16), 16)} p{prio:<2} {age}")
+                    line1_attr = attr if si == sel else sattr
+                    safe(y, 0, line1, line1_attr)
                     if q.get("ok"):
-                        five_s = f"5h {bar(q['five'])} {q['five']:3.0f}% {short_reset(q.get('resets5'), cfg, rel_sec=_q_rel_sec(q, 'resets5_rel_sec', 'resets5'))}"
-                        line = f"{left} {mid} {five_s}"
-                        if wide and q.get("seven") is not None:
-                            line += f"  7d {bar(q['seven'])} {q['seven']:3.0f}% {short_reset(q.get('resets7'), cfg, date_only=True)}"
+                        if wide:
+                            five_s = (f"5h {bar(q['five'])} {q['five']:3.0f}% "
+                                      f"{short_reset(q.get('resets5'), cfg, rel_sec=_q_rel_sec(q, 'resets5_rel_sec', 'resets5'))}")
+                            seven_s = (f"7d {bar(q['seven'])} {q['seven']:3.0f}% "
+                                       f"{short_reset(q.get('resets7'), cfg, date_only=True)}"
+                                       if q.get("seven") is not None else "")
+                            line2 = f"    {pad_disp(five_s, 44)}{seven_s}"
+                        else:
+                            seven_s = (f" · 7d {q['seven']:3.0f}% "
+                                       f"{short_reset(q.get('resets7'), cfg, date_only=True)}"
+                                       if q.get("seven") is not None else "")
+                            line2 = (f"    5h {q['five']:3.0f}% "
+                                     f"{short_reset(q.get('resets5'), cfg, rel_sec=_q_rel_sec(q, 'resets5_rel_sec', 'resets5'))}"
+                                     f"{seven_s}")
                     else:
-                        # Loading/unavailable state already shown once in `mid`.
-                        line = f"{left} {mid}"
-                    _upd = (time.strftime("%H:%M:%S", time.localtime(q["queried_at"]))
-                            if q.get("queried_at") else "--:--:--")
-                    line = pad_disp(line, 117) + " " + _upd
-                    safe(y, 0, line, attr if si == sel else sattr)
+                        line2 = "    " + s("loading_hint", cfg) if loading else "    —"
+                    safe(y + 1, 0, line2, attr if si == sel else 0)
+                    y += 1  # account occupies two lines
                 elif row["kind"] == "enum":
                     v = cfg.get(row["key"])
                     disp = (s("lang_auto", cfg) if v is None else str(v).upper()) \
@@ -3108,22 +3420,53 @@ def run_tui():
                 update_worker["thread"] = None
                 sys_state["check"] = update_worker["result"] or s("check_done", load_config())
                 message = sys_state["check"]
+            for _pid, _job in list(single_jobs.items()):
+                if _job["thread"].is_alive():
+                    continue
+                _job["thread"].join()
+                single_jobs.pop(_pid, None)
+                loading_ids.discard(_pid)
+                if _job.get("error"):
+                    message = s("load_failed", load_config()).format(err=_job["error"])
+                elif _job.get("result") is not None:
+                    raw = dict(_job["result"])
+                    raw["email"] = account_email(_pid, raw.get("name", ""))
+                    raw["plan"] = account_plan(_pid)
+                    idx = next((ii for ii, qq in enumerate(results) if qq.get("id") == _pid), None)
+                    if idx is None:
+                        results.append(raw)
+                    else:
+                        results[idx] = raw
+                    cfg_now = load_config()
+                    cands = rebuild_quota_view(results, cfg_now)
+                    _ttl2 = cfg_now.get("quota_cache_ttl_sec", 120) or 0
+                    if _ttl2 > 0:
+                        _save_quota_snapshot(results, cands, fallback_ttl=_ttl2, cfg=cfg_now)
+                        _snap2 = _load_quota_snapshot(fallback_ttl=_ttl2)
+                        if _snap2:
+                            _SNAP_META.update({"saved_at": _snap2[0], "valid_until": _snap2[3],
+                                               "from_cache": False,
+                                               "queried_at_max": _snap2[4].get("queried_at_max", 0),
+                                               "cfg_snapshot": _snap2[4].get("cfg_snapshot")})
+                    message = s("refreshed_one", cfg_now).format(email=raw["email"])
             if worker["thread"] is not None and not worker["thread"].is_alive():
                 worker["thread"].join()
                 worker["thread"] = None
+                loading_ids.clear()
                 if worker["error"]:
                     message = s("load_failed", load_config()).format(err=worker['error'])
                     for q in results:
                         q.pop("_loading", None)
                 elif worker["results"] is not None:
                     results, cands = worker["results"], worker["cands"]
-                    message = s("loaded" if worker["initial"] else "refreshed", load_config())
+                    if worker["initial"]:
+                        message = s("loaded", load_config())
+                    elif worker["full"]:
+                        message = s("refreshed_all", load_config())
+                    else:
+                        message = s("refreshed", load_config())
                 worker["results"] = worker["cands"] = None
                 last_load_at = time.time()
-            if (worker["thread"] is None and not overlay and pending is None
-                    and time.time() - last_load_at > 60):
-                last_load_at = time.time()
-                start_load(initial=False)
             if overlay:
                 draw_sessions()
                 ch = stdscr.getch()
@@ -3141,7 +3484,7 @@ def run_tui():
                     return ("resume", sess_rows[sess_sel]["id"])
                 continue
             rows = build_rows()
-            selectable = [r for r in rows if r["kind"] != "sep"]
+            selectable = [r for r in rows if r["kind"] not in ("sep", "section")]
             sel = max(0, min(sel, len(selectable) - 1))
             draw()
             ch = stdscr.getch()
@@ -3176,11 +3519,34 @@ def run_tui():
                 continue
             if ch == ord("r"):
                 refresh_sys_state()
-                if worker["thread"] is not None:
-                    message = s("loading_hint", cfg)
+                row_sel = selectable[sel] if selectable else None
+                if row_sel and row_sel["kind"] == "account":
+                    pid = row_sel["q"]["id"]
+                    qref = row_sel["q"]
                 else:
-                    start_load(initial=False, force=True)
-                    message = s("refreshing", cfg)
+                    pid = current_provider_id()
+                    qref = next((qq for qq in results if qq.get("id") == pid), None)
+                if not pid:
+                    continue
+                if worker["thread"] is not None or pid in single_jobs or pid in loading_ids:
+                    message = s("loading_hint", cfg)
+                    continue
+                loading_ids.add(pid)
+                holder = {"result": None, "error": None}
+                t = threading.Thread(target=_single_quota_worker, args=(holder, pid), daemon=True)
+                holder["thread"] = t
+                single_jobs[pid] = holder
+                t.start()
+                email = (qref or {}).get("email") or account_email(pid, "")
+                message = s("refreshing_one", cfg).format(email=email or pid)
+                continue
+            if ch == ord("R"):
+                refresh_sys_state()
+                if worker["thread"] is not None or single_jobs:
+                    message = s("loading_hint", cfg)
+                    continue
+                start_load(initial=False, force=True)
+                message = s("refreshing_all", cfg)
                 continue
             if ch == ord("S"):
                 sess_rows = list_sessions(limit=0) or []
@@ -3312,6 +3678,7 @@ def _waiting_due(st, cfg, now):
 def cycle(st, cfg, from_start=False):
     cleanup_exec_running(st)
     process_exec_pending(st, cfg)
+    check_resume_watch(st, cfg)
     panes = codex_panes()
     registered = [p for p in panes if p["session"]]
     by_session = {p["session"]: p for p in registered}

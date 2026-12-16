@@ -41,6 +41,10 @@ supporting feature so you can see why a switch happened (and to whom).
 - **No-account waiting** — if every account is exhausted, it notifies once
   (desktop notification) and re-checks every 2 minutes; as soon as any
   account's quota frees up it switches and resumes automatically.
+- **Resume notifications** — the switch notification lists the resumed
+  session(s) (title + short id); a second notification fires when a Herdr
+  pane or headless `codex exec resume` turn actually finishes (or clearly
+  failed to start), so a long-running resume does not look broken.
 - **Cross-account sessions** — Codex's native picker only shows sessions
   created by the current account. `codex-auto-switch sessions` lists and
   resumes sessions across all accounts, and `sessions merge` clears the
@@ -325,19 +329,23 @@ your locale). Keys:
 | `↑`/`↓` or `j`/`k` | select account or setting |
 | `Space` | account: enable/disable · bool setting: toggle |
 | `Enter` | account: manual switch (with confirmation) · bool: toggle · enum/int: cycle · prompt text: edit · action rows (check updates / service / **Re-login expired**) run |
+| `r` | query the selected account (or current account when a non-account row is selected); spinner shows on that row |
+| `R` | query all accounts (spinner on every row) |
 | `p` | pin/unpin selected account |
 | `←`/`→` or `h`/`l` | adjust priority (account) · cycle strategy · step quota floor (includes `off`) |
 | `S` | open cross-account sessions list (Enter resumes there, Esc back) |
 | `r` | refresh quotas |
 | `q` | quit |
 
-Quota data loads asynchronously in a background thread: the screen renders
-immediately (account rows show "查询中…") and every configuration edit —
-toggles, pinning, thresholds, prompt text — works while the multi-second
-quota scan is still running; `r` likewise refreshes without freezing input.
-All changes write the config file immediately (the watcher hot-reloads it);
-a manual switch from the TUI goes through `cc-switch provider switch` plus
-the configured daemon restart. The **Re-login expired** action runs
+Each account uses two lines: account email, subscription plan, status,
+priority and relative last-update time on the first line; 5h/7d bars and reset
+times on the second. Sections separate **Actions** (check updates, service
+toggle, re-login), **Info** (version, autostart) and **Settings** (policy).
+Quota data loads asynchronously: the screen renders immediately, a braille
+spinner marks every row being queried, and `r`/`R` never freeze input. All
+changes write the config file immediately (the watcher hot-reloads it); a
+manual switch from the TUI goes through `cc-switch provider switch` plus the
+configured daemon restart. The **Re-login expired** action runs
 `codex-auto-switch-relogin --auto --all` in a background thread, so the UI
 stays responsive and reports the completion/failure summary at the bottom.
 
