@@ -1281,7 +1281,7 @@ def _rollout_completion_since(path, offset):
     return None
 
 def _add_resume_watch(st, kind, pane, sid, email, seen_busy=False,
-                      rollout_path="", rollout_offset=0):
+                      rollout_path="", rollout_offset=0, prompt=""):
     key = f"{kind}:{sid or pane}"
     watch = st.setdefault("resume_watch", {})
     watch[key] = {
@@ -1294,6 +1294,7 @@ def _add_resume_watch(st, kind, pane, sid, email, seen_busy=False,
         "rollout_path": rollout_path or "",
         "rollout_offset": int(rollout_offset or 0),
         "seen_activity": False,
+        "prompt": prompt or "",
     }
     save_state(st)
     log(f"WATCH resume {kind} key={key} busy={bool(seen_busy)} offset={int(rollout_offset or 0)}")
@@ -1314,10 +1315,31 @@ def check_resume_watch(st, cfg):
     """Watch Herdr panes whose resume prompt was sent; notify when the turn
     finishes (or clearly failed to start) so a long resume does not look dead."""
     watch = st.get("resume_watch") or {}
-    if not watch:
-        return
     now = time.time()
     changed = False
+    # Limit re-hits seen by a resume watch are deferred: the main cycle
+    # detection (same cycle, later) usually re-resumes the session itself
+    # (resume-only after a recent switch, or switch+resume). Only alert
+    # if no watch/exec resume materialized for that session within 90s.
+    pending = st.get("resume_rehit_pending") or {}
+    for pkey, p in list(pending.items()):
+        psid = p.get("sid") or ""
+        resumed = bool(psid) and (
+            any(w.get("sid") == psid for w in watch.values())
+            or psid in (st.get("exec_running") or {})
+            or psid in (st.get("exec_pending") or {}))
+        if resumed:
+            log(f"resume limit re-hit superseded by re-resume session={psid[:8]}")
+            del pending[pkey]
+            changed = True
+        elif now - p.get("ts", now) >= 90:
+            notify("Codex 续跑未能完成",
+                   f"会话 {_session_label(psid)} 续跑时再次触发限额（{p.get('code', '')}），工具未能自动恢复，请检查 pane {p.get('pane', '?')} 后手动继续。",
+                   "normal")
+            del pending[pkey]
+            changed = True
+    if pending:
+        st["resume_rehit_pending"] = pending
     for key, w in list(watch.items()):
         if w.get("kind") != "herdr":
             continue
@@ -1343,9 +1365,9 @@ def check_resume_watch(st, cfg):
         if code is not None:
             log(f"resume rollout task_complete pane={pane} session={(w.get('sid') or '')[:8]} code={code or 'ok'} dt={now - started:.0f}s")
             if code:
-                notify("Codex 续跑未能完成",
-                       f"会话 {_session_label(w.get('sid'))} 续跑时再次触发限额（{code}），请检查 pane {pane} 后手动继续。",
-                       "normal")
+                st.setdefault("resume_rehit_pending", {})[w.get("sid") or pane] = {
+                    "pane": pane, "sid": w.get("sid") or "", "code": code, "ts": now}
+                log(f"resume limit re-hit pending pane={pane} session={(w.get('sid') or '')[:8]} code={code}")
             else:
                 _notify_resume_done(w)
             del watch[key]
@@ -1366,12 +1388,28 @@ def check_resume_watch(st, cfg):
             log(f"resume activity pane={pane} session={(w.get('sid') or '')[:8]}")
         if (status in ("idle", "done") and not w.get("seen_busy")
                 and not w.get("seen_activity") and now - started >= 120):
-            log(f"WARN resume not started pane={pane} status={status}")
-            notify("Codex 续跑未能完成",
-                   f"会话 {_session_label(w.get('sid'))} 未检测到续跑开始，请检查 pane {pane} 后手动继续。",
-                   "normal")
-            del watch[key]
-            changed = True
+            if not w.get("resent_silence"):
+                # Slow starts (daemon settle/queue) look like dead prompts:
+                # resend once and keep watching before alarming.
+                w["resent_silence"] = True
+                w["silence_since"] = now
+                text = w.get("prompt") or render_prompt(
+                    str(cfg.get("continue_prompt", "continue")),
+                    {"id": "", "name": w.get("email", "")}, "", pane)
+                log(f"WARN resume not started pane={pane} status={status}; resending prompt once")
+                try:
+                    r = run(["herdr", "agent", "prompt", pane, text], timeout=60)
+                    log(f"resume resend pane={pane} rc={r.returncode}")
+                except Exception as e:
+                    log(f"WARN resume resend pane={pane}: {e}")
+                changed = True
+            elif now - w.get("silence_since", now) >= 300:
+                log(f"WARN resume not started pane={pane} status={status} after resend")
+                notify("Codex 续跑未能完成",
+                       f"会话 {_session_label(w.get('sid'))} 未检测到续跑开始（重发后仍无活动），请检查 pane {pane} 后手动继续。",
+                       "normal")
+                del watch[key]
+                changed = True
         elif now - started > 4 * 3600:
             notify("Codex 续跑长时间无进展",
                    f"会话 {_session_label(w.get('sid'))} 已运行超过 4 小时仍未完成，请检查 pane {pane}。",
@@ -2173,7 +2211,7 @@ def process_exec_pending(st, cfg):
                 # the regular waiting flow covers pane sessions.
                 log(f"ERROR exec resume dropped (account limit) session={sid[:8]} log={e.get('log', '')}")
                 notify("Codex 续跑未能完成",
-                       f"会话 {_session_label(sid)} 续跑时账号额度已满，未能自动续跑；请待恢复后手动运行 codex resume {sid}。", "normal")
+                       f"会话 {_session_label(sid)} 续跑时账号额度已满，未能自动续跑；工具将持续检测，长时间未恢复请手动运行 codex resume {sid}。", "normal")
                 del pending[sid]
                 changed = True
                 continue
@@ -2283,7 +2321,7 @@ def _resume_herdr_panes(pane_ids, candidate, previous_email, cfg, st=None, pane_
         if status not in ("idle", "done", None):
             log(f"SKIP continue pane={pane} status={status}")
             notify("Codex 续跑未能完成",
-                   f"会话 {_session_label((pane_sessions or {}).get(pane, ''))} 在等待后 pane 仍非空闲（status={status}），续跑提示未发送；请检查 pane {pane} 后手动继续。",
+                   f"会话 {_session_label((pane_sessions or {}).get(pane, ''))} 在等待后 pane 仍非空闲（status={status}），续跑提示未发送；工具将继续检测重试，长时间无进展请检查 pane {pane} 后手动继续。",
                    "normal")
             continue
         text = render_prompt(str(prompt_template), candidate, previous_email, pane)
@@ -2306,7 +2344,7 @@ def _resume_herdr_panes(pane_ids, candidate, previous_email, cfg, st=None, pane_
             if r.returncode != 0:
                 log(f"WARN continue pane={pane} rc={r.returncode}")
                 notify("Codex 续跑未能完成",
-                       f"会话 {_session_label(sid_for_watch)} 续跑提示发送失败（rc={r.returncode}），请检查 pane {pane} 后手动继续。",
+                       f"会话 {_session_label(sid_for_watch)} 续跑提示发送失败（rc={r.returncode}）；工具将继续检测重试，长时间无进展再检查 pane {pane} 后手动继续。",
                        "normal")
                 continue
             time.sleep(3)
@@ -2326,11 +2364,11 @@ def _resume_herdr_panes(pane_ids, candidate, previous_email, cfg, st=None, pane_
             if st is not None:
                 _add_resume_watch(st, "herdr", pane, sid_for_watch, email_for_watch,
                                   seen_busy=busy, rollout_path=rollout_path_watch,
-                                  rollout_offset=rollout_off_watch)
+                                  rollout_offset=rollout_off_watch, prompt=text)
         except Exception as e:
             log(f"WARN continue pane={pane}: {e}")
             notify("Codex 续跑未能完成",
-                   f"会话 {_session_label((pane_sessions or {}).get(pane, ''))} 续跑提示发送异常（{e}），请检查 pane {pane} 后手动继续。",
+                   f"会话 {_session_label((pane_sessions or {}).get(pane, ''))} 续跑提示发送异常（{e}）；工具将继续检测重试，长时间无进展再检查 pane {pane} 后手动继续。",
                    "normal")
 
 def handle_resume_only(st, affected, cfg):
@@ -2373,7 +2411,7 @@ def switch_and_resume(candidate, pane_ids, st, cfg, previous_email="", exec_sess
         log("GUARD too many switches in last hour; pausing")
         if now - st.get("last_switch_guard_warn", 0) > 3600:
             if notify("Codex 切号未能完成",
-                      "一小时内切号次数过多，已暂停自动切换，请人工检查。"):
+                      "一小时内切号次数过多，已暂停自动切换，后续将自动重试；如持续失败请人工检查。"):
                 st["last_switch_guard_warn"] = now
         return False
     log(f"ACTION switch -> {candidate['name']} ({candidate['id']}) five={candidate['five']} seven={candidate['seven']}")
@@ -4542,7 +4580,7 @@ def cycle(st, cfg, from_start=False):
         q = cc_quota(cur) if cur else None
         if q and q.get("ok") and ((q.get("five") or 0) >= 100 or (q.get("seven") or 0) >= 100):
             if _notify_exhausted(st,
-                                 "当前账号 5h/周额度已用尽，未检测到耗尽事件，未触发自动切换。请检查 session 后手动继续。",
+                                 "当前账号 5h/周额度已用尽，未检测到耗尽事件，未触发自动切换；工具将继续检测，长时间未见恢复请检查 session。",
                                  key="last_quota_warn", throttle_sec=6 * 3600):
                 save_state(st)
                 log(f"WARN current account quota exhausted but no limit event seen: {q}")
