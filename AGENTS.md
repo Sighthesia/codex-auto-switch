@@ -14,6 +14,9 @@ usage limit, restart the Codex app-server daemon, and resume Herdr panes.
   Codex client exists; the watcher exits when idle (`exit_when_idle`).
 - `install.sh` — installs everything, enables the timer (not the service),
   and seeds `exit_when_idle: true` config if absent.
+- `tools/relogin-moltskin.py` — drives Moltskin profiles through CC Switch's
+  browser-login link (clipboard) to re-login token-expired accounts; never
+  writes the OAuth store or uses device-code login.
 - `packaging/macos/*.plist`, `packaging/windows/install.ps1` — macOS
   launchd and Windows Task Scheduler equivalents of the on-demand setup.
   Platform differences (locking, client-process detection, notifications,

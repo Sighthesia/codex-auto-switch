@@ -306,15 +306,33 @@ All changes write the config file immediately (the watcher hot-reloads it);
 a manual switch from the TUI goes through `cc-switch provider switch` plus
 the configured daemon restart.
 
+## Re-login expired accounts with Moltskin
+
+`tools/relogin-moltskin.py` automates the browser side of CC Switch's browser
+login flow for token-expired accounts. CC Switch itself stays the OAuth owner
+(PKCE, `localhost:1455` callback, token exchange, provider bindings); the
+script only drives the matching Moltskin browser profile to the authorize
+link and picks the workspace matching the card's stored workspace ID (Team
+when the account uses one).
+
+```bash
+tools/relogin-moltskin.py --list
+tools/relogin-moltskin.py --account user@example.com
+tools/relogin-moltskin.py --all
+```
+
+For each account: keep the CC Switch GUI open, turn off "open browser on
+login" in Auth Center (or use the pending login's "Copy link"), click
+**Re-login** on that account, and leave it waiting. The script reads the
+copied authorize link from the clipboard (`wl-paste`/`xclip`), opens it in
+the Moltskin profile named after the account email, selects the account and
+workspace, and waits for CC Switch to commit the new token generation. It
+does not use device-code login (Team workspaces disable it) and never writes
+the CC Switch OAuth store. Requires a running Moltskin service (the script
+starts `moltskin --serve` if needed) and a profile per account email.
+
 ## Limitations
 
-- Every account switch restarts the app-server daemon. TUIs that were idle
-  at restart time cache the previous daemon socket path and their
-  auto-reconnect times out forever (the long-lived pid-update-loop still
-  accepts on the stale path). The watcher now unlinks stale-generation
-  sockets after each restart and sends Ctrl+R to panes showing the
-  reconnect-failed banner, so they rediscover the current socket with
-  drafts intact; busy TUIs recover on their own.
 - Daemon restarts are verified (`daemon version` must report running;
   fallback is stop + start). The watcher never unlinks live daemon/updater
   sockets, and the systemd unit uses `KillMode=process` so stopping or

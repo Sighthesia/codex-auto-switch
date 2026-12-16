@@ -259,6 +259,26 @@ Codex 给每个新会话打上创建者账号标签，原生续聊列表只显�
 `cc-switch provider switch` 加配置的 daemon 重启。界面为中英双语
 （见 `language` 配置），自启动方案、检查更新与服务启停也在策略区同屏管理。
 
+## 用 Moltskin 自动重新登录失效账号
+
+`tools/relogin-moltskin.py` 自动完成 CC Switch 浏览器登录流程里的浏览器侧操作：
+PKCE、`localhost:1455` 回调、token 交换与 provider 绑定仍全部由 CC Switch 负责，
+脚本只负责把 CC Switch 复制出来的登录链接打开到对应的 Moltskin 浏览器配置里，
+识别账号并选择与该卡已存 workspace ID 一致的工作区（账号是 Team 时会选 Team 工作区）。
+不使用设备码登录（Team 工作区禁用设备码）。
+
+```bash
+tools/relogin-moltskin.py --list
+tools/relogin-moltskin.py --account user@example.com
+tools/relogin-moltskin.py --all
+```
+
+用法：保持 CC Switch GUI 打开；在授权中心关闭“登录时自动打开浏览器”（或在等待授权页面点“复制链接”），
+对目标账号点击“重新登录”并保持等待授权。脚本从剪贴板读取登录链接（依赖 `wl-paste`/`xclip`），
+在邮箱同名的 Moltskin 配置中完成账号与工作区选择，最后等待 CC Switch 写入新的 token 代次。
+脚本不会写 CC Switch OAuth 存储；需要 Moltskin 服务在运行（未运行时会自动执行 `moltskin --serve`），
+且每个账号有同名浏览器配置。
+
 ## 局限
 
 - 每次切号都会重启 app-server daemon。重启时正空闲的 TUI 会缓存旧一代 socket
