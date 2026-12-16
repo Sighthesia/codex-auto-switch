@@ -305,6 +305,13 @@ _STR = {
         "pol_language": "语言",
         "row_version": "版本", "row_autostart": "自启动方案",
         "row_check_update": "检查更新", "row_service_toggle": "服务启停",
+        "row_relogin": "重登录失效账号",
+        "relogin_hint": "按 Enter 自动重登录",
+        "relogin_running": "正在自动重登录…",
+        "relogin_none": "没有失效账号",
+        "relogin_done": "重登录完成：{summary}",
+        "relogin_failed": "重登录失败: {err}",
+        "relogin_missing": "未找到重登录脚本 codex-auto-switch-relogin",
         "check_now": "按 Enter 检查", "running": "运行中", "stopped": "已停止",
         "scheme_ondemand": "按需(timer)", "scheme_always": "常驻(service)", "scheme_manual": "手动",
         "lang_auto": "auto(自动)",
@@ -363,6 +370,13 @@ _STR = {
         "pol_language": "Language",
         "row_version": "Version", "row_autostart": "Autostart",
         "row_check_update": "Check updates", "row_service_toggle": "Service",
+        "row_relogin": "Re-login expired",
+        "relogin_hint": "Press Enter to run",
+        "relogin_running": "Re-logging in…",
+        "relogin_none": "No expired accounts",
+        "relogin_done": "Re-login finished: {summary}",
+        "relogin_failed": "Re-login failed: {err}",
+        "relogin_missing": "Re-login helper codex-auto-switch-relogin not found",
         "check_now": "Press Enter to check", "running": "Running", "stopped": "Stopped",
         "scheme_ondemand": "On-demand (timer)", "scheme_always": "Always-on (service)", "scheme_manual": "Manual",
         "lang_auto": "auto",
@@ -2680,6 +2694,46 @@ def _check_update_worker(holder, lang="zh"):
         holder["result"] = (f"Update check failed: {e}" if lang == "en"
                             else f"检查更新失败: {e}")
 
+def _relogin_script_path():
+    here = Path(__file__).resolve()
+    candidates = []
+    env = os.environ.get("CODEX_AUTO_SWITCH_RELOGIN")
+    if env:
+        candidates.append(Path(env))
+    candidates += [
+        here.with_name("codex-auto-switch-relogin"),
+        here.parent / "tools" / "relogin-moltskin.py",
+        Path.home() / ".local/bin/codex-auto-switch-relogin",
+    ]
+    which = shutil.which("codex-auto-switch-relogin")
+    if which:
+        candidates.append(Path(which))
+    for c in candidates:
+        try:
+            if c.is_file():
+                return c
+        except OSError:
+            continue
+    return None
+
+def _relogin_worker(holder, script):
+    try:
+        r = subprocess.run([sys.executable, str(script), "--auto", "--all"],
+                           capture_output=True, text=True, timeout=1800)
+        out = [ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip()]
+        text = r.stdout or ""
+        last = out[-1] if out else ((r.stderr or "").strip()[-200:] or f"rc={r.returncode}")
+        if "没有发现 token 失效账号" in text or "没有从额度快照发现" in text:
+            holder["result"] = ("none", "")
+        elif r.returncode == 0:
+            holder["result"] = ("ok", last)
+        else:
+            fails = [ln for ln in out if ("登录失败" in ln or ln.startswith("✗") or ln.startswith("错误:"))]
+            holder["result"] = ("err", (fails[-1] if fails else last)[-160:])
+    except Exception as e:  # noqa: BLE001
+        holder["result"] = ("err", str(e)[:160])
+
+
 def run_tui():
     global _QUIET_LOG
     if not sys.stdout.isatty() or not sys.stdin.isatty():
@@ -2775,6 +2829,7 @@ def run_tui():
         sess_start = 0
         sys_state = {"autostart": autostart_state(), "active": service_active(), "check": None}
         update_worker = {"thread": None, "result": None}
+        relogin_worker = {"thread": None, "result": None}
 
         def refresh_sys_state():
             sys_state["autostart"] = autostart_state()
@@ -2800,6 +2855,9 @@ def run_tui():
                          "value": sys_state["check"] or s("check_now", cfg)})
             rows.append({"kind": "action", "key": "service_toggle", "label": s("row_service_toggle", cfg),
                          "value": s("running", cfg) if sys_state["active"] else s("stopped", cfg)})
+            rows.append({"kind": "action", "key": "relogin", "label": s("row_relogin", cfg),
+                         "value": s("relogin_running", cfg) if relogin_worker["thread"] is not None
+                         else s("relogin_hint", cfg)})
             return rows
 
         def account_state(q, cfg_now, cand_ids, cur):
@@ -3034,6 +3092,17 @@ def run_tui():
             return None
 
         while True:
+            if relogin_worker["thread"] is not None and not relogin_worker["thread"].is_alive():
+                relogin_worker["thread"].join()
+                relogin_worker["thread"] = None
+                status, detail = relogin_worker["result"] or ("err", "")
+                cfg_now = load_config()
+                if status == "ok":
+                    message = s("relogin_done", cfg_now).format(summary=detail)
+                elif status == "none":
+                    message = s("relogin_none", cfg_now)
+                else:
+                    message = s("relogin_failed", cfg_now).format(err=detail)
             if update_worker["thread"] is not None and not update_worker["thread"].is_alive():
                 update_worker["thread"].join()
                 update_worker["thread"] = None
@@ -3202,6 +3271,21 @@ def run_tui():
                     ok, msg = toggle_service()
                     message = msg
                     refresh_sys_state()
+            elif row["kind"] == "action" and row.get("key") == "relogin":
+                if ch in (curses.KEY_ENTER, 10, 13, 32):
+                    script = _relogin_script_path()
+                    if script is None:
+                        message = s("relogin_missing", cfg)
+                    elif relogin_worker["thread"] is not None:
+                        message = s("relogin_running", cfg)
+                    else:
+                        import threading as _th
+                        relogin_worker["result"] = None
+                        t = _th.Thread(target=_relogin_worker,
+                                       args=(relogin_worker, script), daemon=True)
+                        relogin_worker["thread"] = t
+                        t.start()
+                        message = s("relogin_running", cfg)
             draw()
 
     _QUIET_LOG = True  # worker-thread log lines must not corrupt the curses screen

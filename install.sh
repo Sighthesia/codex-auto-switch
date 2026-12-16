@@ -2,6 +2,7 @@
 set -eu
 cd "$(dirname "$0")"
 install -m 0755 codex-auto-switch "$HOME/.local/bin/codex-auto-switch"
+install -m 0755 tools/relogin-moltskin.py "$HOME/.local/bin/codex-auto-switch-relogin"
 mkdir -p "$HOME/.config/systemd/user" "$HOME/.config/codex-auto-switch"
 install -m 0644 codex-auto-switch.service "$HOME/.config/systemd/user/codex-auto-switch.service"
 install -m 0644 codex-auto-switch.timer "$HOME/.config/systemd/user/codex-auto-switch.timer"

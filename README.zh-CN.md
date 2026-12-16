@@ -38,6 +38,20 @@
 - **额度总览** — `codex-auto-switch status` 打印每个官方账号的 5 小时与 7 天用量及重置时间
   （本地时区 + 倒计时）。`--watch` 原地刷新，`--json` 输出机读格式。
   （CC Switch CLI 只能逐个查询单个 provider 的额度，这里补齐了全量视图。）
+- **自动重新登录** — TUI 的「重登录失效账号」动作或
+  `tools/relogin-moltskin.py --auto --all` 会驱动与账号邮箱同名的 Moltskin
+  浏览器配置，走与 CC Switch 相同的浏览器 OAuth 流程（不使用设备码，支持 Team
+  工作区），校验身份后带备份/CAS 原子更新 CC Switch OAuth 存储，并临时重启 CC
+  Switch GUI 避免旧内存 token 覆盖新登录。也支持剪贴板模式，消费 CC Switch GUI
+  复制的登录链接。
+- **同源额度与 token 安全** — 额度只来自 `cc-switch provider quota`；实时查询用
+  跨进程 `quota.lock` 串行化，短时间内的重复触发在 `quota_rescan_min_sec` 内复用
+  上次扫描，服务每次启动强制实时检查一次；支持 business 工作区仅返回 `30_day`
+  档位的额度解析。
+- **daemon 生命周期** — 切号后的 daemon 重启用 `daemon version` 校验（必要时回退
+  stop + start）；绝不删除仍在使用的 daemon/updater socket；systemd 单元使用
+  `KillMode=process`，watcher 停止/重启不会连带杀掉 Codex daemon；卡在重连失败
+  横幅的 pane 会先确保 daemon 运行再发 Ctrl+R，最多每分钟重试一次。
 - **守卫措施** — 单实例锁、每 pane 触发冷却、每小时最多切换 3 次、干跑模式。
 - **可配置** — 账号池启用/停用与置顶、每账号额度门槛、候选选择策略、自定义续跑提示词、
   daemon 重启与通知开关。配置每轮热加载，改策略不用重启服务。交互式 `tui` 在一个界面里管理账号与策略。
@@ -58,9 +72,22 @@ pane 显示限额对话框 ─────────────────�
 ## 依赖
 
 - Python 3.10+（仅标准库），支持 Linux、macOS、Windows
-- [CC Switch](https://github.com/farion1231/cc-switch) CLI 在 `PATH` 中
-  （开发与测试基于 5.13.0；账号在其授权中心 / Accounts 中管理）
-- Codex CLI（官方版，ChatGPT 登录）在 `PATH` 中
+- [CC Switch](https://github.com/farion1231/cc-switch)
+  - CLI 在 `PATH` 中（开发测试基于 5.13.0）：额度查询、切换、账号/token 存储操作
+  - 桌面 GUI（测试基于 4.0.54）：管理官方账号卡与浏览器登录流程；自动重登录写入
+    时会临时重启运行中的 GUI，避免其内存里的 token 缓存与磁盘不一致
+- Codex CLI（官方版，ChatGPT 登录）在 `PATH` 中（测试基于 0.177.4，托管
+  app-server daemon 0.178.0）
+- 自动重新登录（TUI 动作或 `tools/relogin-moltskin.py`）：需要
+  [Moltskin](https://github.com/yushui2022/Moltskin-Browser) 浏览器、与每个账号
+  邮箱完全同名的浏览器配置，以及 Moltskin 本地 API 服务（未运行时会自动执行
+  `moltskin --serve`）；剪贴板模式另需 `wl-paste`（wl-clipboard）或 `xclip`。
+  `--auto` 不需要点击 CC Switch GUI，复用 `localhost:1455` 回调。Linux 已实测；
+  macOS/Windows 上自动模式不会关闭/重启正在运行的 CC Switch GUI，请先手动关闭
+  GUI 或使用剪贴板模式
+- Linux 服务安装使用 systemd 用户单元（`codex-auto-switch.service` 含
+  `KillMode=process`、`-ensure.service`、`.timer`）；macOS 用 `packaging/macos/`
+  的 launchd 模板；Windows 用 `packaging/windows/install.ps1` 的任务计划
 - 可选：[Herdr](https://herdr.dev)（实现 TUI 内无缝续跑；没有它时会话走无头 `codex exec resume` 续跑）；桌面通知
   （Linux 用 `notify-send`、macOS 用 `osascript`、Windows 用 PowerShell 弹窗，均为尽力而为）
 
@@ -248,7 +275,7 @@ Codex 给每个新会话打上创建者账号标签，原生续聊列表只显�
 |---|---|
 | `↑`/`↓` 或 `j`/`k` | 选择账号或设置项 |
 | `空格` | 账号：启用/停用 · 布尔设置：切换 |
-| `Enter` | 账号：手动切换（需确认）· 布尔：切换 · 枚举/整数：循环/步进 · 文本：编辑 |
+| `Enter` | 账号：手动切换（需确认）· 布尔：切换 · 枚举/整数：循环/步进 · 文本：编辑 · 动作行（检查更新 / 服务启停 / **重登录失效账号**）执行 |
 | `p` | 置顶/取消置顶选中账号 |
 | `←`/`→` 或 `h`/`l` | 调整优先级（账号）· 循环策略 · 步进门槛（含"关"档） |
 | `S` | 打开跨账号会话列表（回车在此终端续聊，Esc 返回） |
@@ -256,16 +283,16 @@ Codex 给每个新会话打上创建者账号标签，原生续聊列表只显�
 | `q` | 退出 |
 
 所有修改即时写入配置文件（看门狗热加载）；TUI 内的手动切换走
-`cc-switch provider switch` 加配置的 daemon 重启。界面为中英双语
-（见 `language` 配置），自启动方案、检查更新与服务启停也在策略区同屏管理。
+`cc-switch provider switch` 加配置的 daemon 重启。「重登录失效账号」动作会在
+后台线程执行 `codex-auto-switch-relogin --auto --all`，界面保持响应，完成后在底部
+显示成功/失败摘要。界面为中英双语（见 `language` 配置），自启动方案、检查更新与
+服务启停也在策略区同屏管理。
 
 ## 用 Moltskin 自动重新登录失效账号
 
-`tools/relogin-moltskin.py` 自动完成 CC Switch 浏览器登录流程里的浏览器侧操作：
-PKCE、`localhost:1455` 回调、token 交换与 provider 绑定仍全部由 CC Switch 负责，
-脚本只负责把 CC Switch 复制出来的登录链接打开到对应的 Moltskin 浏览器配置里，
-识别账号并选择与该卡已存 workspace ID 一致的工作区（账号是 Team 时会选 Team 工作区）。
-不使用设备码登录（Team 工作区禁用设备码）。
+`tools/relogin-moltskin.py`（安装为 `codex-auto-switch-relogin`）用每个账号邮箱
+同名的 Moltskin 浏览器配置重新登录 token 失效账号，全程不使用设备码登录。工作区
+优先选择与该卡已存 workspace ID 一致的那个（Team 账号即 Team 工作区），支持两种模式：
 
 ```bash
 tools/relogin-moltskin.py --list

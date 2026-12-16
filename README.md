@@ -52,6 +52,23 @@ supporting feature so you can see why a switch happened (and to whom).
   countdown). `--watch` refreshes it in place; `--json` is machine-readable.
   (The CC Switch CLI only offers per-provider quota queries; this fills the
   aggregate-view gap.)
+- **Automatic re-login** — TUI row **Re-login expired** or
+  `tools/relogin-moltskin.py --auto --all` drives the Moltskin browser
+  profile named after each account through the same browser OAuth flow CC
+  Switch uses (no device-code login; Team workspaces supported), validates
+  identity, and atomically updates the CC Switch OAuth store with backup/CAS
+  checks while temporarily restarting the CC Switch GUI. A clipboard mode
+  consumes the authorize link copied by CC Switch GUI.
+- **Single-source quota and token safety** — quotas come only from
+  `cc-switch provider quota`; live scans are serialized with a cross-process
+  `quota.lock`, repeated trigger scans reuse the last live scan for
+  `quota_rescan_min_sec`, and the watch service forces one fresh check on
+  every start. Quota-tier parsing handles 30-day-only business workspaces.
+- **Daemon lifecycle** — every switch restart is verified with
+  `daemon version` (stop/start fallback); live daemon/updater sockets are
+  never unlinked; the systemd unit uses `KillMode=process` so watcher
+  lifecycle cannot kill the Codex daemon; panes stuck on reconnect banners
+  get the daemon ensured and Ctrl+R at most once a minute.
 - **Guards** — single-instance lock, per-pane trigger cooldown, max
   3 switches/hour, dry-run mode.
 - **On-demand** — by default the watcher is not resident at login: a
@@ -79,10 +96,26 @@ pane shows usage-limit dialog ────────────────�
 ## Requirements
 
 - Python 3.10+ (standard library only) on Linux, macOS, or Windows
-- [CC Switch](https://github.com/farion1231/cc-switch) CLI on `PATH`
-  (developed and tested against 5.13.0; accounts managed in its 授权中心 /
-  Accounts store)
-- Codex CLI (official, ChatGPT login) on `PATH`
+- [CC Switch](https://github.com/farion1231/cc-switch)
+  - CLI on `PATH` (developed/tested against 5.13.0): quota queries,
+    switching, account/token store operations
+  - Desktop GUI (tested 4.0.54): owns the account provider store and browser
+    login flow; auto re-login restarts it if running so its in-memory token
+    cache stays in sync
+- Codex CLI (official, ChatGPT login) on `PATH` (tested 0.177.4 with the
+  0.178.0 managed app-server daemon)
+- For automatic re-login (TUI row or `tools/relogin-moltskin.py`):
+  [Moltskin](https://github.com/yushui2022/Moltskin-Browser) browser with one
+  profile named exactly after each account email, and its local API service
+  (started automatically via `moltskin --serve` when absent). Clipboard mode
+  additionally needs `wl-paste` (wl-clipboard) or `xclip`. `--auto` needs no
+  CC Switch GUI clicks; it reuses OAuth PKCE/callback on `localhost:1455`.
+  Tested on Linux; on macOS/Windows auto mode does not restart a running
+  CC Switch GUI, so close it first or use clipboard mode
+- Linux service install uses systemd user units (`codex-auto-switch.service`
+  with `KillMode=process`, `-ensure.service`, `.timer`). macOS uses launchd
+  templates in `packaging/macos/`; Windows uses Task Scheduler
+  (`packaging/windows/install.ps1`)
 - Optional: [Herdr](https://herdr.dev) for seamless in-TUI auto-continue
   (without it, sessions are continued headlessly via `codex exec resume`);
   desktop notifications via `notify-send` (Linux), `osascript` (macOS), or
@@ -291,7 +324,7 @@ your locale). Keys:
 |---|---|
 | `↑`/`↓` or `j`/`k` | select account or setting |
 | `Space` | account: enable/disable · bool setting: toggle |
-| `Enter` | account: manual switch (with confirmation) · bool: toggle · enum/int: cycle · prompt text: edit |
+| `Enter` | account: manual switch (with confirmation) · bool: toggle · enum/int: cycle · prompt text: edit · action rows (check updates / service / **Re-login expired**) run |
 | `p` | pin/unpin selected account |
 | `←`/`→` or `h`/`l` | adjust priority (account) · cycle strategy · step quota floor (includes `off`) |
 | `S` | open cross-account sessions list (Enter resumes there, Esc back) |
@@ -304,16 +337,17 @@ toggles, pinning, thresholds, prompt text — works while the multi-second
 quota scan is still running; `r` likewise refreshes without freezing input.
 All changes write the config file immediately (the watcher hot-reloads it);
 a manual switch from the TUI goes through `cc-switch provider switch` plus
-the configured daemon restart.
+the configured daemon restart. The **Re-login expired** action runs
+`codex-auto-switch-relogin --auto --all` in a background thread, so the UI
+stays responsive and reports the completion/failure summary at the bottom.
 
 ## Re-login expired accounts with Moltskin
 
-`tools/relogin-moltskin.py` automates the browser side of CC Switch's browser
-login flow for token-expired accounts. CC Switch itself stays the OAuth owner
-(PKCE, `localhost:1455` callback, token exchange, provider bindings); the
-script only drives the matching Moltskin browser profile to the authorize
-link and picks the workspace matching the card's stored workspace ID (Team
-when the account uses one).
+`tools/relogin-moltskin.py` (installed as `codex-auto-switch-relogin`)
+re-logins token-expired accounts using the Moltskin browser profile named
+after each account email. It never uses device-code login. It selects the
+workspace matching the card's stored workspace ID (Team workspace for Team
+accounts) and works in two modes:
 
 ```bash
 tools/relogin-moltskin.py --list

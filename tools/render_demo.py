@@ -232,6 +232,7 @@ def build_lines(mod, cfg, results, cands):
     prow(s("row_autostart"), s("scheme_ondemand"))
     prow(s("row_check_update"), s("check_now"), dim=True)
     prow(s("row_service_toggle"), s("running"))
+    prow(s("row_relogin"), s("relogin_hint"), dim=True)
     lines.append([])
     lines.append([(s("loaded"), FG, None, None)])
     lines.append([(s("footer_help"), FG, None, None)])
