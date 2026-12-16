@@ -260,7 +260,11 @@ picker only lists the current account's sessions. Three ways around it:
    creator tags in the session index and rollout headers (conversation
    bodies untouched), so the native picker shows every account's sessions.
    Sessions open in a pane, writer-locked, or modified in the last 2
-   minutes are skipped. A backup (state DB copy + original header ledger)
+   minutes are skipped; when a cleaned rollout is the fork parent of
+   another session, the child's recorded byte cutoff and the parent's
+   thread-history offsets are shifted by the same delta (or the parent
+   is skipped while its child is open), so `thread/resume` lineage scans
+   stay valid. A backup (state DB copy + original header ledger)
    is written first; `sessions rollback <backup-dir>` restores it (with
    all Codex clients closed).
 3. **Make it automatic** — `"merge_sessions_on_switch": true` runs the

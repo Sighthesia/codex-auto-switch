@@ -1539,13 +1539,19 @@ def merge_sessions(cfg, skip_sessions=(), dry_run=False):
     sessions (Herdr-registered, writer-locked, or modified in the last
     120s) plus any caller-supplied skip ids are left untouched. A backup
     (state DB copy + original meta-line ledger) is written before changes.
+
+    Shortening a meta line shifts every later byte offset in that rollout,
+    so a forked child whose history_base.end_byte_offset points into the
+    parent rollout would fail thread/resume ("cutoff byte offset is past
+    the source rollout"). Cleaning therefore propagates the parent delta
+    to closed children (history_base in the child meta line, plus the
+    parent's thread_history byte offsets); if any child cannot be
+    rewritten, the parent file is left untouched this round.
     """
     skip = set(skip_sessions or ())
     sessions_dir = STATE_DB.parent / "sessions"
     now = time.time()
-    plan = []          # (path, [(line_idx, obj)], thread_ids)
-    skipped = 0
-    scanned_clean_ids = set()
+    infos = []         # {path, metas[(idx,obj,raw_len)], tids, skip}
     for path in sorted(sessions_dir.rglob("*.jsonl")):
         metas = []
         try:
@@ -1559,33 +1565,98 @@ def merge_sessions(cfg, skip_sessions=(), dry_run=False):
                         break
                     if obj.get("type") != "session_meta":
                         break
-                    metas.append((idx, obj))
+                    metas.append((idx, obj, len(raw)))
         except OSError:
             continue
         if not metas:
             continue
-        tids = {str((o.get("payload") or {}).get("id")) for _, o in metas
+        tids = {str((o.get("payload") or {}).get("id")) for _, o, _l in metas
                 if (o.get("payload") or {}).get("id")}
-        if tids & skip:
-            skipped += 1
-            continue
-        try:
-            if now - path.stat().st_mtime < 120:
-                skipped += 1
+        file_skip = bool(tids & skip)
+        if not file_skip:
+            try:
+                file_skip = now - path.stat().st_mtime < 120
+            except OSError:
                 continue
-        except OSError:
+        infos.append({"path": path, "metas": metas, "tids": tids, "skip": file_skip})
+    skipped = sum(1 for i in infos if i["skip"])
+    info_by_path = {i["path"]: i for i in infos}
+
+    def changed_metas(info):
+        out = []
+        for idx, o, raw_len in info["metas"]:
+            if any(k in (o.get("payload") or {}) for k in SESSION_CREATOR_KEYS):
+                pay = dict(o.get("payload") or {})
+                for k in SESSION_CREATOR_KEYS:
+                    pay.pop(k, None)
+                cleaned = dict(o)
+                cleaned["payload"] = pay
+                new_len = len(json.dumps(cleaned, ensure_ascii=False,
+                                         separators=(",", ":")).encode()) + 1
+                out.append((idx, o, raw_len, new_len))
+        return out
+
+    def history_ref(info):
+        for idx, o, _l in info["metas"]:
+            hb = (o.get("payload") or {}).get("history_base")
+            if isinstance(hb, dict) and hb.get("thread_id"):
+                return {"thread_id": str(hb["thread_id"]), "idx": idx,
+                        "end": hb.get("end_byte_offset")}
+        return None
+
+    plan = []
+    scanned_clean_ids = set()
+    for info in infos:
+        if info["skip"]:
             continue
-        changed = [(i, o) for i, o in metas
-                   if any(k in (o.get("payload") or {}) for k in SESSION_CREATOR_KEYS)]
-        if not changed:
-            scanned_clean_ids |= tids
+        ch = changed_metas(info)
+        info["changed"] = ch
+        if not ch:
+            scanned_clean_ids |= info["tids"]
             continue
-        plan.append((path, metas, tids))
+        info["delta"] = sum(raw_len - new_len for _i, _o, raw_len, new_len in ch)
+        last_idx = max(i for i, _o, _r, _n in ch)
+        info["threshold"] = sum(raw_len for idx, _o, raw_len in info["metas"]
+                                if idx <= last_idx)
+        plan.append(info)
+    children_by_parent = {}
+    for info in infos:
+        ref = history_ref(info)
+        if ref and ref["thread_id"] not in info["tids"]:
+            children_by_parent.setdefault(ref["thread_id"], []).append((info, ref))
+    adjustments = {}   # child path -> bytes to subtract from history_base end
+    kept_plan = []
+    blocked = 0
+    for info in plan:
+        adj = {}
+        bad = False
+        seen_paths = set()
+        for tid in info["tids"]:
+            for cinfo, ref in children_by_parent.get(tid, ()):
+                if cinfo["path"] in seen_paths:
+                    continue
+                seen_paths.add(cinfo["path"])
+                if ref["end"] is None:
+                    continue  # ordinal-only lineage: no byte cutoff to break
+                if (cinfo["skip"] or cinfo is info or not isinstance(ref["end"], int)
+                        or ref["end"] - info["delta"] < 0):
+                    bad = True
+                    break
+                adj[cinfo["path"]] = adj.get(cinfo["path"], 0) + info["delta"]
+            if bad:
+                break
+        if bad:
+            blocked += 1
+            continue
+        adjustments.update(adj)
+        kept_plan.append(info)
+    plan = kept_plan
+    plan_paths = {i["path"] for i in plan}
     # DB candidates: tagged threads not skipped, whose file is being cleaned,
     # already clean, or missing.
     cleaned_ids = set()
-    for _p, _m, tids in plan:
-        cleaned_ids |= tids
+    for _info in plan:
+        cleaned_ids |= _info["tids"]
     db_ids = []
     try:
         con = sqlite3.connect(f"file:{STATE_DB}?mode=ro", uri=True)
@@ -1599,11 +1670,12 @@ def merge_sessions(cfg, skip_sessions=(), dry_run=False):
         con.close()
     except Exception as e:
         log(f"WARN merge db plan: {e}")
-    lines_changed = sum(1 for _p, metas, _t in plan for _i, o in metas
-                        if any(k in (o.get("payload") or {}) for k in SESSION_CREATOR_KEYS))
+    lines_changed = sum(len(_info["changed"]) for _info in plan)
     stats = {"files": len(plan), "lines": lines_changed, "db_rows": len(db_ids),
-             "skipped": skipped, "backup_dir": None, "dry_run": dry_run}
-    if dry_run or not plan and not db_ids:
+             "skipped": skipped, "backup_dir": None, "dry_run": dry_run,
+             "history_parents_skipped": blocked,
+             "history_children_adjusted": len(adjustments)}
+    if dry_run or not plan and not adjustments and not db_ids:
         return stats
     backup_dir = STATE_DIR / "backups" / f"sessions-merge-{time.strftime('%Y%m%d-%H%M%S')}"
     backup_dir.mkdir(parents=True, exist_ok=True)
@@ -1614,20 +1686,47 @@ def merge_sessions(cfg, skip_sessions=(), dry_run=False):
         dst.close(); src.close()
     except Exception as e:
         log(f"WARN merge backup db: {e}")
+    th_db = STATE_DB.parent / "thread_history_1.sqlite"
+    th_needed = any(_info["delta"] > 0 for _info in plan) and th_db.exists()
+    if th_needed:
+        try:
+            src = sqlite3.connect(f"file:{th_db}?mode=ro", uri=True)
+            dst = sqlite3.connect(str(backup_dir / "thread-history-backup.sqlite"))
+            src.backup(dst)
+            dst.close(); src.close()
+        except Exception as e:
+            log(f"WARN merge backup thread_history db: {e}")
+            th_needed = False
     ledger = []
-    for path, metas, _tids in plan:
-        meta_idx = {i for i, o in metas if any(k in (o.get("payload") or {}) for k in SESSION_CREATOR_KEYS)}
+    rewrite_infos = list(plan)
+    for cpath in adjustments:
+        if cpath not in plan_paths:
+            rewrite_infos.append(info_by_path[cpath])
+    for info in rewrite_infos:
+        path = info["path"]
+        meta_idx = {i for i, _o, _r, _n in info.get("changed", [])}
+        adj = adjustments.get(path, 0)
+        ref = history_ref(info) if adj else None
+        hb_idx = ref["idx"] if ref else None
+        capture_idx = set(meta_idx)
+        if hb_idx is not None:
+            capture_idx.add(hb_idx)
         orig_lines = []
         tmp = path.with_name(f".merge-tmp-{os.getpid()}-{path.name}")
         st = path.stat()
         with open(path, "rb") as fin, open(tmp, "wb") as fout:
             for idx, raw in enumerate(fin):
-                if idx in meta_idx:
+                if idx in capture_idx:
                     text = raw.decode("utf-8", "ignore")
                     orig_lines.append(text.rstrip("\n"))
                     obj = json.loads(text)
-                    for k in SESSION_CREATOR_KEYS:
-                        obj.get("payload", {}).pop(k, None)
+                    if idx in meta_idx:
+                        for k in SESSION_CREATOR_KEYS:
+                            obj.get("payload", {}).pop(k, None)
+                    if adj and idx == hb_idx:
+                        hb = obj.get("payload", {}).get("history_base") or {}
+                        if isinstance(hb.get("end_byte_offset"), int):
+                            hb["end_byte_offset"] -= adj
                     fout.write((json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n").encode())
                 else:
                     fout.write(raw)
@@ -1636,6 +1735,32 @@ def merge_sessions(cfg, skip_sessions=(), dry_run=False):
         os.replace(tmp, path)
         os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
         ledger.append({"path": str(path), "meta_lines": orig_lines})
+    if th_needed:
+        try:
+            con = sqlite3.connect(str(th_db))
+            try:
+                con.execute("BEGIN IMMEDIATE")
+                for info in plan:
+                    if info["delta"] <= 0:
+                        continue
+                    for tid in info["tids"]:
+                        for col in ("rollout_byte_offset", "rollout_end_byte_offset"):
+                            con.execute(
+                                f"UPDATE thread_turns SET {col}={col}-? "
+                                f"WHERE thread_id=? AND {col}>=?",
+                                (info["delta"], tid, info["threshold"]))
+                        for col in ("next_rollout_byte_offset", "items_revision_byte_offset"):
+                            con.execute(
+                                f"UPDATE thread_history_projection_state SET {col}={col}-? "
+                                f"WHERE thread_id=? AND {col}>=?",
+                                (info["delta"], tid, info["threshold"]))
+                con.commit()
+            except Exception:
+                con.rollback()
+                raise
+            con.close()
+        except Exception as e:
+            log(f"WARN merge shift thread_history offsets: {e}")
     with open(backup_dir / "meta-ledger.jsonl", "w", encoding="utf-8") as lf:
         for entry in ledger:
             lf.write(json.dumps(entry, ensure_ascii=False) + "\n")
@@ -1676,6 +1801,15 @@ def rollback_sessions(backup_dir):
             Path(str(STATE_DB) + suffix).unlink(missing_ok=True)
         except OSError:
             pass
+    th_backup = bdir / "thread-history-backup.sqlite"
+    th_db = STATE_DB.parent / "thread_history_1.sqlite"
+    if th_backup.exists():
+        shutil.copyfile(th_backup, th_db)
+        for suffix in ("-wal", "-shm"):
+            try:
+                Path(str(th_db) + suffix).unlink(missing_ok=True)
+            except OSError:
+                pass
     restored = 0
     for line in ledger_file.read_text(encoding="utf-8").splitlines():
         if not line.strip():

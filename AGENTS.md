@@ -53,6 +53,11 @@ usage limit, restart the Codex app-server daemon, and resume Herdr panes.
   `threads.creator_*`), skips open/locked/recently-modified sessions,
   backs up state DB + original meta lines before writing, and rollback
   requires no Codex clients. Never merge a file an open TUI is writing.
+  Shortening a meta line shifts later byte offsets, so cleaning a fork
+  parent must propagate the delta to closed children's
+  `history_base.end_byte_offset` and the parent's thread-history offsets
+  (or skip the parent while a child is open) — otherwise the child fails
+  `thread/resume` with "cutoff byte offset is past the source rollout".
   Auto-merge on switch is opt-in (default off); while off, TUI/status
   show the guidance tip (`tip_merge_off`).
 - Daemon handling: never unlink live app-server/updater sockets (protect symlink targets + /proc/net/unix paths), verify every restart with `daemon version`, and keep the systemd unit `KillMode=process` so watcher lifecycle never kills the Codex daemon.
