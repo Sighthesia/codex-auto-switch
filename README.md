@@ -347,7 +347,7 @@ locale). Keys:
 Each account row follows CC Switch's layout in three compact lines: an
 initial avatar + email, then `Plan · login date`, then provider count (with
 status/priority); on the right are the 5-hour and weekly remaining bars,
-remaining percentages, reset countdown and relative last-update time.
+remaining percentages, 5-hour/weekly reset countdowns and relative last-update time.
 Sections separate **Actions** (check updates, service toggle, re-login),
 **Info** (version, autostart) and **Settings** (policy).
 Quota data loads asynchronously: the screen renders immediately, a braille

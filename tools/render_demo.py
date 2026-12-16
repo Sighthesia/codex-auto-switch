@@ -228,11 +228,13 @@ def build_lines(mod, cfg, results, cands):
         segs1 = [(left1, FG, None, None)]
         if q.get("ok"):
             rem5 = max(0, 100 - (q.get("five") or 0))
+            rst5 = mod.reset_countdown(q.get("resets5"), q.get("queried_at"), cfg)
             segs1 += [
                 (mod.pad_disp(s("col_five_label"), 6), DIM, None, right_start),
             ] + bar_segs(rem5, CYAN) + [
                 ("  " + s("left_remaining").format(pct=f"{rem5:.0f}%"), FG, None, right_start + 18),
-                ("   " + age, DIM, None, right_start + 34),
+                ("  " + rst5, DIM, None, right_start + 31),
+                ("   " + age, DIM, None, right_start + 38),
             ]
         else:
             segs1 += [
@@ -244,22 +246,13 @@ def build_lines(mod, cfg, results, cands):
         segs2 = [(left2, FG, None, None)]
         if q.get("ok") and q.get("seven") is not None:
             rem7 = max(0, 100 - q["seven"])
-            _dt = mod.parse_iso(q.get("resets7") or "")
-            sec7 = 3 * 86400 + 2 * 3600
-            if _dt is not None:
-                sec7 = int(_dt.timestamp() - q.get("queried_at", time.time()))
-            if sec7 <= 0:
-                rst = s("reset_past")
-            elif sec7 >= 86400:
-                rst = f"{sec7 // 86400}d{(sec7 % 86400) // 3600:02d}h"
-            else:
-                rst = f"{sec7 // 3600}h{(sec7 % 3600) // 60:02d}m"
+            rst = mod.reset_countdown(q.get("resets7"), q.get("queried_at"), cfg)
             bar_color = GREEN if rem7 > 20 else (YELLOW if rem7 > 5 else RED)
             segs2 += [
                 (mod.pad_disp(s("col_seven_label"), 6), DIM, None, right_start),
             ] + bar_segs(rem7, bar_color) + [
                 ("  " + s("left_remaining").format(pct=f"{rem7:.0f}%"), FG, None, right_start + 18),
-                ("   " + rst, DIM, None, right_start + 34),
+                ("  " + rst, DIM, None, right_start + 31),
             ]
         elif not q.get("ok"):
             segs2 += [

@@ -2567,6 +2567,20 @@ def trunc_disp(text, width):
         cur += cw
     return out + ("…" if width >= 1 else "")
 
+def reset_countdown(iso, queried_at=None, cfg=None):
+    dt = parse_iso(iso or "")
+    if dt is None:
+        return "--"
+    ref = queried_at if isinstance(queried_at, (int, float)) and queried_at else time.time()
+    secs = int(dt.timestamp() - ref)
+    if secs <= 0:
+        return s("reset_past", cfg)
+    if secs >= 86400:
+        return f"{secs // 86400}d{(secs % 86400) // 3600:02d}h"
+    if secs >= 3600:
+        return f"{secs // 3600}h{(secs % 3600) // 60:02d}m"
+    return f"{secs // 60}m"
+
 def short_reset(iso, cfg=None, date_only=False, rel_sec=None):
     if not iso:
         return "--:--"
@@ -3517,29 +3531,22 @@ def run_tui():
                         rem5 = max(0, 100 - (q.get("five") or 0))
                         pct5 = f"{rem5:.0f}%"
                         remt5 = s("left_remaining", cfg).format(pct=pct5)
+                        rst5 = reset_countdown(q.get("resets5"), q.get("queried_at"), cfg)
                         right1 = [(pad_disp(s("col_five_label", cfg), 6 if wide else 4), pair(3)),
-                                  (" ", 0)] + _bar_pair(rem5, pair(4)) + [("  " + remt5, 0)]
+                                  (" ", 0)] + _bar_pair(rem5, pair(4)) + [
+                                      ("  " + remt5, 0),
+                                      ("  " + rst5, pair(3))]
                         if wide:
                             right1.append(("   " + age, pair(3)))
                         if q.get("seven") is not None:
                             rem7 = max(0, 100 - q["seven"])
                             remt7 = s("left_remaining", cfg).format(pct=f"{rem7:.0f}%")
-                            _dt7 = parse_iso(q.get("resets7") or "")
-                            if _dt7 is not None:
-                                sec7 = int(_dt7.timestamp() - q.get("queried_at", time.time()))
-                                if sec7 <= 0:
-                                    rst = s("reset_past", cfg)
-                                elif sec7 >= 86400:
-                                    rst = f"{sec7 // 86400}d{(sec7 % 86400) // 3600:02d}h"
-                                else:
-                                    rst = f"{sec7 // 3600}h{(sec7 % 3600) // 60:02d}m"
-                            else:
-                                rst = "--"
+                            rst = reset_countdown(q.get("resets7"), q.get("queried_at"), cfg)
                             bar_attr = pair(1) if rem7 > 20 else (pair(3) if rem7 > 5 else pair(2))
                             right2 = [(pad_disp(s("col_seven_label", cfg), 6 if wide else 4), pair(3)),
-                                      (" ", 0)] + _bar_pair(rem7, bar_attr) + [("  " + remt7, 0)]
-                            if wide:
-                                right2.append(("   " + rst, pair(3)))
+                                      (" ", 0)] + _bar_pair(rem7, bar_attr) + [
+                                          ("  " + remt7, 0),
+                                          ("  " + rst, pair(3))]
                         else:
                             right2 = [("", 0)]
                     if not wide:
