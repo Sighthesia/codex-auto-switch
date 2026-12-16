@@ -343,7 +343,11 @@ _STR = {
         "pol_merge_sessions": "自动合并会话",
         "sec_accounts": "账号", "sec_actions": "操作", "sec_info": "信息", "sec_settings": "设置",
         "col_plan": "订阅", "reset_past": "已过",
-        "rel_just_now": "刚刚", "rel_min_ago": "{n}分钟前", "rel_hour_ago": "{n}小时前", "rel_day_ago": "{n}天前",
+        "rel_just_now": "刚刚", "rel_min_ago": "{n} 分钟前", "rel_hour_ago": "{n} 小时前", "rel_day_ago": "{n} 天前",
+        "login_date_zh": "{m}月{d}日登录", "login_date_en": "Signed in {mon} {d}",
+        "providers_use": "{n} 个供应商在用", "providers_use_en": "{n} provider(s) in use",
+        "col_five_label": "5小时", "col_seven_label": "每周",
+        "left_remaining": "剩余 {pct}",
         "plan_business_lite": "Business Lite", "plan_business": "Business", "plan_enterprise": "Enterprise",
         "tip_merge_off": "提示：开启「自动合并会话」可跨账号显示会话（或按 S 查找）。",
         "merge_on_msg": "自动合并已开启：下次切号后自动合并已关闭的会话（打开中的跳过）。",
@@ -414,7 +418,11 @@ _STR = {
         "pol_merge_sessions": "Auto-merge sessions",
         "sec_accounts": "Accounts", "sec_actions": "Actions", "sec_info": "Info", "sec_settings": "Settings",
         "col_plan": "Plan", "reset_past": "past",
-        "rel_just_now": "just now", "rel_min_ago": "{n}m ago", "rel_hour_ago": "{n}h ago", "rel_day_ago": "{n}d ago",
+        "rel_just_now": "just now", "rel_min_ago": "{n} min ago", "rel_hour_ago": "{n} h ago", "rel_day_ago": "{n} d ago",
+        "login_date_zh": "{m}月{d}日登录", "login_date_en": "Signed in {mon} {d}",
+        "providers_use": "{n} 个供应商在用", "providers_use_en": "{n} provider(s) in use",
+        "col_five_label": "5 hours", "col_seven_label": "Weekly",
+        "left_remaining": "Remaining {pct}",
         "plan_business_lite": "Business Lite", "plan_business": "Business", "plan_enterprise": "Enterprise",
         "tip_merge_off": "Tip: enable Auto-merge sessions to share sessions across accounts (or press S).",
         "merge_on_msg": "Auto-merge on: closed sessions will merge after the next switch (open ones skipped).",
@@ -659,10 +667,14 @@ def rebuild_quota_view(results, cfg):
     cur = current_provider_id()
     for q in results:
         q["current"] = (q["id"] == cur)
-        if not q.get("email"):
-            q["email"] = account_email(q["id"], q.get("name", ""))
-        if "plan" not in q:
-            q["plan"] = account_plan(q["id"])
+        if not q.get("email") or "plan" not in q or "providers" not in q or "login_at" not in q:
+            prof = account_profile(q["id"], q.get("name", ""))
+            q.setdefault("email", prof["email"])
+            if not q.get("email"):
+                q["email"] = prof["email"]
+            q.setdefault("plan", prof["plan"])
+            q.setdefault("login_at", prof["login_at"])
+            q.setdefault("providers", prof["providers"])
     cands = [q for q in results if usable(q, cfg) and not q["current"]]
     sort_candidates(cands, cfg)
     cand_ids = {c["id"] for c in cands}
@@ -698,8 +710,11 @@ def _quota_view(raw, cfg):
     # re-deriving them from render-time clock/cfg/DB state.
     cand_ids = {c["id"] for c in cands}
     for q in results:
-        q["email"] = account_email(q["id"], q.get("name", ""))
-        q["plan"] = account_plan(q["id"])
+        prof = account_profile(q["id"], q.get("name", ""))
+        q["email"] = prof["email"]
+        q["plan"] = prof["plan"]
+        q["login_at"] = prof["login_at"]
+        q["providers"] = prof["providers"]
         for _sec, _iso in (("resets5_rel_sec", "resets5"), ("resets7_rel_sec", "resets7")):
             _dt = parse_iso(q.get(_iso) or "")
             q[_sec] = (int(_dt.timestamp() - q["queried_at"])
@@ -2275,6 +2290,78 @@ def account_plan(provider_id):
     except Exception:
         return ""
 
+def account_profile(provider_id, provider_name=""):
+    """Bound account display facts: email, plan, login time, provider count."""
+    out = {"email": "", "plan": "", "login_at": 0, "providers": 0}
+    try:
+        con = sqlite3.connect(f"file:{CC_DB}?mode=ro", uri=True)
+        rows = con.execute(
+            "SELECT id, meta FROM providers WHERE app_type='codex' AND category='official'").fetchall()
+        con.close()
+    except Exception:
+        rows = []
+    counts = {}
+    target_acct = None
+    for pid, meta_raw in rows:
+        try:
+            meta = json.loads(meta_raw or "{}")
+            aid = (meta.get("authBinding") or {}).get("accountId")
+        except Exception:
+            aid = None
+        if aid:
+            counts[aid] = counts.get(aid, 0) + 1
+            if pid == provider_id:
+                target_acct = aid
+    if target_acct:
+        out["providers"] = counts.get(target_acct, 0)
+        try:
+            if OAUTH_DB.exists():
+                oauth = json.loads(OAUTH_DB.read_text(encoding="utf-8"))
+                rec = (oauth.get("accounts") or {}).get(target_acct) or {}
+                claims = _jwt_claims(rec.get("id_token") or "")
+                auth = claims.get("https://api.openai.com/auth") or {}
+                out["email"] = (rec.get("email") or claims.get("email") or "").strip()
+                out["plan"] = _plan_label(auth.get("chatgpt_plan_type"))
+                try:
+                    out["login_at"] = int(rec.get("authenticated_at") or 0)
+                except Exception:
+                    out["login_at"] = 0
+        except Exception:
+            pass
+    if not out["email"]:
+        m = re.search(r"\(([^)]+@[^)]+)\)", provider_name or "")
+        if m:
+            out["email"] = m.group(1)
+        elif provider_name:
+            out["email"] = provider_name
+        else:
+            out["email"] = provider_id
+    return out
+
+def _fmt_login_date(ts, cfg):
+    try:
+        ts = int(ts or 0)
+    except Exception:
+        ts = 0
+    if ts <= 0:
+        return ""
+    lt = time.localtime(ts)
+    if ui_lang(cfg) == "en":
+        return s("login_date_en", cfg).format(mon=time.strftime("%b", lt), d=lt.tm_mday)
+    return s("login_date_zh", cfg).format(m=lt.tm_mon, d=lt.tm_mday)
+
+def _providers_text(n, cfg):
+    key = "providers_use_en" if ui_lang(cfg) == "en" else "providers_use"
+    return s(key, cfg).format(n=int(n or 0))
+
+def _bar_line(pct, width=10):
+    try:
+        pct = max(0.0, min(100.0, float(pct)))
+    except Exception:
+        pct = 0.0
+    filled = int(round(pct / 100.0 * width))
+    return "━" * filled + "─" * max(0, width - filled)
+
 def _fmt_rel_age(ts, cfg):
     try:
         ts = float(ts or 0)
@@ -3080,10 +3167,13 @@ def run_tui():
                        for pid, name in official_providers()]
             cands = []
         for q in results:
-            if not q.get("email"):
-                q["email"] = account_email(q["id"], q.get("name", ""))
-            if "plan" not in q:
-                q["plan"] = account_plan(q["id"])
+            if not q.get("email") or "plan" not in q or "providers" not in q or "login_at" not in q:
+                prof = account_profile(q["id"], q.get("name", ""))
+                if not q.get("email"):
+                    q["email"] = prof["email"]
+                q.setdefault("plan", prof["plan"])
+                q.setdefault("login_at", prof["login_at"])
+                q.setdefault("providers", prof["providers"])
         worker = {"thread": None, "results": None, "cands": None, "error": None,
                   "initial": True, "full": False}
         loading_ids = set()
@@ -3204,14 +3294,8 @@ def run_tui():
                 safe(y, 0, txt + "─" * max(0, w - 1 - _disp_width(txt)), pair(4))
                 return y + 1
 
-            wide = w >= 112
+            wide = w >= 108
             y = section(2, "sec_accounts")
-            _hdr = ("    " + pad_disp(trunc_disp(s("col_account", cfg), 30), 30)
-                    + " " + pad_disp(trunc_disp(s("col_plan", cfg), 10), 10)
-                    + " " + pad_disp(trunc_disp(s("col_status", cfg), 16), 16)
-                    + " p    " + s("col_updated", cfg))
-            safe(y, 0, _hdr, pair(3))
-            y += 1
             si = -1
             rows_list = build_rows()
             i = 0
@@ -3248,42 +3332,81 @@ def run_tui():
                     email = q.get("email") or account_email(q["id"], q.get("name", ""))
                     loading = q["id"] in loading_ids or bool(q.get("_loading"))
                     spin = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[int(time.time() * 8) % 10] if loading else ""
-                    if loading:
-                        marker = spin
-                    elif not q.get("ok") and not q.get("_loading"):
-                        marker = "✕"
-                    elif q["id"] == cur:
-                        marker = "●"
-                    elif en:
-                        marker = "○"
-                    else:
-                        marker = "·"
+                    initial = spin if loading else ((email[:1] or "?").upper())
+                    avatar = f"({initial})"
                     plan = q.get("plan") or ""
+                    login_date = _fmt_login_date(q.get("login_at"), cfg)
+                    sub2 = " · ".join(x for x in (plan, login_date) if x)
+                    nprov = q.get("providers")
+                    sub3 = _providers_text(nprov, cfg) if nprov is not None else ""
                     age = _fmt_rel_age(q.get("queried_at"), cfg)
-                    line1 = (f"{cursor}{marker} {pad_disp(trunc_disp(email, 30), 30)} "
-                             f"{pad_disp(trunc_disp(plan, 10), 10)} "
-                             f"{pad_disp(trunc_disp(state, 16), 16)} p{prio:<2} {age}")
-                    line1_attr = attr if si == sel else sattr
-                    safe(y, 0, line1, line1_attr)
-                    if q.get("ok"):
-                        if wide:
-                            five_s = (f"5h {bar(q['five'])} {q['five']:3.0f}% "
-                                      f"{short_reset(q.get('resets5'), cfg, rel_sec=_q_rel_sec(q, 'resets5_rel_sec', 'resets5'))}")
-                            seven_s = (f"7d {bar(q['seven'])} {q['seven']:3.0f}% "
-                                       f"{short_reset(q.get('resets7'), cfg, date_only=True)}"
-                                       if q.get("seven") is not None else "")
-                            line2 = f"    {pad_disp(five_s, 44)}{seven_s}"
-                        else:
-                            seven_s = (f" · 7d {q['seven']:3.0f}% "
-                                       f"{short_reset(q.get('resets7'), cfg, date_only=True)}"
-                                       if q.get("seven") is not None else "")
-                            line2 = (f"    5h {q['five']:3.0f}% "
-                                     f"{short_reset(q.get('resets5'), cfg, rel_sec=_q_rel_sec(q, 'resets5_rel_sec', 'resets5'))}"
-                                     f"{seven_s}")
+                    right_start = max(34, w - (62 if wide else 44))
+                    left_w = max(16, right_start - 2)
+                    left1 = f"{cursor}{avatar} {trunc_disp(email, max(12, left_w - 8))}"
+                    left2 = f"      {trunc_disp(sub2, max(12, left_w - 6))}"
+                    left3 = f"      {trunc_disp(sub3, max(12, left_w - 6))}"
+
+                    def draw_acct_line(ry, left, right_segs):
+                        if si == sel:
+                            txt = pad_disp(left, right_start) + "".join(t for t, _a in right_segs)
+                            safe(ry, 0, txt, attr)
+                            return
+                        safe(ry, 0, left)
+                        cx = right_start
+                        for txt, a in right_segs:
+                            safe(ry, cx, txt, a)
+                            cx += _disp_width(txt)
+
+                    if loading:
+                        right1 = [(spin + " " + s("st_loading", cfg), pair(3))]
+                        right2 = [(f"{spin} {s('loading_hint', cfg)}", pair(3))]
+                    elif not q.get("ok"):
+                        right1 = [(s("col_five_label", cfg), pair(3)), ("  —", 0)]
+                        right2 = [(s("col_seven_label", cfg), pair(3)), ("  —", 0)]
                     else:
-                        line2 = "    " + s("loading_hint", cfg) if loading else "    —"
-                    safe(y + 1, 0, line2, attr if si == sel else 0)
-                    y += 1  # account occupies two lines
+                        def _bar_pair(rem, color_attr):
+                            width = 10
+                            filled = int(round(max(0.0, min(100.0, rem)) / 100.0 * width))
+                            return [("━" * filled, color_attr), ("─" * (width - filled), pair(3))]
+                        rem5 = max(0, 100 - (q.get("five") or 0))
+                        pct5 = f"{rem5:.0f}%"
+                        remt5 = s("left_remaining", cfg).format(pct=pct5)
+                        right1 = [(pad_disp(s("col_five_label", cfg), 6 if wide else 4), pair(3)),
+                                  (" ", 0)] + _bar_pair(rem5, pair(4)) + [("  " + remt5, 0)]
+                        if wide:
+                            right1.append(("   " + age, pair(3)))
+                        if q.get("seven") is not None:
+                            rem7 = max(0, 100 - q["seven"])
+                            remt7 = s("left_remaining", cfg).format(pct=f"{rem7:.0f}%")
+                            _dt7 = parse_iso(q.get("resets7") or "")
+                            if _dt7 is not None:
+                                sec7 = int(_dt7.timestamp() - q.get("queried_at", time.time()))
+                                if sec7 <= 0:
+                                    rst = s("reset_past", cfg)
+                                elif sec7 >= 86400:
+                                    rst = f"{sec7 // 86400}d{(sec7 % 86400) // 3600:02d}h"
+                                else:
+                                    rst = f"{sec7 // 3600}h{(sec7 % 3600) // 60:02d}m"
+                            else:
+                                rst = "--"
+                            bar_attr = pair(1) if rem7 > 20 else (pair(3) if rem7 > 5 else pair(2))
+                            right2 = [(pad_disp(s("col_seven_label", cfg), 6 if wide else 4), pair(3)),
+                                      (" ", 0)] + _bar_pair(rem7, bar_attr) + [("  " + remt7, 0)]
+                            if wide:
+                                right2.append(("   " + rst, pair(3)))
+                        else:
+                            right2 = [("", 0)]
+                    if not wide:
+                        right1.append(("  " + age, pair(3)))
+                    draw_acct_line(y, left1, right1)
+                    draw_acct_line(y + 1, left2, right2)
+                    if si == sel:
+                        safe(y + 2, 0, left3 + "  " + f"{state} p{prio}", attr)
+                    else:
+                        safe(y + 2, 0, left3)
+                        safe(y + 2, _disp_width(left3) + 2, f"{state} p{prio}", sattr)
+                    y += 2  # account occupies three lines (plus loop increment)
+
                 elif row["kind"] == "enum":
                     v = cfg.get(row["key"])
                     disp = (s("lang_auto", cfg) if v is None else str(v).upper()) \
@@ -3430,8 +3553,11 @@ def run_tui():
                     message = s("load_failed", load_config()).format(err=_job["error"])
                 elif _job.get("result") is not None:
                     raw = dict(_job["result"])
-                    raw["email"] = account_email(_pid, raw.get("name", ""))
-                    raw["plan"] = account_plan(_pid)
+                    prof = account_profile(_pid, raw.get("name", ""))
+                    raw["email"] = prof["email"]
+                    raw["plan"] = prof["plan"]
+                    raw["login_at"] = prof["login_at"]
+                    raw["providers"] = prof["providers"]
                     idx = next((ii for ii, qq in enumerate(results) if qq.get("id") == _pid), None)
                     if idx is None:
                         results.append(raw)

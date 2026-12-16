@@ -334,13 +334,14 @@ your locale). Keys:
 | `p` | pin/unpin selected account |
 | `←`/`→` or `h`/`l` | adjust priority (account) · cycle strategy · step quota floor (includes `off`) |
 | `S` | open cross-account sessions list (Enter resumes there, Esc back) |
-| `r` | refresh quotas |
 | `q` | quit |
 
-Each account uses two lines: account email, subscription plan, status,
-priority and relative last-update time on the first line; 5h/7d bars and reset
-times on the second. Sections separate **Actions** (check updates, service
-toggle, re-login), **Info** (version, autostart) and **Settings** (policy).
+Each account row follows CC Switch's layout in three compact lines: an
+initial avatar + email, then `Plan · login date`, then provider count (with
+status/priority); on the right are the 5-hour and weekly remaining bars,
+remaining percentages, reset countdown and relative last-update time.
+Sections separate **Actions** (check updates, service toggle, re-login),
+**Info** (version, autostart) and **Settings** (policy).
 Quota data loads asynchronously: the screen renders immediately, a braille
 spinner marks every row being queried, and `r`/`R` never freeze input. All
 changes write the config file immediately (the watcher hot-reloads it); a

@@ -171,11 +171,25 @@ def build_lines(mod, cfg, results, cands):
         lines.append([(txt + "─" * max(0, COLS - 1 - mod._disp_width(txt)), CYAN, None, None)])
 
     section("sec_accounts")
-    _hdr = ("    " + mod.pad_disp(mod.trunc_disp(s("col_account"), 30), 30)
-            + " " + mod.pad_disp(mod.trunc_disp(s("col_plan"), 10), 10)
-            + " " + mod.pad_disp(mod.trunc_disp(s("col_status"), 16), 16)
-            + " p    " + s("col_updated"))
-    lines.append([(_hdr, DIM, None, None)])
+
+    def flatten(segs):
+        out = ""
+        for text, _fg, _bg, sc in segs:
+            if sc is not None:
+                cur = mod._disp_width(out)
+                if cur < sc:
+                    out += " " * (sc - cur)
+            out += text
+        cur = mod._disp_width(out)
+        if cur < COLS:
+            out += " " * (COLS - cur)
+        return out
+
+    def sel_segs(segs, selected):
+        if selected:
+            return [(flatten(segs), SELECT_FG, SELECT_BG, 0)]
+        return segs
+
     for idx, q in enumerate(results):
         acfg = mod.account_cfg_for(q, cfg)
         en = acfg.get("enabled", True)
@@ -193,29 +207,71 @@ def build_lines(mod, cfg, results, cands):
             state, color = (s("st_pinned") if pinned else s("st_usable")), GREEN
         else:
             state, color = mod._ineligible_reason(q, cfg), RED
-        marker = "✕" if not q.get("ok") else ("●" if q["id"] == cur else ("○" if en else "·"))
         cursor = "› " if idx == 0 else "  "
+        avatar = f"({(email[:1] or '?').upper()})"
+        login_date = mod._fmt_login_date(q.get("login_at"), cfg)
+        sub2 = " · ".join(x for x in (plan, login_date) if x)
+        sub3 = mod._providers_text(q.get("providers"), cfg)
         age = mod._fmt_rel_age(q.get("queried_at"), cfg)
-        line1 = (f"{cursor}{marker} {mod.pad_disp(mod.trunc_disp(email, 30), 30)} "
-                 f"{mod.pad_disp(mod.trunc_disp(plan, 10), 10)} "
-                 f"{mod.pad_disp(state, 16)} p{prio:<2} {age}")
-        segs1 = [(line1, FG, None, None)]
-        if idx == 0:
-            segs1 = [(t, SELECT_FG, SELECT_BG, sc) for (t, _f, _b, sc) in segs1]
-        lines.append(segs1)
+        right_start = max(34, COLS - 62)
+        left_w = right_start - 2
+        left1 = f"{cursor}{avatar} {mod.trunc_disp(email, max(12, left_w - 8))}"
+        left2 = f"      {mod.trunc_disp(sub2, max(12, left_w - 6))}"
+        left3 = f"      {mod.trunc_disp(sub3, max(12, left_w - 6))}"
+
+        def bar_segs(rem, color):
+            width = 10
+            filled = int(round(max(0.0, min(100.0, rem)) / 100.0 * width))
+            return [("━" * filled, color, None, right_start + 7),
+                    ("─" * (width - filled), DIM, None, right_start + 7 + filled)]
+
+        segs1 = [(left1, FG, None, None)]
         if q.get("ok"):
-            five_s = (f"5h {mod.bar(q['five'])} {q['five']:3.0f}% "
-                      f"{mod.short_reset(q.get('resets5'), cfg, rel_sec=mod._q_rel_sec(q, 'resets5_rel_sec', 'resets5'))}")
-            seven_s = (f"7d {mod.bar(q['seven'])} {q['seven']:3.0f}% "
-                       f"{mod.short_reset(q.get('resets7'), cfg, date_only=True)}"
-                       if q.get("seven") is not None else "")
-            line2 = f"    {mod.pad_disp(five_s, 44)}{seven_s}"
+            rem5 = max(0, 100 - (q.get("five") or 0))
+            segs1 += [
+                (mod.pad_disp(s("col_five_label"), 6), DIM, None, right_start),
+            ] + bar_segs(rem5, CYAN) + [
+                ("  " + s("left_remaining").format(pct=f"{rem5:.0f}%"), FG, None, right_start + 18),
+                ("   " + age, DIM, None, right_start + 34),
+            ]
         else:
-            line2 = "    —"
-        segs2 = [(line2, FG, None, None)]
-        if idx == 0:
-            segs2 = [(t, SELECT_FG, SELECT_BG, sc) for (t, _f, _b, sc) in segs2]
-        lines.append(segs2)
+            segs1 += [
+                (s("col_five_label"), DIM, None, right_start),
+                ("  —", FG, None, right_start + 7),
+            ]
+        lines.append(sel_segs(segs1, idx == 0))
+
+        segs2 = [(left2, FG, None, None)]
+        if q.get("ok") and q.get("seven") is not None:
+            rem7 = max(0, 100 - q["seven"])
+            _dt = mod.parse_iso(q.get("resets7") or "")
+            sec7 = 3 * 86400 + 2 * 3600
+            if _dt is not None:
+                sec7 = int(_dt.timestamp() - q.get("queried_at", time.time()))
+            if sec7 <= 0:
+                rst = s("reset_past")
+            elif sec7 >= 86400:
+                rst = f"{sec7 // 86400}d{(sec7 % 86400) // 3600:02d}h"
+            else:
+                rst = f"{sec7 // 3600}h{(sec7 % 3600) // 60:02d}m"
+            bar_color = GREEN if rem7 > 20 else (YELLOW if rem7 > 5 else RED)
+            segs2 += [
+                (mod.pad_disp(s("col_seven_label"), 6), DIM, None, right_start),
+            ] + bar_segs(rem7, bar_color) + [
+                ("  " + s("left_remaining").format(pct=f"{rem7:.0f}%"), FG, None, right_start + 18),
+                ("   " + rst, DIM, None, right_start + 34),
+            ]
+        elif not q.get("ok"):
+            segs2 += [
+                (s("col_seven_label"), DIM, None, right_start),
+                ("  —", FG, None, right_start + 7),
+            ]
+        lines.append(sel_segs(segs2, idx == 0))
+
+        segs3 = [(left3, FG, None, None)]
+        status_x = mod._disp_width(left3) + 2
+        segs3.append((f"{state} p{prio}", color, None, status_x))
+        lines.append(sel_segs(segs3, idx == 0))
 
     def prow(label, value, dim=False):
         lines.append([(f"  {mod.pad_disp(label, 14)} {value}", DIM if dim else FG, None, None)])
