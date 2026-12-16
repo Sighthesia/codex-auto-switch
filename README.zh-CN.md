@@ -266,6 +266,12 @@ Codex 给每个新会话打上创建者账号标签，原生续聊列表只显�
   也一样）。watcher 现在在每次重启后清理旧代 socket，并对显示重连失败的 pane
   自动按 Ctrl+R，TUI 随即改走 symlink 重新发现当前 socket，草稿保留；正在忙的
   TUI 则能自行恢复。
+- 切号后的 daemon 重启会校验（`daemon version` 必须报告 running，否则回退为
+  stop + start）。清理逻辑绝不删除仍在使用的 daemon/updater socket，systemd 单元
+  使用 `KillMode=process`，因此停止/重启 watcher（或按需退出）不会连带杀掉它启动的
+  Codex daemon，避免 TUI 卡在 "Automatic reconnect failed / timed out"、只能重开
+  Codex 才恢复。看到任一重连失败横幅的 pane 会先确保 daemon 已启动（已运行则跳过），
+  再发送 Ctrl+R，最多每分钟重试一次。
 - 尽力而为检测：事件读取本地 Codex 写的 rollout 文件；若 session 从未写出完成记录，
   仍有 pane 标记与额度确认路径兜底。
 - 设计面向 CC Switch **直连（direct）模式**。Routing/聚合模式的请求路径不同，与本看门狗

@@ -43,6 +43,7 @@ usage limit, restart the Codex app-server daemon, and resume Herdr panes.
   requires no Codex clients. Never merge a file an open TUI is writing.
   Auto-merge on switch is opt-in (default off); while off, TUI/status
   show the guidance tip (`tip_merge_off`).
+- Daemon handling: never unlink live app-server/updater sockets (protect symlink targets + /proc/net/unix paths), verify every restart with `daemon version`, and keep the systemd unit `KillMode=process` so watcher lifecycle never kills the Codex daemon.
 - Runtime state/logs: `~/.local/state/codex-auto-switch/`; user config:
   `~/.config/codex-auto-switch/config.json` (hot-reloaded each cycle).
 

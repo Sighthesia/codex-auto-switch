@@ -835,27 +835,54 @@ def _pane_screen_text(pane):
     except Exception:
         return ""
 
-def cleanup_stale_daemon_sockets(sock_dir=None, link_path=None):
-    """Unlink previous-generation app-server sockets in the daemon socket
-    dir (everything except the file the control symlink points to).
+def _active_unix_socket_paths():
+    """Paths currently registered in /proc/net/unix (bound or connected).
 
-    TUIs cache the socket path from their launch generation. After a
-    daemon restart the new daemon listens on a new path, but the old
-    path still has the long-lived pid-update-loop listening: orphaned
-    idle TUIs connect there, handshake times out forever, and Ctrl+R
-    retries the same dead path. Unlinking the stale file makes the
-    connect fail fast (ENOENT), after which the TUI rediscovers the
-    current socket via the symlink and reconnects. Returns unlink count."""
+    Deleting a socket file whose inode still has a live listener does not
+    stop the listener; it only makes the path unreachable and breaks every
+    future client (including Codex's own daemon management sockets). Returns
+    None when /proc/net/unix is unavailable (non-Linux)."""
+    try:
+        lines = Path("/proc/net/unix").read_text(encoding="utf-8", errors="ignore").splitlines()[1:]
+    except OSError:
+        return None
+    paths = set()
+    for line in lines:
+        parts = line.split()
+        if len(parts) >= 8 and parts[7].startswith("/"):
+            paths.add(os.path.realpath(parts[7]))
+    return paths
+
+def cleanup_stale_daemon_sockets(sock_dir=None, link_path=None):
+    """Unlink dead app-server socket files left in the daemon socket dir.
+
+    Never touches sockets referenced by the live control/updater symlinks
+    (app-server-control.sock, daemon-updater.sock) or sockets still present
+    in /proc/net/unix: unlinking a live listener's path strands every client
+    that still caches it (symptom: Automatic reconnect failed / timed out
+    forever, while reopening Codex recovers). Only unlinked socket files with
+    no live bound endpoint are removed. Returns unlink count."""
     if sys.platform.startswith("win"):
         return 0
     if sock_dir is None:
         sock_dir = Path(tempfile.gettempdir()) / f"codex-daemon-{os.getuid()}"
     if link_path is None:
         link_path = Path.home() / ".codex" / "app-server-control" / "app-server-control.sock"
-    try:
-        current = os.path.realpath(str(link_path))
-    except OSError:
-        current = ""
+    protected = set()
+    links = [link_path,
+             Path.home() / ".codex" / "app-server-daemon" / "daemon-updater.sock"]
+    for lp in links:
+        try:
+            if lp.exists() or lp.is_symlink():
+                protected.add(os.path.realpath(str(lp)))
+        except OSError:
+            pass
+    active = _active_unix_socket_paths()
+    if active:
+        protected |= active
+    elif not protected:
+        # Cannot tell current from stale; do not delete anything.
+        return 0
     removed = 0
     try:
         entries = list(sock_dir.iterdir())
@@ -865,7 +892,8 @@ def cleanup_stale_daemon_sockets(sock_dir=None, link_path=None):
         try:
             if entry.name.endswith(".lock") or entry.is_dir():
                 continue
-            if current and os.path.realpath(str(entry)) == current:
+            rp = os.path.realpath(str(entry))
+            if rp in protected:
                 continue
             if not stat.S_ISSOCK(entry.lstat().st_mode):
                 continue
@@ -875,6 +903,83 @@ def cleanup_stale_daemon_sockets(sock_dir=None, link_path=None):
         except OSError:
             continue
     return removed
+
+def daemon_info():
+    """Parsed `codex app-server daemon version` JSON, or None."""
+    try:
+        r = run(["codex", "app-server", "daemon", "version"], timeout=30)
+        if r.returncode != 0:
+            return None
+        d = json.loads(r.stdout)
+        return d if isinstance(d, dict) else None
+    except Exception:
+        return None
+
+def daemon_running():
+    d = daemon_info()
+    return bool(d and d.get("status") == "running")
+
+def wait_daemon_ready(timeout=60):
+    deadline = time.time() + timeout
+    while True:
+        if daemon_running():
+            return True
+        if time.time() >= deadline:
+            return False
+        time.sleep(2)
+
+def start_daemon_verified():
+    """Start the daemon if it is not running and wait until ready."""
+    if daemon_running():
+        return True
+    log("ACTION daemon start")
+    try:
+        r = run(["codex", "app-server", "daemon", "start"], timeout=300)
+        log(f"daemon start rc={r.returncode} tail={r.stdout.strip()[-200:]}")
+    except Exception as e:
+        log(f"WARN daemon start: {e}")
+    if wait_daemon_ready(60):
+        return True
+    log("WARN daemon not running after start; trying restart")
+    try:
+        r = run(["codex", "app-server", "daemon", "restart"], timeout=300)
+        log(f"daemon restart rc={r.returncode} tail={r.stdout.strip()[-200:]}")
+    except Exception as e:
+        log(f"WARN daemon restart: {e}")
+    return wait_daemon_ready(60)
+
+def restart_daemon_verified():
+    """Restart the managed app-server daemon and verify it actually serves.
+
+    `daemon restart` can return rc=0 while leaving no reachable server
+    (symlink/socket gone); fall back to stop + start before giving up.
+    Returns True only when `daemon version` reports running."""
+    log("ACTION daemon restart")
+    try:
+        r = run(["codex", "app-server", "daemon", "restart"], timeout=300)
+        log(f"daemon restart rc={r.returncode} tail={r.stdout.strip()[-200:]}")
+    except Exception as e:
+        log(f"WARN daemon restart: {e}")
+    ok = wait_daemon_ready(60)
+    if not ok:
+        log("WARN daemon not running after restart; trying stop/start")
+        try:
+            r = run(["codex", "app-server", "daemon", "stop"], timeout=60)
+            log(f"daemon stop rc={r.returncode} tail={r.stdout.strip()[-200:]}")
+        except Exception as e:
+            log(f"WARN daemon stop: {e}")
+        try:
+            r = run(["codex", "app-server", "daemon", "start"], timeout=300)
+            log(f"daemon start rc={r.returncode} tail={r.stdout.strip()[-200:]}")
+        except Exception as e:
+            log(f"WARN daemon start: {e}")
+        ok = wait_daemon_ready(60)
+    removed = cleanup_stale_daemon_sockets()
+    if removed:
+        log(f"cleaned {removed} stale daemon socket(s) after restart")
+    if not ok:
+        log("ERROR daemon still not running after restart/stop/start")
+    return ok
 
 def pane_marker_hit(pane):
     low = _pane_screen_text(pane).lower()
@@ -1768,23 +1873,7 @@ def switch_and_resume(candidate, pane_ids, st, cfg, previous_email="", exec_sess
     st["switch_times"] = recent
     notify_switch(candidate, cfg)
     if cfg.get("restart_daemon", True):
-        log("ACTION daemon restart")
-        try:
-            r = run(["codex", "app-server", "daemon", "restart"], timeout=300)
-            log(f"daemon restart rc={r.returncode} tail={r.stdout.strip()[-200:]}")
-        except Exception as e:
-            log(f"WARN daemon restart: {e}")
-        for _ in range(10):
-            try:
-                v = run(["codex", "app-server", "daemon", "version"], timeout=30)
-                if '"running"' in v.stdout:
-                    break
-            except Exception:
-                pass
-            time.sleep(5)
-        removed = cleanup_stale_daemon_sockets()
-        if removed:
-            log(f"cleaned {removed} stale daemon socket(s) after restart")
+        restart_daemon_verified()
     else:
         log("SKIP daemon restart (restart_daemon=false)")
     run_merge_after_switch(cfg)
@@ -2224,10 +2313,7 @@ def cmd_switch(args):
         print("已置顶（后续自动切换优先选此账号）。")
     if not no_restart:
         log(f"manual switch: daemon restart -> {name}")
-        try:
-            run(["codex", "app-server", "daemon", "restart"], timeout=300)
-        except Exception as e:
-            log(f"WARN manual daemon restart: {e}")
+        restart_daemon_verified()
     run_merge_after_switch(cfg)
     print("完成。已打开的 Codex 会话在下一轮请求起使用新账号。")
     return 0
@@ -2992,10 +3078,7 @@ def run_tui():
                     r = run(["cc-switch", "-a", "codex", "provider", "switch", q["id"]], timeout=120)
                     if r.returncode == 0:
                         if load_config().get("restart_daemon", True):
-                            try:
-                                run(["codex", "app-server", "daemon", "restart"], timeout=300)
-                            except Exception:
-                                pass
+                            restart_daemon_verified()
                         notify_switch(q, load_config())
                         message = s("switched", load_config()).format(email=account_email(q['id'], q.get('name','')))
                     else:
@@ -3181,19 +3264,30 @@ def cycle(st, cfg, from_start=False):
             log(f"EVENT db-scan fresh limit session={sid}")
             affected[key] = sid
     # Reconnect-failed sweep: idle TUIs orphaned by a daemon restart
-    # (cached stale socket path) recover via cleanup + Ctrl+R, draft intact.
+    # recover once the daemon is healthy again: start/restart it if the
+    # server is gone, clean only dead socket files, then send Ctrl+R
+    # (draft intact). Matches both the "failed" and "timed out" banners.
     for p in panes:
         if p["pane"] in affected or p.get("status") not in ("idle", "done", "blocked"):
             continue
         rkey = f"recon:{p['pane']}"
-        if now - cooldowns.get(rkey, 0) < cooldown_sec:
+        if now - cooldowns.get(rkey, 0) < min(cooldown_sec, 60):
             continue
-        if "automatic reconnect failed" in _pane_screen_text(p["pane"]).lower():
-            removed = cleanup_stale_daemon_sockets()
+        low = _pane_screen_text(p["pane"]).lower()
+        if "automatic reconnect failed" not in low and "automatic reconnect timed out" not in low:
+            continue
+        healthy = daemon_running()
+        if not healthy:
+            log(f"ACTION daemon start before reconnect pane={p['pane']}")
+            healthy = start_daemon_verified()
+        removed = cleanup_stale_daemon_sockets()
+        if healthy:
             log(f"ACTION reconnect pane={p['pane']} (stale sockets cleaned={removed}, Ctrl+R)")
             run(["herdr", "agent", "send-keys", p["pane"], "ctrl+r"], timeout=20)
-            cooldowns[rkey] = now
-            save_state(st)
+        else:
+            log(f"WARN reconnect pane={p['pane']} skipped: daemon not running (stale sockets cleaned={removed})")
+        cooldowns[rkey] = now
+        save_state(st)
     if affected:
         for pane in affected:
             cooldowns[pane] = now

@@ -4,6 +4,10 @@ After=default.target
 
 [Service]
 Type=simple
+# The watcher restarts Codex's app-server daemon on account switches. Keep
+# that daemon out of this service's cgroup so stopping/restarting the
+# watcher (or its idle exit) cannot kill the daemon and strand Codex TUIs.
+KillMode=process
 ExecStart=/usr/bin/python3 %h/.local/bin/codex-auto-switch watch
 Restart=on-failure
 RestartSec=10

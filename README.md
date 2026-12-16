@@ -315,6 +315,14 @@ the configured daemon restart.
   sockets after each restart and sends Ctrl+R to panes showing the
   reconnect-failed banner, so they rediscover the current socket with
   drafts intact; busy TUIs recover on their own.
+- Daemon restarts are verified (`daemon version` must report running;
+  fallback is stop + start). The watcher never unlinks live daemon/updater
+  sockets, and the systemd unit uses `KillMode=process` so stopping or
+  restarting the watcher cannot kill the Codex daemon it started (which
+  otherwise leaves TUIs stuck on "Automatic reconnect failed / timed out"
+  until Codex is reopened). Panes showing either reconnect banner get the
+  daemon started first (already running is fine), then Ctrl+R, retried at
+  most once a minute.
 - Best-effort detection: events are read from rollout files written by your
   local Codex; if a session never wrote a completion record, the pane-marker
   and quota-confirm paths still apply.
