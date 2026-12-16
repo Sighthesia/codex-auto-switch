@@ -2480,6 +2480,14 @@ def handle_exhausted(st, affected, cfg):
                           "当前账号额度已用尽，且 auto_switch 已关闭：不会自动切换账号。请手动切换账号后继续会话。",
                           key="last_exhausted_warn", throttle_sec=3600)
         return False
+    # Progress notice up front: the candidate scan below queries every
+    # account sequentially (~30s), and daemon restart/pane settle can add
+    # more; without this the gap looks like switch/resume died.
+    if time.time() - st.get("last_switch_progress_warn", 0) > 300:
+        if notify("Codex 额度耗尽，正在切号续跑",
+                  "已检测到当前账号额度耗尽，正在查找可用账号并准备切号续跑，请稍候。",
+                  "normal"):
+            st["last_switch_progress_warn"] = time.time()
     results, cands = scan_candidates(cfg, fresh=False)
     for q in results:
         log(f"scan {q['name']} ok={q['ok']} five={q['five']} seven={q['seven']} cur={q['current']}")
