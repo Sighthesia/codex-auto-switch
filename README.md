@@ -42,9 +42,11 @@ supporting feature so you can see why a switch happened (and to whom).
   (desktop notification) and re-checks every 2 minutes; as soon as any
   account's quota frees up it switches and resumes automatically.
 - **Resume notifications** — the switch notification lists the resumed
-  session(s) (title + short id); a second notification fires when a Herdr
-  pane or headless `codex exec resume` turn actually finishes (or clearly
-  failed to start), so a long-running resume does not look broken.
+  session(s) (title + short id); a second notification fires only after a
+  new rollout `task_complete` event for a Herdr pane (or when a headless
+  `codex exec resume` process exits), with separate notices for repeated
+  limit hits / clearly-not-started / timeout, so a long-running resume does
+  not look broken and is not announced early.
 - **Cross-account sessions** — Codex's native picker only shows sessions
   created by the current account. `codex-auto-switch sessions` lists and
   resumes sessions across all accounts, and `sessions merge` clears the

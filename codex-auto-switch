@@ -1209,7 +1209,39 @@ def _rollout_changed_since(sid, since):
     except OSError:
         return False
 
-def _add_resume_watch(st, kind, pane, sid, email, seen_busy=False):
+def _rollout_completion_since(path, offset):
+    """Return None if no new task_complete event; '' for success, or the
+    codex_error_info code for a failed turn."""
+    if not path:
+        return None
+    try:
+        size = os.path.getsize(path)
+        off = int(offset or 0)
+        if size < off:
+            off = 0
+        with open(path, "rb") as f:
+            f.seek(off)
+            data = f.read()
+    except OSError:
+        return None
+    for raw in data.splitlines():
+        if b"task_complete" not in raw:
+            continue
+        try:
+            obj = json.loads(raw)
+        except Exception:
+            continue
+        if obj.get("type") != "event_msg":
+            continue
+        payload = obj.get("payload") or {}
+        if payload.get("type") != "task_complete":
+            continue
+        code = ((payload.get("error") or {}).get("codex_error_info") or "")
+        return code
+    return None
+
+def _add_resume_watch(st, kind, pane, sid, email, seen_busy=False,
+                      rollout_path="", rollout_offset=0):
     key = f"{kind}:{sid or pane}"
     watch = st.setdefault("resume_watch", {})
     watch[key] = {
@@ -1219,9 +1251,12 @@ def _add_resume_watch(st, kind, pane, sid, email, seen_busy=False):
         "email": email or "",
         "started": time.time(),
         "seen_busy": bool(seen_busy),
+        "rollout_path": rollout_path or "",
+        "rollout_offset": int(rollout_offset or 0),
+        "seen_activity": False,
     }
     save_state(st)
-    log(f"WATCH resume {kind} key={key} busy={bool(seen_busy)}")
+    log(f"WATCH resume {kind} key={key} busy={bool(seen_busy)} offset={int(rollout_offset or 0)}")
 
 def _notify_resume_done(w, headless=False):
     sid = w.get("sid") or ""
@@ -1258,27 +1293,48 @@ def check_resume_watch(st, cfg):
         status = st_info.get("agent_status")
         busy = status not in ("idle", "done", "blocked", None, "")
         started = w.get("started", now)
+        rpath = w.get("rollout_path") or ""
+        roff = int(w.get("rollout_offset") or 0)
+        if not rpath and w.get("sid"):
+            ti = thread_info(w.get("sid"))
+            if ti:
+                rpath = ti[0]
+                w["rollout_path"] = rpath
+                w["rollout_offset"] = roff
+                changed = True
+        code = _rollout_completion_since(rpath, roff)
+        if code is not None:
+            log(f"resume rollout task_complete pane={pane} session={(w.get('sid') or '')[:8]} code={code or 'ok'} dt={now - started:.0f}s")
+            if code:
+                notify("Codex 续跑再次撞限额",
+                       f"会话 {_session_label(w.get('sid'))} 续跑时再次触发限额（{code}），请检查 pane {pane}。",
+                       "normal")
+            else:
+                _notify_resume_done(w)
+            del watch[key]
+            changed = True
+            continue
+        activity = False
+        try:
+            activity = os.path.getsize(rpath) > roff if rpath else False
+        except OSError:
+            pass
         if busy and not w.get("seen_busy"):
             w["seen_busy"] = True
             changed = True
             log(f"resume progress pane={pane} session={(w.get('sid') or '')[:8]} status={status}")
-        if status in ("idle", "done"):
-            if w.get("seen_busy"):
-                log(f"resume finished pane={pane} session={(w.get('sid') or '')[:8]} dt={now - started:.0f}s")
-                _notify_resume_done(w)
-                del watch[key]
-                changed = True
-            elif now - started >= 30:
-                if _rollout_changed_since(w.get("sid"), started):
-                    log(f"resume finished (fast) pane={pane} session={(w.get('sid') or '')[:8]}")
-                    _notify_resume_done(w)
-                else:
-                    log(f"WARN resume not started pane={pane} status={status}")
-                    notify("Codex 续跑未开始",
-                           f"会话 {_session_label(w.get('sid'))} 未检测到续跑开始，请检查 pane {pane}。",
-                           "normal")
-                del watch[key]
-                changed = True
+        if activity and not w.get("seen_activity"):
+            w["seen_activity"] = True
+            changed = True
+            log(f"resume activity pane={pane} session={(w.get('sid') or '')[:8]}")
+        if (status in ("idle", "done") and not w.get("seen_busy")
+                and not w.get("seen_activity") and now - started >= 120):
+            log(f"WARN resume not started pane={pane} status={status}")
+            notify("Codex 续跑未开始",
+                   f"会话 {_session_label(w.get('sid'))} 未检测到续跑开始，请检查 pane {pane}。",
+                   "normal")
+            del watch[key]
+            changed = True
         elif now - started > 4 * 3600:
             notify("Codex 续跑超时",
                    f"会话 {_session_label(w.get('sid'))} 超过 4 小时仍未完成，请检查 pane {pane}。",
@@ -2056,6 +2112,17 @@ def _resume_herdr_panes(pane_ids, candidate, previous_email, cfg, st=None, pane_
             log(f"SKIP continue pane={pane} status={status}")
             continue
         text = render_prompt(str(prompt_template), candidate, previous_email, pane)
+        sid_for_watch = (pane_sessions or {}).get(pane, "")
+        email_for_watch = account_email(candidate["id"], candidate.get("name", "")) if candidate.get("id") else ""
+        rollout_path_watch, rollout_off_watch = "", 0
+        if sid_for_watch:
+            _ti = thread_info(sid_for_watch)
+            if _ti:
+                rollout_path_watch = _ti[0]
+                try:
+                    rollout_off_watch = os.path.getsize(rollout_path_watch)
+                except OSError:
+                    rollout_off_watch = 0
         log(f"ACTION continue -> pane={pane} prompt={text!r}")
         try:
             # No --wait: blocking here for one pane's whole turn would
@@ -2079,9 +2146,9 @@ def _resume_herdr_panes(pane_ids, candidate, previous_email, cfg, st=None, pane_
             elif st is not None:
                 log(f"WARN continue pane={pane} status={st_now} after resend")
             if st is not None:
-                sid = (pane_sessions or {}).get(pane, "")
-                email = account_email(candidate["id"], candidate.get("name", "")) if candidate.get("id") else ""
-                _add_resume_watch(st, "herdr", pane, sid, email, seen_busy=busy)
+                _add_resume_watch(st, "herdr", pane, sid_for_watch, email_for_watch,
+                                  seen_busy=busy, rollout_path=rollout_path_watch,
+                                  rollout_offset=rollout_off_watch)
         except Exception as e:
             log(f"WARN continue pane={pane}: {e}")
 
