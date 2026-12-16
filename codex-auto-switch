@@ -707,6 +707,17 @@ def scan_candidates(cfg):
             results.append(q)
     cands = [q for q in results if usable(q, cfg) and not q["current"]]
     sort_candidates(cands, cfg)
+    # Freeze every display value at query time: display layers render
+    # these verbatim (from the snapshot or live rows) instead of
+    # re-deriving them from render-time clock/cfg/DB state.
+    cand_ids = {c["id"] for c in cands}
+    for q in results:
+        q["email"] = account_email(q["id"], q.get("name", ""))
+        for _sec, _iso in (("resets5_rel_sec", "resets5"), ("resets7_rel_sec", "resets7")):
+            _dt = parse_iso(q.get(_iso) or "")
+            q[_sec] = (int(_dt.timestamp() - q["queried_at"])
+                       if _dt is not None and q.get("queried_at") else None)
+        q["snap_state"] = _snap_state_key(q, cfg, cand_ids)
     return results, cands
 
 _SNAP_META = {"saved_at": 0, "valid_until": 0, "from_cache": False}
@@ -732,8 +743,9 @@ def _snapshot_valid_until(results, saved_at, fallback_ttl=120):
     return saved_at + max(0, fallback_ttl or 0)
 
 def _load_quota_snapshot(fallback_ttl=120):
-    """(saved_at, results, cands, valid_until) from disk, or None.
-    The current-account flag is refreshed from the DB at load."""
+    """(saved_at, results, cands, valid_until, meta) from disk, or None.
+    Rows are returned exactly as stored at query time (current flag,
+    labels and emails included); nothing is refreshed from live DB/cfg."""
     try:
         d = json.loads(QUOTA_CACHE_FILE.read_text(encoding="utf-8"))
         saved_at = float(d.get("saved_at") or 0)
@@ -743,23 +755,33 @@ def _load_quota_snapshot(fallback_ttl=120):
             return None
         by_id = {q.get("id"): q for q in results if isinstance(q, dict)}
         cands = [by_id[cid] for cid in cand_ids if cid in by_id]
-        cur = current_provider_id()
-        for q in results:
-            if isinstance(q, dict):
-                q["current"] = q.get("id") == cur
         valid_until = d.get("valid_until")
         if not isinstance(valid_until, (int, float)):
             valid_until = _snapshot_valid_until(results, saved_at, fallback_ttl)
-        return saved_at, results, cands, float(valid_until)
+        meta = {"queried_at_max": d.get("queried_at_max"),
+                "cfg_snapshot": d.get("cfg_snapshot")}
+        if not isinstance(meta["queried_at_max"], (int, float)):
+            meta["queried_at_max"] = max(
+                [q.get("queried_at") or 0 for q in results if isinstance(q, dict)] or [0])
+        return saved_at, results, cands, float(valid_until), meta
     except Exception:
         return None
 
-def _save_quota_snapshot(results, cands, fallback_ttl=120):
+def _save_quota_snapshot(results, cands, fallback_ttl=120, cfg=None):
     try:
         STATE_DIR.mkdir(parents=True, exist_ok=True)
         saved_at = time.time()
+        cfg = cfg or {}
         payload = {"saved_at": saved_at,
                    "valid_until": _snapshot_valid_until(results, saved_at, fallback_ttl),
+                   "queried_at_max": max([q.get("queried_at") or 0 for q in results] or [0]),
+                   "cfg_snapshot": {
+                       "selection": cfg.get("selection"),
+                       "min_five_hour_remaining": cfg.get("min_five_hour_remaining"),
+                       "min_weekly_remaining": cfg.get("min_weekly_remaining"),
+                       "pinned_account": cfg.get("pinned_account"),
+                       "continue_prompt": cfg.get("continue_prompt"),
+                   },
                    "results": results,
                    "candidates": [c.get("id") for c in cands]}
         tmp = QUOTA_CACHE_FILE.with_suffix(".json.tmp")
@@ -777,15 +799,20 @@ def scan_candidates_cached(cfg, force=False):
     if not force and ttl > 0:
         snap = _load_quota_snapshot(fallback_ttl=ttl)
         if snap and time.time() < snap[3]:
-            _SNAP_META.update({"saved_at": snap[0], "valid_until": snap[3], "from_cache": True})
+            _SNAP_META.update({"saved_at": snap[0], "valid_until": snap[3], "from_cache": True,
+                               "queried_at_max": snap[4].get("queried_at_max", 0),
+                               "cfg_snapshot": snap[4].get("cfg_snapshot")})
             return snap[1], snap[2], True
     results, cands = scan_candidates(cfg)
-    _SNAP_META.update({"saved_at": 0, "valid_until": 0, "from_cache": False})
+    _SNAP_META.update({"saved_at": 0, "valid_until": 0, "from_cache": False,
+                       "queried_at_max": 0, "cfg_snapshot": None})
     if ttl > 0:
-        _save_quota_snapshot(results, cands, fallback_ttl=ttl)
+        _save_quota_snapshot(results, cands, fallback_ttl=ttl, cfg=cfg)
         snap = _load_quota_snapshot(fallback_ttl=ttl)
         if snap:
-            _SNAP_META.update({"saved_at": snap[0], "valid_until": snap[3], "from_cache": False})
+            _SNAP_META.update({"saved_at": snap[0], "valid_until": snap[3], "from_cache": False,
+                               "queried_at_max": snap[4].get("queried_at_max", 0),
+                               "cfg_snapshot": snap[4].get("cfg_snapshot")})
     return results, cands, False
 
 # ---------------- Herdr ----------------
@@ -1932,43 +1959,76 @@ def account_email(provider_id, provider_name):
         return m.group(1)
     return provider_name or provider_id
 
-def _unavail_label(q, cfg):
+def _unavail_key(q):
     err = str(q.get("error") or "")
     if "expired" in err.lower() or "失效" in err or "invalid" in err.lower():
-        return s("st_unavail_expired", cfg)
-    return s("st_unavail_nodata", cfg)
+        return "st_unavail_expired"
+    return "st_unavail_nodata"
 
-def _ineligible_reason(q, cfg):
+def _unavail_label(q, cfg):
+    return s(_unavail_key(q), cfg)
+
+def _ineligible_key(q, cfg):
     """Specific reason an otherwise-usable account is not a candidate."""
     five, seven = q.get("five"), q.get("seven")
     five_full = five is not None and five >= 100
     seven_full = seven is not None and seven >= 100
     if five_full and seven_full:
-        return s("reason_both_full", cfg)
+        return "reason_both_full"
     if five_full:
-        return s("reason_five_full", cfg)
+        return "reason_five_full"
     if seven_full:
-        return s("reason_seven_full", cfg)
+        return "reason_seven_full"
     five_min, seven_min = effective_thresholds(q, cfg)
     f_fail = five_min is not None and five is not None and (100 - five) < five_min
     s_fail = seven_min is not None and seven is not None and (100 - seven) < seven_min
     if f_fail and s_fail:
-        return s("reason_both_floor", cfg)
+        return "reason_both_floor"
     if f_fail:
-        return s("reason_five_floor", cfg)
+        return "reason_five_floor"
     if s_fail:
-        return s("reason_seven_floor", cfg)
-    return s("st_full", cfg)
+        return "reason_seven_floor"
+    return "st_full"
 
-def fmt_reset(iso, ref_ts=None):
+def _ineligible_reason(q, cfg):
+    return s(_ineligible_key(q, cfg), cfg)
+
+def _snap_state_key(q, cfg, cand_ids):
+    """State label key frozen at query time (stored in the snapshot);
+    display layers render it verbatim instead of re-deriving it from
+    whatever cfg/DB state happens to hold at render time."""
+    if not q.get("ok"):
+        return _unavail_key(q)
+    if not account_cfg_for(q, cfg).get("enabled", True):
+        return "st_disabled"
+    if q.get("current") and usable(q, cfg):
+        return "st_current"
+    if q["id"] in cand_ids:
+        if cfg.get("pinned_account") and matches_selector(q, cfg.get("pinned_account")):
+            return "st_pinned"
+        return "st_usable"
+    return _ineligible_key(q, cfg)
+
+def _q_rel_sec(q, sec_key, iso_key):
+    """Reset relative seconds as stored at query time. For pre-upgrade
+    snapshots without the stored field, derive from the row's own
+    queried_at (still query-time, never render-time)."""
+    v = q.get(sec_key)
+    if isinstance(v, (int, float)):
+        return v
+    dt = parse_iso(q.get(iso_key) or "")
+    if dt is not None and q.get("queried_at"):
+        return int(dt.timestamp() - q["queried_at"])
+    return None
+
+def fmt_reset(iso, rel_sec=None):
     if not iso:
         return "?"
     try:
         dt = datetime.fromisoformat(str(iso).replace("Z", "+00:00"))
         local = dt.astimezone()
-        ref = (datetime.fromtimestamp(ref_ts, tz=timezone.utc).astimezone()
-               if ref_ts else datetime.now().astimezone())
-        secs = int((local - ref).total_seconds())
+        secs = (int(rel_sec) if rel_sec is not None
+                else int((local - datetime.now().astimezone()).total_seconds()))
         if secs <= 0:
             rel = "已过去"
         elif secs < 3600:
@@ -2007,7 +2067,7 @@ def trunc_disp(text, width):
         cur += cw
     return out + ("…" if width >= 1 else "")
 
-def short_reset(iso, cfg=None, date_only=False, ref_ts=None):
+def short_reset(iso, cfg=None, date_only=False, rel_sec=None):
     if not iso:
         return "--:--"
     dt = parse_iso(iso)
@@ -2016,9 +2076,8 @@ def short_reset(iso, cfg=None, date_only=False, ref_ts=None):
     local = dt.astimezone()
     if date_only:
         return local.strftime("%m-%d %H:%M")
-    ref = (datetime.fromtimestamp(ref_ts, tz=timezone.utc).astimezone()
-           if ref_ts else datetime.now().astimezone())
-    secs = int((local - ref).total_seconds())
+    secs = (int(rel_sec) if rel_sec is not None
+            else int((local - datetime.now().astimezone()).total_seconds()))
     if secs <= 0:
         rel = s("reset_past", cfg)
     elif secs < 3600:
@@ -2034,30 +2093,34 @@ def print_status(cfg, json_only=False, force=False):
     if json_only:
         print(json.dumps({"config": cfg, "results": results, "from_cache": from_cache,
                           "snapshot_saved_at": _SNAP_META.get("saved_at", 0),
+                          "snapshot_queried_at_max": _SNAP_META.get("queried_at_max", 0),
                           "snapshot_valid_until": _SNAP_META.get("valid_until", 0),
                           "candidates": [c["id"] for c in cands]}, indent=1, ensure_ascii=False))
         return
-    _ref = _SNAP_META.get("saved_at") if from_cache else None
     print(f"{s('status_title', cfg)} · v{VERSION} · {time.strftime('%m-%d %H:%M:%S')}")
+    _scfg = _SNAP_META.get("cfg_snapshot") if (from_cache and _SNAP_META.get("cfg_snapshot")) else None
+    _dcfg = {**cfg, **_scfg} if _scfg else cfg
     print(s("policy_summary", cfg).format(
-        selection=cfg.get('selection'), f5=fmt_floor(cfg.get('min_five_hour_remaining'), cfg),
-        f7=fmt_floor(cfg.get('min_weekly_remaining'), cfg),
+        selection=_dcfg.get('selection'), f5=fmt_floor(_dcfg.get('min_five_hour_remaining'), cfg),
+        f7=fmt_floor(_dcfg.get('min_weekly_remaining'), cfg),
         sw=s('on', cfg) if cfg.get('auto_switch') else s('off', cfg),
-        prompt=repr(cfg.get('continue_prompt'))))
+        prompt=repr(_dcfg.get('continue_prompt'))))
     if from_cache:
         _fmt_ts = lambda ts: time.strftime("%m-%d %H:%M:%S", time.localtime(ts)) if ts else "--:--:--"
-        print(s("snap_info", cfg).format(queried=_fmt_ts(_SNAP_META.get("saved_at")),
+        print(s("snap_info", cfg).format(queried=_fmt_ts(_SNAP_META.get("queried_at_max")),
                                           valid=_fmt_ts(_SNAP_META.get("valid_until"))))
     print(f"{'':3} {s('col_account',cfg):38} {'5h':14} {s('col_reset5',cfg):18} {'7d':14} {s('col_reset7',cfg):18} {s('col_status',cfg)}")
     for q in results:
         mark = "✕" if not q.get("ok") else ("▶" if q.get("current") else " ")
-        email = account_email(q["id"], q.get("name", ""))
+        email = q.get("email") or account_email(q["id"], q.get("name", ""))
         acfg = account_cfg_for(q, cfg)
         disabled = not acfg.get("enabled", True)
         if q.get("ok"):
             five = f"{bar(q['five'])} {q['five']:.0f}%"
             seven = f"{bar(q['seven'])} {q['seven']:.0f}%" if q.get("seven") is not None else "-"
-            if disabled:
+            if q.get("snap_state"):
+                state = s(q["snap_state"], cfg)
+            elif disabled:
                 state = s("st_disabled", cfg)
             elif q.get("current") and usable(q, cfg):
                 state = s("st_current", cfg)
@@ -2067,13 +2130,14 @@ def print_status(cfg, json_only=False, force=False):
                     state = s("st_pinned", cfg)
             else:
                 state = _ineligible_reason(q, cfg)
-            print(f"{mark:3} {email:38} {five:14} {fmt_reset(q.get('resets5'), ref_ts=_ref):18} "
-                  f"{seven:14} {fmt_reset(q.get('resets7'), ref_ts=_ref):18} {state}")
+            print(f"{mark:3} {email:38} {five:14} {fmt_reset(q.get('resets5'), rel_sec=_q_rel_sec(q, 'resets5_rel_sec', 'resets5')):18} "
+                  f"{seven:14} {fmt_reset(q.get('resets7'), rel_sec=_q_rel_sec(q, 'resets7_rel_sec', 'resets7')):18} {state}")
         else:
-            print(f"{mark:3} {email:38} {'-':14} {'':18} {'-':14} {'':18} {_unavail_label(q, cfg)}")
+            state = s(q["snap_state"], cfg) if q.get("snap_state") else _unavail_label(q, cfg)
+            print(f"{mark:3} {email:38} {'-':14} {'':18} {'-':14} {'':18} {state}")
     if cands:
         print(s("best_line", cfg).format(
-            email=account_email(cands[0]['id'], cands[0].get('name','')),
+            email=cands[0].get('email') or account_email(cands[0]['id'], cands[0].get('name','')),
             five=cands[0]['five'], seven=cands[0]['seven'] if cands[0].get('seven') is not None else 0))
     else:
         print(s("best_none", cfg))
@@ -2634,7 +2698,9 @@ def run_tui():
         _snap_fresh = bool(_snap and time.time() < _snap[3])
         if _snap_fresh:
             results, cands = _snap[1], _snap[2]
-            _SNAP_META.update({"saved_at": _snap[0], "valid_until": _snap[3], "from_cache": True})
+            _SNAP_META.update({"saved_at": _snap[0], "valid_until": _snap[3], "from_cache": True,
+                               "queried_at_max": _snap[4].get("queried_at_max", 0),
+                               "cfg_snapshot": _snap[4].get("cfg_snapshot")})
         else:
             results = [{"id": pid, "name": name, "ok": False, "five": None, "seven": None,
                         "resets5": None, "resets7": None, "current": pid == cur0, "_loading": True}
@@ -2704,6 +2770,10 @@ def run_tui():
         def account_state(q, cfg_now, cand_ids, cur):
             if q.get("_loading"):
                 return s("st_loading", cfg_now), pair(3)
+            _sk = q.get("snap_state")
+            if _sk:
+                _pairn = 1 if _sk in ("st_usable", "st_pinned") else (3 if _sk in ("st_current", "st_disabled") else 2)
+                return s(_sk, cfg_now), pair(_pairn)
             acfg = account_cfg_for(q, cfg_now)
             if not q.get("ok"):
                 return _unavail_label(q, cfg_now), pair(2)
@@ -2723,14 +2793,15 @@ def run_tui():
             h, w = stdscr.getmaxyx()
             stdscr.erase()
             cand_ids = {c["id"] for c in cands}
-            cur = current_provider_id()
-            cur_email = ""
-            for q in results:
-                if q["id"] == cur:
-                    cur_email = account_email(q["id"], q.get("name", ""))
+            _cur_q = next((qq for qq in results if qq.get("current")), None)
+            if _cur_q is None:
+                cur = current_provider_id()
+                cur_email = account_email(cur, "") if cur else ""
+            else:
+                cur = _cur_q["id"]
+                cur_email = _cur_q.get("email") or account_email(cur, _cur_q.get("name", ""))
             _qt = [q["queried_at"] for q in results if q.get("queried_at")]
             _qwhen = time.strftime("%H:%M:%S", time.localtime(max(_qt))) if _qt else "--:--:--"
-            _ref = _SNAP_META.get("saved_at") if _SNAP_META.get("from_cache") else None
             _title = s("tui_title", cfg).format(ver=VERSION, cur=cur_email or cur or "?") + f" · {_qwhen}"
             if _SNAP_META.get("from_cache") and _SNAP_META.get("valid_until"):
                 _title += " · " + s("snap_valid", cfg).format(
@@ -2776,7 +2847,7 @@ def run_tui():
                     en = acfg.get("enabled", True)
                     prio = acfg.get("priority", 0)
                     state, sattr = account_state(q, cfg, cand_ids, cur)
-                    email = account_email(q["id"], q.get("name", ""))
+                    email = q.get("email") or account_email(q["id"], q.get("name", ""))
                     if not q.get("ok") and not q.get("_loading"):
                         marker = "✕"
                     elif q["id"] == cur:
@@ -2788,7 +2859,7 @@ def run_tui():
                     left = f"{cursor}{marker} {pad_disp(trunc_disp(email, 30), 30)}"
                     mid = f"{pad_disp(state, 14)} p{prio:<2}"
                     if q.get("ok"):
-                        five_s = f"5h {bar(q['five'])} {q['five']:3.0f}% {short_reset(q.get('resets5'), cfg, ref_ts=_ref)}"
+                        five_s = f"5h {bar(q['five'])} {q['five']:3.0f}% {short_reset(q.get('resets5'), cfg, rel_sec=_q_rel_sec(q, 'resets5_rel_sec', 'resets5'))}"
                         line = f"{left} {mid} {five_s}"
                         if wide and q.get("seven") is not None:
                             line += f"  7d {bar(q['seven'])} {q['seven']:3.0f}% {short_reset(q.get('resets7'), cfg, date_only=True)}"
