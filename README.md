@@ -62,7 +62,11 @@ supporting feature so you can see why a switch happened (and to whom).
   Switch uses (no device-code login; Team workspaces supported), validates
   identity, and atomically updates the CC Switch OAuth store with backup/CAS
   checks while temporarily restarting the CC Switch GUI. A clipboard mode
-  consumes the authorize link copied by CC Switch GUI.
+  consumes the authorize link copied by CC Switch GUI. `--add
+  email---password---2FA` creates the Moltskin profile, performs the
+  ChatGPT login (pause for manual SMS/email/CAPTCHA verification), and adds
+  the account + official card to CC Switch; the TUI exposes both Re-login
+  expired and Add account actions.
 - **Single-source quota and token safety** — quotas come only from
   `cc-switch provider quota`; live scans are serialized with a cross-process
   `quota.lock`, repeated trigger scans reuse the last live scan for
@@ -319,10 +323,12 @@ Environment variables: `CC_SWITCH_DB`, `CODEX_STATE_DB`,
 ## TUI
 
 `codex-auto-switch tui` opens a full-screen curses UI (requires an
-interactive terminal): every official account with 5h/7d utilization and
-reset times on top, policy settings below. The UI is bilingual (中文/English
-via the `language` config or the Language row in the TUI; default follows
-your locale). Keys:
+interactive terminal): official accounts on top, then **Actions**, **Info**
+and **Settings** sections. The body scrolls automatically to keep the selected
+account/setting visible; the bottom tip/message/footer lines stay fixed and
+never overwrite the last setting. The UI is bilingual (中文/English via the
+`language` config or the Language row in the TUI; default follows your
+locale). Keys:
 
 | Key | Action |
 |---|---|
@@ -348,7 +354,10 @@ changes write the config file immediately (the watcher hot-reloads it); a
 manual switch from the TUI goes through `cc-switch provider switch` plus the
 configured daemon restart. The **Re-login expired** action runs
 `codex-auto-switch-relogin --auto --all` in a background thread, so the UI
-stays responsive and reports the completion/failure summary at the bottom. The **Add account** action opens a masked input line for `email---password---2FA`, runs `--add` in the background, and resumes automatically after any manual browser verification.
+stays responsive and reports the completion/failure summary at the bottom.
+The **Add account** action opens a masked input line for
+`email---password---2FA`, runs `--add` in the background, and resumes
+automatically after any manual browser verification.
 
 ### One-command add a new account
 
@@ -422,12 +431,16 @@ profile per account email.
 - Designed for CC Switch **direct** mode. Routing/aggregation mode changes
   how requests are served and is untested with this watcher.
 - Quota queries have a single source: `cc-switch provider quota --json`.
-  This tool never exchanges refresh tokens, calls `backend-api/wham/usage`
-  itself, or writes the CC Switch OAuth store — CC Switch owns token
-  rotation, locking, and persistence. A card missing `meta.providerType`
-  uses the unavailable path and needs its card metadata fixed in CC Switch
-  (it is not worked around here). If the refresh token is expired, the
-  account shows unavailable until re-login in CC Switch.
+  The watcher/status path never exchanges refresh tokens, calls
+  `backend-api/wham/usage` itself, or writes the CC Switch OAuth store —
+  CC Switch owns token rotation, locking, and persistence there. The
+  explicit `relogin-moltskin.py --auto/--add` helper is the sole exception:
+  it atomically updates the OAuth store under `quota.lock` +
+  `state-mutation.lock` with a backup and restarts the GUI. A card missing
+  `meta.providerType` still uses the unavailable path in the watcher, but
+  `--add` repairs `providerType=codex_oauth` on the newly auto-created card.
+  If the refresh token is expired, the account shows unavailable until
+  re-login.
 - Every `cc-switch provider quota` invocation may exchange and rotate the
   account's refresh token. Overlapping or frequent queries can therefore
   trip OpenAI's refresh-token reuse detection and invalidate logins.

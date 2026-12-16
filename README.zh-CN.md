@@ -46,7 +46,9 @@
   浏览器配置，走与 CC Switch 相同的浏览器 OAuth 流程（不使用设备码，支持 Team
   工作区），校验身份后带备份/CAS 原子更新 CC Switch OAuth 存储，并临时重启 CC
   Switch GUI 避免旧内存 token 覆盖新登录。也支持剪贴板模式，消费 CC Switch GUI
-  复制的登录链接。
+  复制的登录链接。`--add 邮箱---密码---2FA密钥` 一键创建 Moltskin 配置、完成 ChatGPT
+  登录（手机/邮箱/人机验证会在可见窗口等待人工完成）并把账号与官方卡加入 CC Switch；
+  TUI 操作区同时提供「重登录失效账号」和「新增账号」。
 - **同源额度与 token 安全** — 额度只来自 `cc-switch provider quota`；实时查询用
   跨进程 `quota.lock` 串行化，短时间内的重复触发在 `quota_rescan_min_sec` 内复用
   上次扫描，服务每次启动强制实时检查一次；支持 business 工作区仅返回 `30_day`
@@ -270,9 +272,10 @@ Codex 给每个新会话打上创建者账号标签，原生续聊列表只显�
 
 ## TUI
 
-`codex-auto-switch tui` 打开全屏 curses 界面（需交互终端）：上方是全部官方账号的 5h/7d
-用量与重置时间，下方是策略设置。额度数据在后台线程异步加载，界面立即渲染
-（账号行先显示"查询中…"），加载期间所有配置修改照常可用；`r` 刷新同样不冻结输入。
+`codex-auto-switch tui` 打开全屏 curses 界面（需交互终端）：上方是官方账号卡片，下面依次是
+**操作 / 信息 / 设置** 分区。主体区域支持自动纵向滚动（保持选中项完整可见），底部提示、消息与
+页脚固定显示，不会覆盖最后一个设置项。额度数据在后台线程异步加载，界面立即渲染
+（查询中的账号显示旋转加载图标），加载期间所有配置修改照常可用；`r`/`R` 查询同样不冻结输入。
 
 | 按键 | 功能 |
 |---|---|
@@ -340,11 +343,6 @@ Moltskin 配置中完成账号与工作区选择，监听 `localhost:1455` 收�
 
 ## 局限
 
-- 每次切号都会重启 app-server daemon。重启时正空闲的 TUI 会缓存旧一代 socket
-  路径，其自动重连连到仍在旧路径监听的 pid-update-loop 上而永远超时（Ctrl+R
-  也一样）。watcher 现在在每次重启后清理旧代 socket，并对显示重连失败的 pane
-  自动按 Ctrl+R，TUI 随即改走 symlink 重新发现当前 socket，草稿保留；正在忙的
-  TUI 则能自行恢复。
 - 切号后的 daemon 重启会校验（`daemon version` 必须报告 running，否则回退为
   stop + start）。清理逻辑绝不删除仍在使用的 daemon/updater socket，systemd 单元
   使用 `KillMode=process`，因此停止/重启 watcher（或按需退出）不会连带杀掉它启动的
@@ -355,11 +353,13 @@ Moltskin 配置中完成账号与工作区选择，监听 `localhost:1455` 收�
   仍有 pane 标记与额度确认路径兜底。
 - 设计面向 CC Switch **直连（direct）模式**。Routing/聚合模式的请求路径不同，与本看门狗
   的组合未经测试。
-- 额度查询只有一个来源：`cc-switch provider quota --json`。本工具绝不自行兑换 refresh
-  token、不直接请求 `backend-api/wham/usage`、也不写入 CC Switch 的 OAuth 存储——
-  token 轮换、加锁与落盘全部交给 CC Switch。缺少 `meta.providerType` 的卡会走不可用
-  路径，需要在 CC Switch 里修正卡元数据，本工具不再做直查兜底。若 refresh token 已过期，
-  该账号会显示不可用，需在 CC Switch 里重新登录。
+- 额度查询只有一个来源：`cc-switch provider quota --json`。看门狗/status 路径绝不自行兑换
+  refresh token、不直接请求 `backend-api/wham/usage`、也不写 CC Switch OAuth 存储——
+  token 轮换、加锁与落盘由 CC Switch 负责；唯一例外是显式执行的
+  `relogin-moltskin.py --auto/--add`，它在持有 `quota.lock` + `state-mutation.lock`、保留备份
+  且临时关闭/重启 GUI 的前提下原子更新 OAuth 存储（`--add` 还会补齐新卡缺失的
+  `meta.providerType=codex_oauth`）。普通看门狗遇到缺 `meta.providerType` 的卡仍走不可用
+  路径，需在 CC Switch 里修正卡元数据。若 refresh token 已过期，该账号会显示不可用，需重新登录。
 - 每次调用 `cc-switch provider quota` 都可能兑换并轮换该账号的 refresh token；并发或
   高频查询会触发 OpenAI 的 refresh token 复用检测，把整条登录链顶失效。现在实时查询
   通过 `quota.lock` 跨进程串行化，突发触发在 `quota_rescan_min_sec` 内复用上次实时扫描，
