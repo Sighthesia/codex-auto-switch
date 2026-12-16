@@ -340,6 +340,8 @@ locale). Keys:
 | `r` | query the selected account (or current account when a non-account row is selected); spinner shows on that row |
 | `R` | query all accounts (spinner on every row) |
 | `p` | pin/unpin selected account |
+| `x` | delete selected account (confirmation; removes CC Switch card + login record, Moltskin profile kept; refuses the in-use account) |
+| `PgUp`/`PgDn`/`Home`/`End`, mouse wheel | page through rows (scrollbar shown when content overflows) |
 | `←`/`→` or `h`/`l` | adjust priority (account) · cycle strategy · step quota floor (includes `off`) |
 | `S` | open cross-account sessions list (Enter resumes there, Esc back) |
 | `q` | quit |
@@ -359,7 +361,10 @@ configured daemon restart. The **Re-login expired** action runs
 stays responsive and reports the completion/failure summary at the bottom.
 The **Add account** action opens a masked input line for
 `email---password---2FA`, runs `--add` in the background, and resumes
-automatically after any manual browser verification.
+automatically after any manual browser verification. While add/re-login runs,
+the bottom message line streams the latest stage log (with elapsed time),
+and a placeholder card (email + current stage) appears at the end of the
+accounts section until the refreshed list replaces it on completion.
 
 ### One-command add a new account
 
@@ -379,6 +384,16 @@ the auto-synced official card, and repairs `meta.providerType=codex_oauth`
 when the CC Switch version omits it. `--email-profile <Moltskin profile>`
 binds a webmail profile for email-OTP autofill; `--manual-timeout` controls
 how long to wait for manual verification.
+
+Delete an existing account (the Moltskin profile is kept):
+
+```bash
+codex-auto-switch-relogin --delete 'email@example.com'
+```
+
+Backs up the OAuth store and CC Switch DB, then — under locks with the GUI
+temporarily stopped — removes the account's login record and bound official
+cards and restarts the GUI. Refuses to delete the account currently in use.
 
 ## Re-login expired accounts with Moltskin
 

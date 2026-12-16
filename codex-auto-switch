@@ -299,7 +299,7 @@ _STR = {
         "refreshing_one": "正在查询 {email}…", "refreshed_one": "已查询 {email}",
         "refreshing_all": "正在查询全部账号…", "refreshed_all": "全部账号已刷新",
         "load_failed": "额度查询失败: {err}",
-        "accounts_hint": "账号（↑↓选择 · 空格启用/停用 · p置顶 · Enter手动切换 · ←→调优先级）",
+        "accounts_hint": "账号（↑↓选择 · 空格启用/停用 · p置顶 · Enter手动切换 · ←→调优先级 · x删除）",
         "pol_auto_switch": "自动切换", "pol_auto_continue": "自动续跑",
         "pol_restart_daemon": "重启daemon", "pol_notify": "通知",
         "pol_selection": "选择策略", "pol_resume_backend": "续跑后端", "pol_five_floor": "5h剩门槛",
@@ -321,6 +321,14 @@ _STR = {
         "add_done": "新增账号完成：{summary}",
         "add_failed": "新增账号失败: {err}",
         "add_cancelled": "已取消新增账号",
+        "add_pending": "新增中",
+        "pending_hint": "新增进行中，稍后再操作",
+        "confirm_delete": "确认删除账号 {email}？将删除 CC Switch 卡片与登录记录（Moltskin 配置保留）y 确认 · n/Esc 取消",
+        "delete_running": "正在删除账号 {email}…",
+        "delete_done": "已删除账号：{summary}",
+        "delete_failed": "删除账号失败: {err}",
+        "delete_cancelled": "已取消删除",
+        "delete_current": "该账号正在使用中，请先切换到其他账号再删除",
         "check_now": "按 Enter 检查", "running": "运行中", "stopped": "已停止",
         "scheme_ondemand": "按需(timer)", "scheme_always": "常驻(service)", "scheme_manual": "手动",
         "lang_auto": "auto(自动)",
@@ -328,7 +336,7 @@ _STR = {
         "executing": "执行中：切换到 {email} …",
         "switched": "已切换到 {email}", "switch_failed": "切换失败 rc={rc}",
         "switch_cancelled": "已取消切换",
-        "footer_help": "↑↓ 选择 · 空格 开关/启用 · Enter 编辑/切换 · p 置顶 · ←→ 调节 · S 会话 · r 查询选中 · R 全部查询 · q 退出",
+        "footer_help": "↑↓ 选择 · PgUp/PgDn 翻页 · 空格 开关/启用 · Enter 编辑/切换 · p 置顶 · x 删除账号 · ←→ 调节 · S 会话 · r 查询选中 · R 全部查询 · q 退出",
         "saved": "{label} 已保存", "edit_cancelled": "已取消编辑", "updated": "{label} 已更新",
         "enabled_done": "{email} 已启用", "disabled_done": "{email} 已停用",
         "pin_updated": "置顶已更新",
@@ -381,7 +389,7 @@ _STR = {
         "refreshing_one": "Querying {email}…", "refreshed_one": "Queried {email}",
         "refreshing_all": "Querying all accounts…", "refreshed_all": "All accounts refreshed",
         "load_failed": "Quota load failed: {err}",
-        "accounts_hint": "Accounts (↑↓ select · Space enable/disable · p pin · Enter switch manually · ←→ priority)",
+        "accounts_hint": "Accounts (↑↓ select · Space enable/disable · p pin · Enter switch manually · ←→ priority · x delete)",
         "pol_auto_switch": "Auto-switch", "pol_auto_continue": "Auto-continue",
         "pol_restart_daemon": "Restart daemon", "pol_notify": "Notify",
         "pol_selection": "Selection", "pol_resume_backend": "Resume backend", "pol_five_floor": "5h floor",
@@ -403,6 +411,14 @@ _STR = {
         "add_done": "Account added: {summary}",
         "add_failed": "Add account failed: {err}",
         "add_cancelled": "Add account cancelled",
+        "add_pending": "Adding",
+        "pending_hint": "Add in progress — please wait",
+        "confirm_delete": "Delete account {email}? Removes CC Switch card and login record (Moltskin profile kept). y confirm · n/Esc cancel",
+        "delete_running": "Deleting account {email}…",
+        "delete_done": "Deleted account: {summary}",
+        "delete_failed": "Delete account failed: {err}",
+        "delete_cancelled": "Delete cancelled",
+        "delete_current": "Account in use — switch to another account first",
         "check_now": "Press Enter to check", "running": "Running", "stopped": "Stopped",
         "scheme_ondemand": "On-demand (timer)", "scheme_always": "Always-on (service)", "scheme_manual": "Manual",
         "lang_auto": "auto",
@@ -410,7 +426,7 @@ _STR = {
         "executing": "Switching to {email}…",
         "switched": "Switched to {email}", "switch_failed": "Switch failed rc={rc}",
         "switch_cancelled": "Switch cancelled",
-        "footer_help": "↑↓ select · Space toggle · Enter edit/switch · p pin · ←→ adjust · S sessions · r query selected · R query all · q quit",
+        "footer_help": "↑↓ select · PgUp/PgDn page · Space toggle · Enter edit/switch · p pin · x delete account · ←→ adjust · S sessions · r query selected · R query all · q quit",
         "saved": "{label} saved", "edit_cancelled": "Edit cancelled", "updated": "{label} updated",
         "enabled_done": "{email} enabled", "disabled_done": "{email} disabled",
         "pin_updated": "Pin updated",
@@ -3176,16 +3192,81 @@ def _relogin_script_path():
             continue
     return None
 
+def _run_streaming(holder, argv, input_text=None, timeout=1800):
+    """Run a helper subprocess streaming stdout lines into holder["lines"].
+
+    holder["stage"] always holds the latest non-empty line so the TUI can
+    show live progress instead of waiting for process exit.
+    """
+    import queue as _queue
+    import threading as _th
+    holder["lines"] = []
+    holder["stage"] = ""
+    holder["started_at"] = time.time()
+    try:
+        p = subprocess.Popen(argv, stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+    except Exception as e:  # noqa: BLE001
+        holder["rc"] = -1
+        holder["lines"] = [str(e)]
+        holder["stage"] = str(e)
+        return -1
+    if input_text is not None:
+        def _writer():
+            try:
+                p.stdin.write(input_text)
+                p.stdin.close()
+            except Exception:
+                pass
+        _th.Thread(target=_writer, daemon=True).start()
+    q = _queue.Queue()
+    def _reader():
+        try:
+            for line in p.stdout:
+                q.put(line)
+        except Exception:
+            pass
+        finally:
+            q.put(None)
+    _th.Thread(target=_reader, daemon=True).start()
+    deadline = time.time() + timeout
+    while True:
+        if time.time() > deadline:
+            try:
+                p.kill()
+            except Exception:
+                pass
+            break
+        try:
+            line = q.get(timeout=0.25)
+        except _queue.Empty:
+            continue
+        if line is None:
+            break
+        s = line.strip()
+        if s:
+            holder["lines"].append(s)
+            del holder["lines"][:-80]
+            holder["stage"] = s
+    try:
+        p.wait(timeout=10)
+    except Exception:
+        try:
+            p.kill()
+        except Exception:
+            pass
+    holder["rc"] = p.returncode if p.returncode is not None else -1
+    return holder["rc"]
+
 def _relogin_worker(holder, script):
     try:
-        r = subprocess.run([sys.executable, str(script), "--auto", "--all"],
-                           capture_output=True, text=True, timeout=1800)
-        out = [ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip()]
-        text = r.stdout or ""
-        last = out[-1] if out else ((r.stderr or "").strip()[-200:] or f"rc={r.returncode}")
+        rc = _run_streaming(holder, [sys.executable, str(script), "--auto", "--all"])
+        out = holder.get("lines") or []
+        text = "\n".join(out)
+        last = out[-1] if out else f"rc={rc}"
         if "没有发现 token 失效账号" in text or "没有从额度快照发现" in text:
             holder["result"] = ("none", "")
-        elif r.returncode == 0:
+        elif rc == 0:
             holder["result"] = ("ok", last)
         else:
             fails = [ln for ln in out if ("登录失败" in ln or ln.startswith("✗") or ln.startswith("错误:"))]
@@ -3202,17 +3283,32 @@ def _single_quota_worker(holder, provider_id):
 
 def _add_account_worker(holder, script, credential):
     try:
-        r = subprocess.run([sys.executable, str(script), "--add", "-"],
-                           input=str(credential).strip() + "\n",
-                           capture_output=True, text=True, timeout=1800)
-        out = [ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip()]
-        if r.returncode == 0:
+        rc = _run_streaming(holder, [sys.executable, str(script), "--add", "-"],
+                            input_text=str(credential).strip() + "\n")
+        out = holder.get("lines") or []
+        if rc == 0:
             good = [ln for ln in out if "✓" in ln]
             summary = (good[-1] if good else (out[-1] if out else "完成"))
             holder["result"] = ("ok", summary[-180:])
         else:
             fails = [ln for ln in out if ln.startswith("错误:") or "失败" in ln or "需要人工" in ln]
-            msg = (fails[-1] if fails else (out[-1] if out else ((r.stderr or "").strip()[-180:] or f"rc={r.returncode}")))
+            msg = (fails[-1] if fails else (out[-1] if out else f"rc={rc}"))
+            holder["result"] = ("err", msg[-200:])
+    except Exception as e:  # noqa: BLE001
+        holder["result"] = ("err", str(e)[:180])
+
+def _delete_account_worker(holder, script, selector):
+    try:
+        rc = _run_streaming(holder, [sys.executable, str(script), "--delete", str(selector)],
+                            timeout=300)
+        out = holder.get("lines") or []
+        if rc == 0:
+            good = [ln for ln in out if "✓" in ln]
+            summary = (good[-1] if good else (out[-1] if out else "完成"))
+            holder["result"] = ("ok", summary[-180:])
+        else:
+            fails = [ln for ln in out if ln.startswith("错误:") or "失败" in ln]
+            msg = (fails[-1] if fails else (out[-1] if out else f"rc={rc}"))
             holder["result"] = ("err", msg[-200:])
     except Exception as e:  # noqa: BLE001
         holder["result"] = ("err", str(e)[:180])
@@ -3228,6 +3324,10 @@ def run_tui():
     def _main(stdscr):
         try:
             curses.curs_set(0)
+        except Exception:
+            pass
+        try:
+            curses.mousemask(curses.ALL_MOUSE_EVENTS)
         except Exception:
             pass
         try:
@@ -3327,6 +3427,8 @@ def run_tui():
         scroll = 0
         message = s("loaded" if _snap_fresh else "loading_hint", cfg)
         pending = None  # account dict awaiting switch confirmation
+        pending_del = None  # account dict awaiting delete confirmation
+        after_load_msg = None  # shown instead of the generic refresh message
         overlay = False
         sess_rows = []
         sess_sel = 0
@@ -3335,6 +3437,7 @@ def run_tui():
         update_worker = {"thread": None, "result": None}
         relogin_worker = {"thread": None, "result": None}
         add_worker = {"thread": None, "result": None}
+        delete_worker = {"thread": None, "result": None}
 
         def refresh_sys_state():
             sys_state["autostart"] = autostart_state()
@@ -3342,6 +3445,12 @@ def run_tui():
 
         def build_rows():
             rows = [{"kind": "account", "q": q} for q in results]
+            if add_worker["thread"] is not None and add_worker.get("email"):
+                _em = add_worker["email"]
+                rows.append({"kind": "account", "q": {
+                    "id": "__pending_add__", "name": _em, "email": _em, "ok": False,
+                    "_pending": True, "five": None, "seven": None, "plan": "",
+                    "login_at": None, "providers": None, "queried_at": None}})
             rows.append({"kind": "section", "key": "sec_actions"})
             rows.append({"kind": "action", "key": "check_update", "label": s("row_check_update", cfg),
                          "value": sys_state["check"] or s("check_now", cfg)})
@@ -3371,6 +3480,8 @@ def run_tui():
             return rows
 
         def account_state(q, cfg_now, cand_ids, cur):
+            if q.get("_pending"):
+                return (add_worker.get("stage") or s("add_running", cfg_now)), pair(3)
             if q.get("_loading"):
                 return s("st_loading", cfg_now), pair(3)
             _sk = q.get("snap_state")
@@ -3490,7 +3601,7 @@ def run_tui():
                     prio = acfg.get("priority", 0)
                     state, sattr = account_state(q, cfg, cand_ids, cur)
                     email = q.get("email") or account_email(q["id"], q.get("name", ""))
-                    loading = q["id"] in loading_ids or bool(q.get("_loading"))
+                    loading = q["id"] in loading_ids or bool(q.get("_loading")) or bool(q.get("_pending"))
                     spin = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[int(time.time() * 8) % 10] if loading else ""
                     initial = spin if loading else ((email[:1] or "?").upper())
                     avatar = f"({initial})"
@@ -3517,7 +3628,12 @@ def run_tui():
                             safe(ry, cx, txt, a)
                             cx += _disp_width(txt)
 
-                    if loading:
+                    if q.get("_pending"):
+                        _elapsed = time.time() - (add_worker.get("started_at") or time.time())
+                        _stage = (add_worker.get("stage") or s("add_running", cfg))[:52]
+                        right1 = [(spin + " " + _stage, pair(3))]
+                        right2 = [(f"{int(_elapsed // 60)}:{int(_elapsed % 60):02d} · {s('add_pending', cfg)}", pair(3))]
+                    elif loading:
                         right1 = [(spin + " " + s("st_loading", cfg), pair(3))]
                         right2 = [(f"{spin} {s('loading_hint', cfg)}", pair(3))]
                     elif not q.get("ok"):
@@ -3553,11 +3669,12 @@ def run_tui():
                         right1.append(("  " + age, pair(3)))
                     draw_acct_line(y, left1, right1)
                     draw_acct_line(y + 1, left2, right2)
+                    _state_txt = state if q.get("_pending") else f"{state} p{prio}"
                     if si == sel:
-                        safe(y + 2, 0, left3 + "  " + f"{state} p{prio}", attr)
+                        safe(y + 2, 0, left3 + "  " + _state_txt, attr)
                     else:
                         safe(y + 2, 0, left3)
-                        safe(y + 2, _disp_width(left3) + 2, f"{state} p{prio}", sattr)
+                        safe(y + 2, _disp_width(left3) + 2, _state_txt, sattr)
                     y += 2  # account occupies three lines (plus loop increment)
 
                 elif row["kind"] == "enum":
@@ -3574,9 +3691,19 @@ def run_tui():
                 y += 1
                 i += 1
             clip_bounds[0] = None
+            if total_h > view_h and w > 4:
+                _track_h = max(1, body_limit - body_top)
+                _thumb_len = max(1, int(round(_track_h * view_h / total_h)))
+                _max_off = max(1, total_h - view_h)
+                _thumb_start = body_top + int(round(scroll * (_track_h - _thumb_len) / _max_off))
+                for _ry in range(body_top, body_limit):
+                    _in_thumb = _thumb_start <= _ry < _thumb_start + _thumb_len
+                    safe(_ry, w - 1, "█" if _in_thumb else "│", pair(4) if _in_thumb else pair(3))
             if not cfg.get("merge_sessions_on_switch"):
                 safe(h - 3, 0, s("tip_merge_off", cfg), pair(3))
-            if pending is not None:
+            if pending_del is not None:
+                safe(h - 2, 0, s("confirm_delete", cfg).format(email=account_email(pending_del['id'], pending_del.get('name',''))), pair(3))
+            elif pending is not None:
                 safe(h - 2, 0, s("confirm_switch", cfg).format(email=account_email(pending['id'], pending.get('name',''))), pair(3))
             elif message:
                 safe(h - 2, 0, message)
@@ -3702,8 +3829,29 @@ def run_tui():
                 cfg_now = load_config()
                 if status == "ok":
                     message = s("add_done", cfg_now).format(summary=detail)
+                    after_load_msg = message
+                    start_load(initial=False, force=True)
                 else:
                     message = s("add_failed", cfg_now).format(err=detail)
+            if delete_worker["thread"] is not None and not delete_worker["thread"].is_alive():
+                delete_worker["thread"].join()
+                delete_worker["thread"] = None
+                status, detail = delete_worker["result"] or ("err", "")
+                cfg_now = load_config()
+                if status == "ok":
+                    message = s("delete_done", cfg_now).format(summary=detail)
+                    after_load_msg = message
+                    start_load(initial=False, force=True)
+                else:
+                    message = s("delete_failed", cfg_now).format(err=detail)
+            for _w, _fallback in ((add_worker, "add_running"), (relogin_worker, "relogin_running"),
+                                  (delete_worker, "delete_running")):
+                if _w["thread"] is not None:
+                    _stage = _w.get("stage") or s(_fallback, load_config())
+                    _el = time.time() - (_w.get("started_at") or time.time())
+                    _spin = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[int(time.time() * 8) % 10]
+                    message = f"{_spin} {_stage} ({int(_el // 60)}:{int(_el % 60):02d})"
+                    break
             if update_worker["thread"] is not None and not update_worker["thread"].is_alive():
                 update_worker["thread"].join()
                 update_worker["thread"] = None
@@ -3751,7 +3899,10 @@ def run_tui():
                         q.pop("_loading", None)
                 elif worker["results"] is not None:
                     results, cands = worker["results"], worker["cands"]
-                    if worker["initial"]:
+                    if after_load_msg:
+                        message = after_load_msg
+                        after_load_msg = None
+                    elif worker["initial"]:
                         message = s("loaded", load_config())
                     elif worker["full"]:
                         message = s("refreshed_all", load_config())
@@ -3772,6 +3923,21 @@ def run_tui():
                         sess_sel = min(len(sess_rows) - 1, sess_sel + 1)
                 elif ch in (curses.KEY_UP, ord("k")):
                     sess_sel = max(0, sess_sel - 1)
+                elif ch == curses.KEY_NPAGE and sess_rows:
+                    _hh, _ww = stdscr.getmaxyx()
+                    sess_sel = min(len(sess_rows) - 1, sess_sel + max(1, _hh - 6))
+                elif ch == curses.KEY_PPAGE and sess_rows:
+                    _hh, _ww = stdscr.getmaxyx()
+                    sess_sel = max(0, sess_sel - max(1, _hh - 6))
+                elif ch == curses.KEY_MOUSE and sess_rows:
+                    try:
+                        _mid, _mx, _my, _mz, _mb = curses.getmouse()
+                    except Exception:
+                        _mb = 0
+                    if _mb & curses.BUTTON4_PRESSED:
+                        sess_sel = max(0, sess_sel - 3)
+                    elif _mb & curses.BUTTON5_PRESSED:
+                        sess_sel = min(len(sess_rows) - 1, sess_sel + 3)
                 elif ch in (curses.KEY_ENTER, 10, 13) and sess_rows:
                     return ("resume", sess_rows[sess_sel]["id"])
                 continue
@@ -3781,6 +3947,40 @@ def run_tui():
             draw()
             ch = stdscr.getch()
             if ch == -1:  # getch timeout: redraw (also keeps pending confirm alive)
+                continue
+            if ch == curses.KEY_MOUSE:
+                if pending is None and pending_del is None and selectable:
+                    try:
+                        _mid, _mx, _my, _mz, _mb = curses.getmouse()
+                    except Exception:
+                        _mb = 0
+                    if _mb & curses.BUTTON4_PRESSED:
+                        sel = max(0, sel - 3)
+                    elif _mb & curses.BUTTON5_PRESSED:
+                        sel = min(len(selectable) - 1, sel + 3)
+                continue
+            if pending_del is not None:
+                if ch in (ord("y"), ord("Y")):
+                    q = pending_del
+                    pending_del = None
+                    _email = account_email(q['id'], q.get('name', ''))
+                    script = _relogin_script_path()
+                    if script is None:
+                        message = s("relogin_missing", load_config())
+                    elif delete_worker["thread"] is not None:
+                        message = s("delete_running", load_config()).format(email=_email)
+                    else:
+                        import threading as _th
+                        delete_worker["result"] = None
+                        delete_worker["email"] = _email
+                        t = _th.Thread(target=_delete_account_worker,
+                                       args=(delete_worker, script, _email), daemon=True)
+                        delete_worker["thread"] = t
+                        t.start()
+                        message = s("delete_running", load_config()).format(email=_email)
+                else:
+                    pending_del = None
+                    message = s("delete_cancelled", load_config())
                 continue
             if pending is not None:
                 if ch in (ord("y"), ord("Y")):
@@ -3809,6 +4009,20 @@ def run_tui():
             if ch in (curses.KEY_UP, ord("k")):
                 sel = max(0, sel - 1)
                 continue
+            if ch == curses.KEY_NPAGE:
+                _hh, _ww = stdscr.getmaxyx()
+                sel = min(len(selectable) - 1, sel + max(1, (_hh - 6) // 2))
+                continue
+            if ch == curses.KEY_PPAGE:
+                _hh, _ww = stdscr.getmaxyx()
+                sel = max(0, sel - max(1, (_hh - 6) // 2))
+                continue
+            if ch == curses.KEY_HOME:
+                sel = 0
+                continue
+            if ch == curses.KEY_END:
+                sel = len(selectable) - 1
+                continue
             if ch == ord("r"):
                 refresh_sys_state()
                 row_sel = selectable[sel] if selectable else None
@@ -3818,6 +4032,9 @@ def run_tui():
                 else:
                     pid = current_provider_id()
                     qref = next((qq for qq in results if qq.get("id") == pid), None)
+                if qref and qref.get("_pending"):
+                    message = s("pending_hint", cfg)
+                    continue
                 if not pid:
                     continue
                 if worker["thread"] is not None or pid in single_jobs or pid in loading_ids:
@@ -3851,7 +4068,19 @@ def run_tui():
             if row["kind"] == "account":
                 q = row["q"]
                 acfg = account_cfg_for(q, cfg)
-                if ch in (32, ord("e")):  # space / e: toggle enabled
+                if q.get("_pending"):
+                    if ch in (32, ord("e"), ord("p"), ord("x"), curses.KEY_ENTER, 10, 13,
+                              curses.KEY_LEFT, ord("h"), curses.KEY_RIGHT, ord("l")):
+                        message = s("pending_hint", cfg)
+                elif ch == ord("x"):
+                    if q["id"] == current_provider_id():
+                        message = s("delete_current", cfg)
+                    elif delete_worker["thread"] is not None:
+                        message = s("delete_running", cfg).format(
+                            email=account_email(q['id'], q.get('name', '')))
+                    else:
+                        pending_del = q
+                elif ch in (32, ord("e")):  # space / e: toggle enabled
                     save_account_cfg(q["id"], {"enabled": not acfg.get("enabled", True)})
                     message = s("disabled_done" if acfg.get("enabled", True) else "enabled_done", cfg).format(
                         email=account_email(q['id'], q.get('name','')))
@@ -3959,10 +4188,15 @@ def run_tui():
                         else:
                             import threading as _th
                             add_worker["result"] = None
+                            add_worker["lines"] = []
+                            add_worker["stage"] = ""
+                            add_worker["email"] = (cred.strip().split("---")[0].strip()
+                                                   or account_email("", ""))
                             t = _th.Thread(target=_add_account_worker,
                                            args=(add_worker, script, cred.strip()), daemon=True)
                             add_worker["thread"] = t
                             t.start()
+                            sel = len(results)  # jump to the pending placeholder row
                             message = s("add_running", cfg)
             draw()
 

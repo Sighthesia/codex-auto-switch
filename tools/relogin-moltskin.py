@@ -1206,6 +1206,114 @@ def commit_new_account(args, email, tokens):
     return new_id, ws, plan
 
 
+def _provider_cards_for_account(cc_db, account_id):
+    """Official provider cards bound to an OAuth account (read-only)."""
+    out = []
+    try:
+        con = sqlite3.connect(f"file:{cc_db}?mode=ro", uri=True)
+        try:
+            rows = con.execute(
+                "SELECT id, name, is_current, meta FROM providers "
+                "WHERE app_type='codex' AND category='official'").fetchall()
+        finally:
+            con.close()
+    except Exception:
+        return out
+    for cid, name, is_current, meta_raw in rows:
+        try:
+            meta = json.loads(meta_raw or "{}")
+        except Exception:
+            continue
+        if (meta.get("authBinding") or {}).get("accountId") == account_id:
+            out.append((cid, name, bool(is_current)))
+    return out
+
+
+def delete_account_flow(args, selector):
+    """Delete one CC Switch OAuth account + its official provider cards.
+
+    Explicit, user-confirmed only (TUI `x` key). Same safety pattern as
+    commit_new_account: stop GUI, quota+state locks, backups, atomic store
+    write, then restart GUI. The Moltskin browser profile is kept.
+    """
+    oauth_path = Path(args.oauth_store)
+    cc_db = Path(args.cc_db)
+    aid, meta, _ = find_account(oauth_path, selector)
+    email = (meta.get("email") or "").strip()
+    log(f"== 删除账号 {email} ==")
+    is_real = oauth_path.resolve() == DEFAULT_OAUTH.resolve()
+    cards = _provider_cards_for_account(cc_db, aid) if is_real or cc_db.exists() else []
+    if any(is_current for _cid, _name, is_current in cards):
+        raise ReloginError("该账号的官方卡片正在使用中，请先切换到其他账号后再删除")
+    log(f"  OAuth 账号 {aid[:8]}，绑定官方卡片 {len(cards)} 张")
+    gui_was = _stop_gui_for_write() if is_real else False
+    quota_lock = (Path.home() / ".local/state/codex-auto-switch/quota.lock"
+                  if is_real else oauth_path.with_suffix(".quota.lock"))
+    state_lock = oauth_path.parent / "state-mutation.lock"
+    deleted_cards = 0
+    try:
+        with FileLock(quota_lock), FileLock(state_lock):
+            store = json.loads(oauth_path.read_text(encoding="utf-8"))
+            accounts = store.get("accounts") or {}
+            if aid not in accounts:
+                raise ReloginError("写入前 OAuth 存储中已不存在该账号，已取消删除")
+            if is_real and _gui_pids():
+                raise ReloginError("CC Switch GUI 未能关闭，已取消删除")
+            backup_dir = oauth_path.parent / "backups"
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            ts = time.strftime("%Y%m%d-%H%M%S")
+            backup = backup_dir / f"codex_oauth_auth.pre-delete-{ts}.json"
+            backup.write_text(oauth_path.read_text(encoding="utf-8"), encoding="utf-8")
+            try:
+                os.chmod(backup, 0o600)
+            except OSError:
+                pass
+            if cc_db.is_file():
+                db_backup = backup_dir / f"cc-switch.pre-delete-{ts}.db"
+                src = sqlite3.connect(f"file:{cc_db}?mode=ro", uri=True)
+                dst = sqlite3.connect(str(db_backup))
+                try:
+                    src.backup(dst)
+                finally:
+                    dst.close(); src.close()
+            del accounts[aid]
+            if store.get("default_account_id") == aid:
+                remaining = list(accounts)
+                if remaining:
+                    store["default_account_id"] = remaining[0]
+                else:
+                    store.pop("default_account_id", None)
+            store["accounts"] = accounts
+            tmp = oauth_path.with_suffix(".json.delete.tmp")
+            tmp.write_text(json.dumps(store, ensure_ascii=False, indent=2), encoding="utf-8")
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp, oauth_path)
+            # Delete bound official cards (and their endpoints/health rows).
+            if cc_db.is_file() and cards:
+                con = sqlite3.connect(str(cc_db), timeout=15)
+                try:
+                    for cid, _name, _cur in cards:
+                        con.execute(
+                            "DELETE FROM provider_endpoints WHERE provider_id=? AND app_type='codex'", (cid,))
+                        con.execute(
+                            "DELETE FROM provider_health WHERE provider_id=? AND app_type='codex'", (cid,))
+                        deleted_cards += con.execute(
+                            "DELETE FROM providers WHERE id=? AND app_type='codex'", (cid,)).rowcount
+                    con.commit()
+                finally:
+                    con.close()
+    finally:
+        if is_real and (gui_was or _gui_pids()):
+            _start_gui()
+    if aid in load_oauth_store(oauth_path):
+        raise ReloginError("删除后校验失败：OAuth 存储中仍有该账号")
+    log(f"  ✓ 已删除账号 {email}（官方卡片 {deleted_cards} 张；Moltskin 配置保留）")
+    return aid
+
+
 def add_account_flow(args, raw):
     parts = str(raw or "").strip().split("---")
     if len(parts) != 3:
@@ -1338,6 +1446,8 @@ def main(argv=None):
     ap.add_argument("--no-restart-gui", action="store_true", help="--auto 写入时若 CC Switch GUI 在运行则拒绝写入（不临时关闭/重启 GUI）")
     ap.add_argument("--add", nargs="?", const="-", metavar="EMAIL---PASSWORD---TOTP",
                     help="一键创建 Moltskin 配置并登录新增账号；格式 email---password---2FA密钥；省略值或写 - 从 stdin 读取")
+    ap.add_argument("--delete", metavar="EMAIL_OR_ACCOUNT_ID",
+                    help="删除该 CC Switch OAuth 账号及其绑定官方卡片（需备份+临时重启 GUI；Moltskin 配置保留；当前在用账号拒绝删除）")
     ap.add_argument("--email-profile", help="Moltskin 接码邮箱配置 id/名称（自动填充邮箱验证码）")
     ap.add_argument("--manual-timeout", type=int, default=600, help="—add 遇到手机/邮箱/人机验证时等待人工完成的秒数")
     ap.add_argument("--timeout", type=int, default=180, help="等待剪贴板登录链接的秒数")
@@ -1355,6 +1465,10 @@ def main(argv=None):
         if raw in ("", "-"):
             raw = sys.stdin.readline()
         add_account_flow(args, raw)
+        return 0
+
+    if args.delete is not None:
+        delete_account_flow(args, args.delete)
         return 0
 
     if args.list or (not args.account and not args.all):

@@ -297,7 +297,7 @@ Codex 给每个新会话打上创建者账号标签，原生续聊列表只显�
 查询中的账号行显示旋转加载图标，`r` 只查询选中账号，`R` 查询全部账号，都不冻结输入。
 所有修改即时写入配置文件（看门狗热加载）；TUI 内的手动切换走 `cc-switch provider switch`
 加配置的 daemon 重启。「重登录失效账号」动作会在后台线程执行
-`codex-auto-switch-relogin --auto --all`，界面保持响应，完成后在底部显示成功/失败摘要。「新增账号」动作弹出掩码输入行，粘贴 `邮箱---密码---2FA密钥` 后后台执行 `--add`，遇到人工验证时在浏览器窗口完成后自动继续。
+`codex-auto-switch-relogin --auto --all`，界面保持响应，完成后在底部显示成功/失败摘要。「新增账号」动作弹出掩码输入行，粘贴 `邮箱---密码---2FA密钥` 后后台执行 `--add`，遇到人工验证时在浏览器窗口完成后自动继续。新增/重登录在底部消息行流式显示最新阶段日志与已耗时，新增期间账号区末尾还有一张占位卡（邮箱+当前阶段），完成后列表自动刷新出新卡。`PgUp`/`PgDn`/`Home`/`End` 与鼠标滚轮可翻页移动选择，内容超出视高时右侧显示滚动条。账号行按 `x` 删除账号（需确认；删除 CC Switch 卡片与 OAuth 登录记录并备份，Moltskin 配置保留，当前正在使用的账号拒绝删除）。
 界面为中英双语（见 `language` 配置）。
 
 ### 一键新增账号
@@ -314,6 +314,14 @@ codex-auto-switch-relogin --add < credentials.txt
 完成后自动继续 OAuth、备份并原子写入 CC Switch 账号存储、重启 GUI、等待自动生成官方卡，
 并在 CC Switch 4.0.54 漏写 `meta.providerType` 时自动补上 `codex_oauth`。
 `--email-profile <配置>` 可绑定接码邮箱配置自动填充邮箱验证码，`--manual-timeout` 设置人工验证等待时间。
+
+删除已有账号（Moltskin 配置保留）：
+
+```bash
+codex-auto-switch-relogin --delete 'email@example.com'
+```
+
+备份 OAuth 存储与 CC Switch 数据库后，在持锁并临时关闭 CC Switch GUI 的状态下删除该账号登录记录与绑定官方卡片，再重启 GUI；当前正在使用的账号拒绝删除。
 
 ## 用 Moltskin 自动重新登录失效账号
 
