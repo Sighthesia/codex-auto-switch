@@ -314,6 +314,13 @@ _STR = {
         "relogin_done": "重登录完成：{summary}",
         "relogin_failed": "重登录失败: {err}",
         "relogin_missing": "未找到重登录脚本 codex-auto-switch-relogin",
+        "row_add_account": "新增账号",
+        "add_hint": "按 Enter 粘贴凭据",
+        "add_prompt": "新增账号（邮箱---密码---2FA密钥）: ",
+        "add_running": "正在新增账号…（如遇人工验证请在浏览器窗口完成）",
+        "add_done": "新增账号完成：{summary}",
+        "add_failed": "新增账号失败: {err}",
+        "add_cancelled": "已取消新增账号",
         "check_now": "按 Enter 检查", "running": "运行中", "stopped": "已停止",
         "scheme_ondemand": "按需(timer)", "scheme_always": "常驻(service)", "scheme_manual": "手动",
         "lang_auto": "auto(自动)",
@@ -389,6 +396,13 @@ _STR = {
         "relogin_done": "Re-login finished: {summary}",
         "relogin_failed": "Re-login failed: {err}",
         "relogin_missing": "Re-login helper codex-auto-switch-relogin not found",
+        "row_add_account": "Add account",
+        "add_hint": "Enter credential",
+        "add_prompt": "Add account (email---password---2FA): ",
+        "add_running": "Adding account… (finish any verification in the browser)",
+        "add_done": "Account added: {summary}",
+        "add_failed": "Add account failed: {err}",
+        "add_cancelled": "Add account cancelled",
         "check_now": "Press Enter to check", "running": "Running", "stopped": "Stopped",
         "scheme_ondemand": "On-demand (timer)", "scheme_always": "Always-on (service)", "scheme_manual": "Manual",
         "lang_auto": "auto",
@@ -3105,6 +3119,24 @@ def _single_quota_worker(holder, provider_id):
     except Exception as e:  # noqa: BLE001
         holder["error"] = str(e)[:160]
 
+def _add_account_worker(holder, script, credential):
+    try:
+        r = subprocess.run([sys.executable, str(script), "--add", "-"],
+                           input=str(credential).strip() + "\n",
+                           capture_output=True, text=True, timeout=1800)
+        out = [ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip()]
+        if r.returncode == 0:
+            good = [ln for ln in out if "✓" in ln]
+            summary = (good[-1] if good else (out[-1] if out else "完成"))
+            holder["result"] = ("ok", summary[-180:])
+        else:
+            fails = [ln for ln in out if ln.startswith("错误:") or "失败" in ln or "需要人工" in ln]
+            msg = (fails[-1] if fails else (out[-1] if out else ((r.stderr or "").strip()[-180:] or f"rc={r.returncode}")))
+            holder["result"] = ("err", msg[-200:])
+    except Exception as e:  # noqa: BLE001
+        holder["result"] = ("err", str(e)[:180])
+
+
 def run_tui():
     global _QUIET_LOG
     if not sys.stdout.isatty() or not sys.stdin.isatty():
@@ -3216,6 +3248,7 @@ def run_tui():
         sys_state = {"autostart": autostart_state(), "active": service_active(), "check": None}
         update_worker = {"thread": None, "result": None}
         relogin_worker = {"thread": None, "result": None}
+        add_worker = {"thread": None, "result": None}
 
         def refresh_sys_state():
             sys_state["autostart"] = autostart_state()
@@ -3231,6 +3264,9 @@ def run_tui():
             rows.append({"kind": "action", "key": "relogin", "label": s("row_relogin", cfg),
                          "value": s("relogin_running", cfg) if relogin_worker["thread"] is not None
                          else s("relogin_hint", cfg)})
+            rows.append({"kind": "action", "key": "add_account", "label": s("row_add_account", cfg),
+                         "value": s("add_running", cfg) if add_worker["thread"] is not None
+                         else s("add_hint", cfg)})
             rows.append({"kind": "section", "key": "sec_info"})
             rows.append({"kind": "info", "key": "version", "label": s("row_version", cfg), "value": f"v{VERSION}"})
             rows.append({"kind": "autostart", "label": s("row_autostart", cfg),
@@ -3470,7 +3506,7 @@ def run_tui():
             safe(h - 1, 0, f"{sess_sel + 1}/{len(sess_rows)}" if sess_rows else "0/0")
             stdscr.refresh()
 
-        def edit_text_line(y, label, initial):
+        def edit_text_line(y, label, initial, secret=False):
             # Prefilled single-line editor: Enter confirms the current buffer
             # (never blank unless the user actually cleared it), Esc cancels.
             import unicodedata
@@ -3486,10 +3522,11 @@ def run_tui():
                 while True:
                     h, w = stdscr.getmaxyx()
                     safe(y, 0, " " * (w - 1))
-                    txt = "".join(buf)
+                    txt = ("*" * len(buf)) if secret else "".join(buf)
+                    shown_pos = ("*" * pos) if secret else "".join(buf[:pos])
                     safe(y, 0, label + txt)
                     try:
-                        stdscr.move(y, min(w - 1, dwidth(label) + dwidth(txt[:pos])))
+                        stdscr.move(y, min(w - 1, dwidth(label) + dwidth(shown_pos)))
                     except Exception:
                         pass
                     stdscr.refresh()
@@ -3516,9 +3553,11 @@ def run_tui():
                         pos = 0
                     elif ch == curses.KEY_END:
                         pos = len(buf)
-                    elif isinstance(ch, str) and len(ch) == 1 and ch.isprintable():
-                        buf.insert(pos, ch)
-                        pos += 1
+                    elif isinstance(ch, str) and ch and ch.isprintable():
+                        for cch in ch:
+                            if cch.isprintable() and cch not in "\r\n":
+                                buf.insert(pos, cch)
+                                pos += 1
             finally:
                 try:
                     stdscr.timeout(250)
@@ -3538,6 +3577,15 @@ def run_tui():
                     message = s("relogin_none", cfg_now)
                 else:
                     message = s("relogin_failed", cfg_now).format(err=detail)
+            if add_worker["thread"] is not None and not add_worker["thread"].is_alive():
+                add_worker["thread"].join()
+                add_worker["thread"] = None
+                status, detail = add_worker["result"] or ("err", "")
+                cfg_now = load_config()
+                if status == "ok":
+                    message = s("add_done", cfg_now).format(summary=detail)
+                else:
+                    message = s("add_failed", cfg_now).format(err=detail)
             if update_worker["thread"] is not None and not update_worker["thread"].is_alive():
                 update_worker["thread"].join()
                 update_worker["thread"] = None
@@ -3778,6 +3826,26 @@ def run_tui():
                         relogin_worker["thread"] = t
                         t.start()
                         message = s("relogin_running", cfg)
+            elif row["kind"] == "action" and row.get("key") == "add_account":
+                if ch in (curses.KEY_ENTER, 10, 13, 32):
+                    script = _relogin_script_path()
+                    if script is None:
+                        message = s("relogin_missing", cfg)
+                    elif add_worker["thread"] is not None:
+                        message = s("add_running", cfg)
+                    else:
+                        hh, ww = stdscr.getmaxyx()
+                        cred = edit_text_line(hh - 2, s("add_prompt", cfg), "", secret=True)
+                        if cred is None or not cred.strip():
+                            message = s("add_cancelled", cfg)
+                        else:
+                            import threading as _th
+                            add_worker["result"] = None
+                            t = _th.Thread(target=_add_account_worker,
+                                           args=(add_worker, script, cred.strip()), daemon=True)
+                            add_worker["thread"] = t
+                            t.start()
+                            message = s("add_running", cfg)
             draw()
 
     _QUIET_LOG = True  # worker-thread log lines must not corrupt the curses screen

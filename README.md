@@ -328,7 +328,7 @@ your locale). Keys:
 |---|---|
 | `↑`/`↓` or `j`/`k` | select account or setting |
 | `Space` | account: enable/disable · bool setting: toggle |
-| `Enter` | account: manual switch (with confirmation) · bool: toggle · enum/int: cycle · prompt text: edit · action rows (check updates / service / **Re-login expired**) run |
+| `Enter` | account: manual switch (with confirmation) · bool: toggle · enum/int: cycle · prompt text: edit · action rows (check updates / service / **Re-login expired** / **Add account**) run |
 | `r` | query the selected account (or current account when a non-account row is selected); spinner shows on that row |
 | `R` | query all accounts (spinner on every row) |
 | `p` | pin/unpin selected account |
@@ -348,7 +348,7 @@ changes write the config file immediately (the watcher hot-reloads it); a
 manual switch from the TUI goes through `cc-switch provider switch` plus the
 configured daemon restart. The **Re-login expired** action runs
 `codex-auto-switch-relogin --auto --all` in a background thread, so the UI
-stays responsive and reports the completion/failure summary at the bottom.
+stays responsive and reports the completion/failure summary at the bottom. The **Add account** action opens a masked input line for `email---password---2FA`, runs `--add` in the background, and resumes automatically after any manual browser verification.
 
 ### One-command add a new account
 

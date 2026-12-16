@@ -280,6 +280,7 @@ def build_lines(mod, cfg, results, cands):
     prow(s("row_check_update"), s("check_now"), dim=True)
     prow(s("row_service_toggle"), s("running"))
     prow(s("row_relogin"), s("relogin_hint"), dim=True)
+    prow(s("row_add_account"), s("add_hint"), dim=True)
     section("sec_info")
     prow(s("row_version"), f"v{mod.VERSION}", dim=True)
     prow(s("row_autostart"), s("scheme_ondemand"))
