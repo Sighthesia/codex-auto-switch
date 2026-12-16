@@ -296,6 +296,20 @@ Codex 给每个新会话打上创建者账号标签，原生续聊列表只显�
 `codex-auto-switch-relogin --auto --all`，界面保持响应，完成后在底部显示成功/失败摘要。
 界面为中英双语（见 `language` 配置）。
 
+### 一键新增账号
+
+```bash
+codex-auto-switch-relogin --add 'email@example.com---PASSWORD---BASE32TOTPSECRET'
+# 或同样格式从 stdin / 文件输入（避免密钥进入命令历史）
+codex-auto-switch-relogin --add < credentials.txt
+```
+
+脚本解析 `邮箱---密码---2FA密钥`，创建（或更新）以邮箱命名的 Moltskin 配置并加密保存凭据，
+自动完成 ChatGPT 邮箱 -> 密码 -> TOTP 登录；遇到手机/邮箱/人机验证会在可见窗口等待人工完成，
+完成后自动继续 OAuth、备份并原子写入 CC Switch 账号存储、重启 GUI、等待自动生成官方卡，
+并在 CC Switch 4.0.54 漏写 `meta.providerType` 时自动补上 `codex_oauth`。
+`--email-profile <配置>` 可绑定接码邮箱配置自动填充邮箱验证码，`--manual-timeout` 设置人工验证等待时间。
+
 ## 用 Moltskin 自动重新登录失效账号
 
 `tools/relogin-moltskin.py`（安装为 `codex-auto-switch-relogin`）用每个账号邮箱

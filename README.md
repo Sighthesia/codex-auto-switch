@@ -350,6 +350,24 @@ configured daemon restart. The **Re-login expired** action runs
 `codex-auto-switch-relogin --auto --all` in a background thread, so the UI
 stays responsive and reports the completion/failure summary at the bottom.
 
+### One-command add a new account
+
+```bash
+codex-auto-switch-relogin --add 'email@example.com---PASSWORD---BASE32TOTPSECRET'
+# or read the same three-part line from stdin (keeps secrets out of shell history)
+codex-auto-switch-relogin --add < credentials.txt
+```
+
+The script parses `email---password---2FA secret`, creates (or updates) the
+Moltskin profile named after the email with encrypted credentials, drives
+ChatGPT email -> password -> TOTP login, waits in the visible window if SMS /
+email / CAPTCHA verification is required, then runs the browser OAuth flow,
+writes a new CC Switch account entry (backup + locks + GUI restart), waits for
+the auto-synced official card, and repairs `meta.providerType=codex_oauth`
+when the CC Switch version omits it. `--email-profile <Moltskin profile>`
+binds a webmail profile for email-OTP autofill; `--manual-timeout` controls
+how long to wait for manual verification.
+
 ## Re-login expired accounts with Moltskin
 
 `tools/relogin-moltskin.py` (installed as `codex-auto-switch-relogin`)
