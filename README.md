@@ -295,7 +295,7 @@ prefix), account email, or provider name.
 | `exec_resume_window_sec` | `600` | Recency window for DB-scan detection of pane-less sessions (fresh limit events in threads updated within this window). |
 | `quota_cache_ttl_sec` | `120` | Fallback TTL for the on-disk quota snapshot used by `status`/TUI display. The snapshot actually stays valid until the next quota reset (earliest upcoming 5h/7d reset at query time); this value only applies when no future reset is known. Reopening before that boundary performs no query (and no token rotation); the watcher forces one fresh check on every service start to update this snapshot, and its WAITING recheck fires at the reset boundary instead of polling. `0` = disable snapshot (always query live). |
 | `quota_rescan_min_sec` | `60` | Reuse the last live quota scan for switch decisions within this window, collapsing repeated limit-dialog triggers into one query. `0` = every decision re-queries all cards. |
-| `notify` | `true` | Desktop notifications (waiting / recovered / paused). |
+| `notify` | `true` | Desktop notifications (6 terminal types: switched, switch failed/paused, quota exhausted, headless resume done, resume failed, resume stalled). |
 | `selection` | `"lowest_five_hour"` | Candidate ranking: `lowest_five_hour`, `lowest_weekly`, `earliest_reset`, `combined` (0.7·5h+0.3·7d), `pool_order` (per-account `priority`, lower first). |
 | `language` | `null` (auto) | UI language for `status`/TUI: `"zh"`, `"en"`, or `null` = auto-detect from locale (`en_*` → en, else zh). Switchable on the TUI Language row. Logs and desktop notifications remain Chinese. |
 | `pinned_account` | `null` | Account (id/email/name) tried first whenever usable. Set via `pool pin` or `switch --pin`. |
