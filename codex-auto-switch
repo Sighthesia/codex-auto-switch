@@ -3163,9 +3163,13 @@ def run_tui():
         except Exception:
             pass
 
+        clip_bounds = [None]
+
         def safe(y, x, text, attr=0):
             h, w = stdscr.getmaxyx()
             if y < 0 or y >= h or x >= w:
+                return
+            if clip_bounds[0] is not None and not (clip_bounds[0][0] <= y < clip_bounds[0][1]):
                 return
             try:
                 stdscr.addstr(y, x, str(text)[:max(0, w - x)], attr)
@@ -3239,6 +3243,7 @@ def run_tui():
         except Exception:
             pass
         sel = 0
+        scroll = 0
         message = s("loaded" if _snap_fresh else "loading_hint", cfg)
         pending = None  # account dict awaiting switch confirmation
         overlay = False
@@ -3305,7 +3310,7 @@ def run_tui():
             return _ineligible_reason(q, cfg_now), pair(2)
 
         def draw():
-            nonlocal cfg
+            nonlocal cfg, scroll
             cfg = load_config()
             h, w = stdscr.getmaxyx()
             stdscr.erase()
@@ -3331,9 +3336,47 @@ def run_tui():
                 return y + 1
 
             wide = w >= 108
-            y = section(2, "sec_accounts")
-            si = -1
             rows_list = build_rows()
+            body_top = 2
+            show_tip = not cfg.get("merge_sessions_on_switch")
+            body_limit = h - (3 if show_tip else 2)
+            view_h = max(1, body_limit - body_top)
+            span_by_si = {}
+            ly = body_top
+            si = 0
+            ii = 0
+            while ii < len(rows_list):
+                r = rows_list[ii]
+                if r["kind"] in ("sep", "section"):
+                    ly += 1
+                    ii += 1
+                    continue
+                if r["kind"] == "bool":
+                    cnt = 2 if ii + 1 < len(rows_list) and rows_list[ii + 1]["kind"] == "bool" else 1
+                    for _k in range(cnt):
+                        span_by_si[si] = (ly, ly)
+                        si += 1
+                    ly += 1
+                    ii += cnt
+                    continue
+                hgt = 3 if r["kind"] == "account" else 1
+                span_by_si[si] = (ly, ly + hgt - 1)
+                si += 1
+                ly += hgt
+                ii += 1
+            total_h = max(0, ly - body_top)
+            if sel in span_by_si:
+                s_start, s_end = span_by_si[sel]
+                rel_start, rel_end = s_start - body_top, s_end - body_top
+                if rel_start < scroll:
+                    scroll = rel_start
+                elif rel_end >= scroll + view_h:
+                    scroll = rel_end - view_h + 1
+            scroll = max(0, min(scroll, max(0, total_h - view_h)))
+            clip_bounds[0] = (body_top, body_limit)
+            y = body_top - scroll
+            y = section(y, "sec_accounts")
+            si = -1
             i = 0
             while i < len(rows_list):
                 row = rows_list[i]
@@ -3456,6 +3499,7 @@ def run_tui():
                     safe(y, 0, f"{cursor}{pad_disp(row['label'], 14)} {row.get('value','')}", attr)
                 y += 1
                 i += 1
+            clip_bounds[0] = None
             if not cfg.get("merge_sessions_on_switch"):
                 safe(h - 3, 0, s("tip_merge_off", cfg), pair(3))
             if pending is not None:
