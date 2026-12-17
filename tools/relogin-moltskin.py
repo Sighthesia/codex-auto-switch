@@ -947,6 +947,15 @@ def totp_code(secret, at=None):
     return str((struct.unpack(">I", digest[off:off + 4])[0] & 0x7FFFFFFF) % 1000000).zfill(6)
 
 
+def _fresh_totp(secret):
+    """Current TOTP code, waiting for the next 30s window when less than
+    ~6s remain so the submit cannot straddle the window boundary."""
+    remaining = 30 - (time.time() % 30)
+    if remaining < 6:
+        time.sleep(remaining + 0.3)
+    return totp_code(secret)
+
+
 def _wait_js_state(mk, pid, tid, timeout=25, poll=0.5, exc_out=None):
     """Wait until the page has a stable DOM; returns (url, text, state)."""
     deadline = time.time() + timeout
@@ -1023,6 +1032,8 @@ def login_chatgpt_web(mk, pid, email, password, totp_secret, manual_timeout=600,
                  "input[placeholder='Code'], input[type='tel'], input[type='text']")
     invalid_attempts = 0
     last_manual_clicked = ""
+    last_submitted_code = ""
+    last_submit_ts = 0.0
 
     def _click_submit_poll():
         # The submit button often enables only after React processes the
@@ -1117,20 +1128,32 @@ def login_chatgpt_web(mk, pid, email, password, totp_secret, manual_timeout=600,
             # *visible* inputs.
             if "wrong password" in low or "密码错误" in text:
                 raise ReloginError(f"ChatGPT 登录失败（密码错误）: {text[:200]}")
-            elif "invalid code" in low or "incorrect" in low:
+            elif any(x in low for x in ("invalid code", "incorrect", "wrong code",
+                                        "code expired", "expired code",
+                                        "verification failed", "invalid verification")):
                 # A rejected TOTP is often just a 30s-window boundary
                 # miss: clear, refill with the fresh code, resubmit.
-                # Only give up after repeated rejections.
-                invalid_attempts += 1
-                if invalid_attempts > 3:
-                    raise ReloginError(f"ChatGPT 登录失败（验证码错误，已重试3次）: {text[:200]}")
-                log(f"  WARN 验证码被拒绝（第{invalid_attempts}次），清空后重新填入新验证码并提交")
-                _fill_input(mk, pid, tid, _CODE_SEL, "")
-                time.sleep(0.25)
-                _fill_input(mk, pid, tid, _CODE_SEL, totp_code(totp_secret))
-                time.sleep(0.25)
-                _click_submit_poll()
-                acted = True
+                # Only give up after repeated rejections. The error banner
+                # can linger after a submit, so don't count the same
+                # submitted code twice within a few seconds.
+                if ((st.get("code_val") or "") == last_submitted_code
+                        and last_submitted_code
+                        and time.time() - last_submit_ts < 5):
+                    log("  验证码错误提示仍在（等待服务器确认本次提交）")
+                else:
+                    invalid_attempts += 1
+                    if invalid_attempts > 3:
+                        raise ReloginError(f"ChatGPT 登录失败（验证码错误，已重试3次）: {text[:200]}")
+                    log(f"  WARN 验证码被拒绝（第{invalid_attempts}次），重新获取并输入新验证码后再次提交")
+                    _fill_input(mk, pid, tid, _CODE_SEL, "")
+                    time.sleep(0.25)
+                    _nc = _fresh_totp(totp_secret)
+                    _fill_input(mk, pid, tid, _CODE_SEL, _nc)
+                    time.sleep(0.25)
+                    _click_submit_poll()
+                    last_submitted_code = _nc
+                    last_submit_ts = time.time()
+                    acted = True
             elif st.get("email"):
                 _fill_input(mk, pid, tid, "input[type=email][name=login_hint], input[type=email]", email)
                 time.sleep(0.25)
@@ -1142,10 +1165,14 @@ def login_chatgpt_web(mk, pid, email, password, totp_secret, manual_timeout=600,
                 _click_submit_poll()
                 acted = True
             elif "mfa-challenge" in url or "authenticator" in low or st.get("code_input"):
-                if not (st.get("code_val") or ""):
-                    _fill_input(mk, pid, tid, _CODE_SEL, totp_code(totp_secret))
+                _code_now = st.get("code_val") or ""
+                if not _code_now:
+                    _code_now = _fresh_totp(totp_secret)
+                    _fill_input(mk, pid, tid, _CODE_SEL, _code_now)
                     time.sleep(0.25)
                 _click_submit_poll()
+                last_submitted_code = _code_now
+                last_submit_ts = time.time()
                 acted = True
             elif st.get("login_btn"):
                 _click_continue(mk, pid, tid, "^Log in$|^登录$")
