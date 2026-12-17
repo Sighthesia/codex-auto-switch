@@ -2703,7 +2703,12 @@ def handle_exhausted(st, affected, cfg):
         else:
             body = ("暂时找不到可用的账号（额度查询失败或没有候选账号），工具会持续重试查找。"
                     "额度一恢复就会自动切号并续跑等待中的会话，不用你处理。")
-        _notify_exhausted(st, body, key="last_exhausted_warn", throttle_sec=3600)
+        # Fire once per waiting episode by construction (the waiting gate
+        # above); never let the 1h exhausted throttle swallow a fresh
+        # episode's only notice.
+        if notify("Codex 额度耗尽，无法自动继续", body, "critical"):
+            st["last_exhausted_warn"] = time.time()
+            save_state(st)
     else:
         # Union, don't replace: a second pane hitting the limit while
         # already waiting must not drop the first pane from the list.
