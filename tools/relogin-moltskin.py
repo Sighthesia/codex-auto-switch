@@ -769,15 +769,31 @@ class Moltskin:
             pass
 
     def js(self, pid, tid, expr):
-        d = self.call(f"/profiles/{pid}/pages/evaluate", "POST",
-                      {"expression": expr, "target_id": tid}, timeout=30)
-        return (d.get("data") or {}).get("result")
+        # SPA navigations destroy the execution context mid-evaluate and
+        # Moltskin surfaces that as 422 EVALUATE_ERROR; retry briefly
+        # instead of aborting the whole login flow on a transient.
+        last = None
+        for attempt in range(3):
+            try:
+                d = self.call(f"/profiles/{pid}/pages/evaluate", "POST",
+                              {"expression": expr, "target_id": tid}, timeout=30)
+                return (d.get("data") or {}).get("result")
+            except ReloginError as e:
+                last = e
+                if attempt == 2 or not any(x in str(e) for x in
+                        ("422", "409", "404", "EVALUATE_ERROR", "Execution context")):
+                    raise
+                time.sleep(0.6)
+        raise last
 
 
 # ---------------- Browser flow driver ----------------
 
 def _page_state(mk, pid, tid):
-    res = mk.js(pid, tid, "JSON.stringify({url:location.href,title:document.title,text:(document.body?document.body.innerText:'')})")
+    try:
+        res = mk.js(pid, tid, "JSON.stringify({url:location.href,title:document.title,text:(document.body?document.body.innerText:'')})")
+    except Exception:
+        return "", ""
     try:
         d = json.loads(res or "{}")
         return d.get("url") or "", d.get("text") or ""
@@ -1065,33 +1081,43 @@ def login_chatgpt_web(mk, pid, email, password, totp_secret, manual_timeout=600,
             time.sleep(0.4)
             continue
         acted = False
-        if st.get("login_btn"):
-            _click_continue(mk, pid, tid, "^Log in$|^登录$")
-            acted = True
-        elif st.get("email"):
-            _fill_input(mk, pid, tid, "input[type=email][name=login_hint], input[type=email]", email)
-            time.sleep(0.25)
-            _click_continue(mk, pid, tid)
-            acted = True
-        elif st.get("password") or "/log-in/password" in url:
-            _fill_input(mk, pid, tid, "input[type=password]", password)
-            time.sleep(0.25)
-            _click_continue(mk, pid, tid)
-            acted = True
-        elif "mfa-challenge" in url or "authenticator" in low or st.get("code_input"):
-            code = totp_code(totp_secret)
-            filled = _fill_input(mk, pid, tid,
-                                 "input[autocomplete='one-time-code'], input[maxlength='6'], input[placeholder='Code'], input[type='tel'], input[type='text']", code)
-            time.sleep(0.25)
-            _click_continue(mk, pid, tid)
-            acted = True
-        elif "incorrect" in low or "wrong password" in low or "invalid code" in low or "密码错误" in text:
-            raise ReloginError(f"ChatGPT 登录失败（凭据/验证码错误）: {text[:200]}")
-        else:
-            # Try a "use password" link if shown, otherwise wait for SPA navigation.
-            clicked = mk.js(pid, tid, """(()=>{const bs=[...document.querySelectorAll('a,button')].filter(b=>b.offsetParent!==null);const b=bs.find(x=>/password|密码/i.test((x.innerText||'').trim()));if(b){b.click();return 'ok';}return 'none';})()""")
-            if clicked == "ok":
+        try:
+            if st.get("login_btn"):
+                _click_continue(mk, pid, tid, "^Log in$|^登录$")
                 acted = True
+            elif st.get("email"):
+                _fill_input(mk, pid, tid, "input[type=email][name=login_hint], input[type=email]", email)
+                time.sleep(0.25)
+                _click_continue(mk, pid, tid)
+                acted = True
+            elif st.get("password") or "/log-in/password" in url:
+                _fill_input(mk, pid, tid, "input[type=password]", password)
+                time.sleep(0.25)
+                _click_continue(mk, pid, tid)
+                acted = True
+            elif "mfa-challenge" in url or "authenticator" in low or st.get("code_input"):
+                code = totp_code(totp_secret)
+                filled = _fill_input(mk, pid, tid,
+                                     "input[autocomplete='one-time-code'], input[maxlength='6'], input[placeholder='Code'], input[type='tel'], input[type='text']", code)
+                time.sleep(0.25)
+                _click_continue(mk, pid, tid)
+                acted = True
+            elif "incorrect" in low or "wrong password" in low or "invalid code" in low or "密码错误" in text:
+                raise ReloginError(f"ChatGPT 登录失败（凭据/验证码错误）: {text[:200]}")
+            else:
+                # Try a "use password" link if shown, otherwise wait for SPA navigation.
+                clicked = mk.js(pid, tid, """(()=>{const bs=[...document.querySelectorAll('a,button')].filter(b=>b.offsetParent!==null);const b=bs.find(x=>/password|密码/i.test((x.innerText||'').trim()));if(b){b.click();return 'ok';}return 'none';})()""")
+                if clicked == "ok":
+                    acted = True
+        except ReloginError as e:
+            # Transient evaluate failures while the SPA navigates (context
+            # destroyed / target busy) must not abort the whole login:
+            # log and let the next poll retry the state machine.
+            if any(x in str(e) for x in ("422", "409", "404", "EVALUATE_ERROR", "Execution context")):
+                log(f"  WARN 登录动作瞬态失败，将重试下一轮: {e}")
+                acted = False
+            else:
+                raise
         if acted:
             last_action = time.time()
             last_url = url
