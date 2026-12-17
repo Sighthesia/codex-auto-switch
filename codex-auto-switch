@@ -456,6 +456,14 @@ _STR = {
         "hdr_current": "当前",
         "tab_accounts": "账号", "tab_actions": "操作", "tab_settings": "设置",
         "sec_settings_core": "切号与续跑", "sec_settings_degrade": "降智检测",
+        "sec_acct_actions": "账号操作", "sec_sys_actions": "系统与服务",
+        "target_current": "当前 · {email}",
+        "target_current_only": "当前账号",
+        "target_all_expired": "全部失效 ({n})",
+        "confirm_check_switch": "切换到 {email} 并执行降智检测？ y 确认 · n/Esc 取消",
+        "check_cancelled": "已取消检测",
+        "check_records_count": "{n} 条记录",
+        "check_total_suffix": "({n} 条)",
         "banner_waiting": "⏳ {n} 个会话等待额度恢复 · 最早 {when}",
         "banner_waiting_simple": "⏳ {n} 个会话等待额度恢复",
         "banner_resuming": "↻ {n} 个会话正在自动续跑",
@@ -465,8 +473,9 @@ _STR = {
         "keys_setting": [("Tab/1-3", "切页"), ("Space/Enter", "切换"), ("←→", "调整"), ("r/R", "刷新"),
                          ("d/v", "检测"), ("S", "会话"), ("q", "退出")],
         "keys_action": [("Tab/1-3", "切页"), ("Enter", "执行"), ("r/R", "刷新"), ("d/v", "检测"), ("S", "会话"), ("q", "退出")],
+        "keys_action_target": [("Tab/1-3", "切页"), ("Enter", "执行"), ("←→", "选对象"), ("r/R", "刷新"), ("S", "会话"), ("q", "退出")],
         "keys_info": [("Tab/1-3", "切页"), ("↑↓", "选择"), ("r/R", "刷新"), ("d/v", "检测"), ("S", "会话"), ("q", "退出")],
-        "keys_overlay_result": [("↑↓/jk", "滚动"), ("PgUp/PgDn", "翻页"), ("Home/End", "首尾"), ("Esc", "返回")],
+        "keys_overlay_result": [("↑↓/jk", "移动"), ("Enter/←→", "展开收起"), ("Tab", "下条"), ("e", "全部展收"), ("PgUp/PgDn", "翻页"), ("Esc", "返回")],
         "keys_overlay_sess": [("↑↓/jk", "选择"), ("Enter", "续聊"), ("Esc", "返回")],
     },
     "en": {
@@ -583,6 +592,14 @@ _STR = {
         "hdr_current": "Current",
         "tab_accounts": "Accounts", "tab_actions": "Actions", "tab_settings": "Settings",
         "sec_settings_core": "Switch & Resume", "sec_settings_degrade": "Degrade Check",
+        "sec_acct_actions": "Account Actions", "sec_sys_actions": "System & Service",
+        "target_current": "Current · {email}",
+        "target_current_only": "Current account",
+        "target_all_expired": "All expired ({n})",
+        "confirm_check_switch": "Switch to {email} and run degrade check? y confirm · n/Esc cancel",
+        "check_cancelled": "Check cancelled",
+        "check_records_count": "{n} record(s)",
+        "check_total_suffix": "({n} total)",
         "banner_waiting": "⏳ {n} session(s) waiting for quota · earliest {when}",
         "banner_waiting_simple": "⏳ {n} session(s) waiting for quota",
         "banner_resuming": "↻ {n} session(s) auto-resuming",
@@ -592,8 +609,9 @@ _STR = {
         "keys_setting": [("Tab/1-3", "tabs"), ("Space/Enter", "toggle"), ("←→", "adjust"), ("r/R", "refresh"),
                          ("d/v", "check"), ("S", "sessions"), ("q", "quit")],
         "keys_action": [("Tab/1-3", "tabs"), ("Enter", "run"), ("r/R", "refresh"), ("d/v", "check"), ("S", "sessions"), ("q", "quit")],
+        "keys_action_target": [("Tab/1-3", "tabs"), ("Enter", "run"), ("←→", "target"), ("r/R", "refresh"), ("S", "sessions"), ("q", "quit")],
         "keys_info": [("Tab/1-3", "tabs"), ("↑↓", "select"), ("r/R", "refresh"), ("d/v", "check"), ("S", "sessions"), ("q", "quit")],
-        "keys_overlay_result": [("↑↓/jk", "scroll"), ("PgUp/PgDn", "page"), ("Home/End", "top/end"), ("Esc", "back")],
+        "keys_overlay_result": [("↑↓/jk", "move"), ("Enter/←→", "toggle"), ("Tab", "next"), ("e", "all"), ("PgUp/PgDn", "page"), ("Esc", "back")],
         "keys_overlay_sess": [("↑↓/jk", "select"), ("Enter", "resume"), ("Esc", "back")],
     },
 }
@@ -3943,21 +3961,30 @@ _QUESTION_LABELS = {
 }
 
 
-def latest_check_evidence():
-    """Most recent saved check evidence (dict, path) or (None, None)."""
+def list_check_evidence(limit=50):
+    """Saved check evidence records [(dict, path), ...], newest first."""
     try:
         files = sorted(CHECKS_DIR.glob("check-*.json"),
                        key=lambda p: p.stat().st_mtime, reverse=True)
     except OSError:
         files = []
+    out = []
     for p in files:
         try:
             ev = json.loads(p.read_text(encoding="utf-8"))
             if isinstance(ev, dict) and "layers" in ev:
-                return ev, p
+                out.append((ev, p))
+                if limit and len(out) >= limit:
+                    break
         except Exception:
             continue
-    return None, None
+    return out
+
+
+def latest_check_evidence():
+    """Most recent saved check evidence (dict, path) or (None, None)."""
+    items = list_check_evidence(limit=1)
+    return items[0] if items else (None, None)
 
 
 def _fmt_num(v, nd=2):
@@ -4626,9 +4653,11 @@ def _run_streaming(holder, argv, input_text=None, timeout=1800):
     holder["rc"] = p.returncode if p.returncode is not None else -1
     return holder["rc"]
 
-def _relogin_worker(holder, script):
+def _relogin_worker(holder, script, target_email=None):
     try:
-        rc = _run_streaming(holder, [sys.executable, str(script), "--auto", "--all"])
+        argv = ([sys.executable, str(script), "--auto", "--account", str(target_email)]
+                if target_email else [sys.executable, str(script), "--auto", "--all"])
+        rc = _run_streaming(holder, argv)
         out = holder.get("lines") or []
         text = "\n".join(out)
         last = out[-1] if out else f"rc={rc}"
@@ -4643,14 +4672,21 @@ def _relogin_worker(holder, script):
         holder["result"] = ("err", str(e)[:160])
 
 
-def _degrade_check_worker(holder):
+def _degrade_check_worker(holder, target_pid=None, target_email=None):
     """Manual full degrade check for the TUI (serial; shares the auto-check
     single-flight flag so a manual and an after-switch check never overlap)."""
     holder["started_at"] = time.time()
     holder["stage"] = ""
+    holder["switched_to"] = None
     _CHECK_STATE["running"] = True
     try:
         cfg = load_config()
+        if target_pid and target_pid != current_provider_id():
+            holder["stage"] = f"切换至 {target_email or target_pid}…"
+            r = run(["cc-switch", "-a", "codex", "provider", "switch", str(target_pid)], timeout=120)
+            if r.returncode != 0:
+                raise _CheckUnavailable(f"切换到目标账号失败 (rc={r.returncode})")
+            holder["switched_to"] = target_pid
         # Focused set: newest flagship (or configured model) + luna control,
         # all three layers. Far cheaper than checking every catalog model.
         catalog = _check_models()
@@ -5148,7 +5184,7 @@ def run_tui():
                 return None
             top = files[0]
             try:
-                key = (str(top), top.stat().st_mtime)
+                key = (str(top), top.stat().st_mtime, len(files))
             except OSError:
                 return None
             if key != _check_cache["key"]:
@@ -5163,6 +5199,7 @@ def run_tui():
                             "verdict": ev.get("verdict"),
                             "hhmm": hhmm,
                             "email": (ev.get("account_email") or "").lower(),
+                            "count": len(files),
                         }
                 except Exception:
                     pass
@@ -5177,26 +5214,60 @@ def run_tui():
                                 else (("✕", theme.err) if v == "degraded" else ("·", theme.muted))))
             short_lbl = ({"normal": "正常", "suspicious": "▲可疑", "degraded": "✕降智"} if zh
                          else {"normal": "OK", "suspicious": "▲Suspect", "degraded": "✕Degraded"}).get(v, label)
-            txt = f"{icon} {label}" + (f" · {info['hhmm']}" if info["hhmm"] else "")
+            cnt_s = ("  " + s("check_total_suffix", cfg_now).format(n=info["count"])) if info.get("count", 0) > 1 else ""
+            txt = f"{icon} {label}" + (f" · {info['hhmm']}" if info["hhmm"] else "") + cnt_s
             return {"verdict": v, "text": txt, "attr": attr, "email": info["email"],
-                    "label": label, "short": short_lbl}
+                    "label": label, "short": short_lbl, "count": info.get("count", 1)}
 
         def _sync_local_view():
             nonlocal cands
             cfg_now = load_config()
             cands = rebuild_quota_view(results, cfg_now)
 
+        def _degrade_target_options(cfg_now):
+            cur_q = next((qq for qq in results if qq.get("current")), None)
+            cur_em = (cur_q.get("email") or account_email(cur_q["id"], cur_q.get("name", ""))) if cur_q else ""
+            cur_lbl = (s("target_current", cfg_now).format(email=cur_em)
+                       if cur_em else s("target_current_only", cfg_now))
+            opts = [(None, cur_lbl)]
+            for qq in results:
+                if qq.get("_pending") or qq.get("current"):
+                    continue
+                em = qq.get("email") or account_email(qq["id"], qq.get("name", ""))
+                opts.append((qq["id"], em))
+            return opts
+
+        def _relogin_target_options(cfg_now):
+            expired = []
+            others = []
+            for qq in results:
+                if qq.get("_pending"):
+                    continue
+                em = qq.get("email") or account_email(qq["id"], qq.get("name", ""))
+                if not qq.get("ok") and _unavail_key(qq) == "st_unavail_expired":
+                    expired.append((em, "✕ " + em))
+                else:
+                    others.append((em, em))
+            opts = [(None, s("target_all_expired", cfg_now).format(n=len(expired)))]
+            opts.extend(expired)
+            opts.extend(others)
+            return opts
+
+        action_targets = {"degrade_check": None, "relogin": None}
         message = s("loaded" if _snap_fresh else "loading_hint", cfg)
         pending = None  # account dict awaiting switch confirmation
         pending_del = None  # account dict awaiting delete confirmation
+        pending_check = None  # (pid, email) awaiting switch+check confirmation
         after_load_msg = None  # shown instead of the generic refresh message
         overlay = False
         sess_rows = []
         sess_sel = 0
         sess_start = 0
         result_overlay = False
-        result_lines = []
+        result_entries = []
+        result_cursor = 0
         result_scroll = 0
+        result_hitboxes = []
         sys_state = {"autostart": autostart_state(), "active": service_active(), "check": None}
         update_worker = {"thread": None, "result": None}
         relogin_worker = {"thread": None, "result": None}
@@ -5234,24 +5305,35 @@ def run_tui():
                 return rows
             if t_key == "actions":
                 chk_sum = _latest_check_summary(cfg)
-                rows.append({"kind": "section", "key": "sec_actions"})
-                rows.append({"kind": "action", "key": "service_toggle", "label": s("row_service_toggle", cfg),
-                             "value": s("running", cfg) if sys_state["active"] else s("stopped", cfg)})
+                dg_opts = _degrade_target_options(cfg)
+                dg_val = action_targets.get("degrade_check")
+                dg_lbl = next((lbl for v, lbl in dg_opts if v == dg_val), dg_opts[0][1])
+                rl_opts = _relogin_target_options(cfg)
+                rl_val = action_targets.get("relogin")
+                rl_lbl = next((lbl for v, lbl in rl_opts if v == rl_val), rl_opts[0][1])
+                upd_val = (f"v{VERSION} · {s('checking_update', cfg)}" if update_worker["thread"] is not None
+                           else (f"v{VERSION} · {sys_state['check']}" if sys_state["check"] else f"v{VERSION}"))
+                upd_attr = (theme.warn if update_worker["thread"] is not None
+                            else (theme.msg_attr(sys_state["check"]) if sys_state["check"] else theme.muted))
+                rows.append({"kind": "section", "key": "sec_acct_actions"})
                 rows.append({"kind": "action", "key": "degrade_check", "label": s("row_degrade_check", cfg),
+                             "target": dg_lbl, "has_target": True,
                              "value": s("degrade_running", cfg) if degrade_worker["thread"] is not None else ""})
                 rows.append({"kind": "action", "key": "degrade_result", "label": s("row_degrade_result", cfg),
                              "value": chk_sum["text"] if chk_sum else "",
                              "value_attr": chk_sum["attr"] if chk_sum else theme.muted})
                 rows.append({"kind": "action", "key": "relogin", "label": s("row_relogin", cfg),
+                             "target": rl_lbl, "has_target": True,
                              "value": s("relogin_running", cfg) if relogin_worker["thread"] is not None else ""})
                 rows.append({"kind": "action", "key": "add_account", "label": s("row_add_account", cfg),
                              "value": s("add_running", cfg) if add_worker["thread"] is not None else ""})
-                rows.append({"kind": "action", "key": "check_update", "label": s("row_check_update", cfg),
-                             "value": sys_state["check"] or ""})
-                rows.append({"kind": "section", "key": "sec_info"})
-                rows.append({"kind": "info", "key": "version", "label": s("row_version", cfg), "value": f"v{VERSION}"})
+                rows.append({"kind": "section", "key": "sec_sys_actions"})
+                rows.append({"kind": "action", "key": "service_toggle", "label": s("row_service_toggle", cfg),
+                             "value": s("running", cfg) if sys_state["active"] else s("stopped", cfg)})
                 rows.append({"kind": "autostart", "label": s("row_autostart", cfg),
                              "value": s("scheme_" + sys_state["autostart"], cfg)})
+                rows.append({"kind": "action", "key": "check_update", "label": s("row_check_update", cfg),
+                             "value": upd_val, "value_attr": upd_attr})
                 return rows
             # settings tab: cleanly grouped into two logical subsections
             rows.append({"kind": "section", "key": "sec_settings_core"})
@@ -5322,7 +5404,7 @@ def run_tui():
             if kind in ("bool", "enum", "int", "text", "autostart"):
                 return s("keys_setting", cfg_now)
             if kind == "action":
-                return s("keys_action", cfg_now)
+                return s("keys_action_target" if focused_row.get("has_target") else "keys_action", cfg_now)
             return s("keys_info", cfg_now)
 
         def draw():
@@ -5553,15 +5635,25 @@ def run_tui():
                                    (" ›", theme.muted)], right_pad=rpad)
                 elif row["kind"] == "action":
                     val = row.get("value", "")
-                    if row.get("key") == "service_toggle":
-                        val_seg = ("● " + val, theme.ok) if sys_state["active"] else ("○ " + val, theme.muted)
-                    elif val:
-                        val_seg = (val, row.get("value_attr", theme.msg_attr(val)))
-                    else:
-                        val_seg = ("", theme.muted)
                     parts = [rail, (label_col, lbl_attr)]
-                    if val_seg[0]:
-                        parts.extend([("  ", theme.text), val_seg])
+                    if row.get("has_target"):
+                        tgt = row.get("target", "")
+                        parts.extend([
+                            ("  ‹ ", theme.muted),
+                            (tgt, theme.primary if is_sel else theme.text),
+                            (" ›", theme.muted),
+                        ])
+                        if val:
+                            parts.extend([("  ", theme.text), (val, row.get("value_attr", theme.msg_attr(val)))])
+                    else:
+                        if row.get("key") == "service_toggle":
+                            val_seg = ("● " + val, theme.ok) if sys_state["active"] else ("○ " + val, theme.muted)
+                        elif val:
+                            val_seg = (val, row.get("value_attr", theme.msg_attr(val)))
+                        else:
+                            val_seg = ("", theme.muted)
+                        if val_seg[0]:
+                            parts.extend([("  ", theme.text), val_seg])
                     cv.segs(y, 0, parts, right_pad=rpad)
                 elif row["kind"] == "info":
                     cv.segs(y, 0, [rail, (label_col, lbl_attr), ("  ", theme.text),
@@ -5574,6 +5666,8 @@ def run_tui():
                 safe(h - 3, 0, s("tip_merge_off", cfg), theme.muted)
             if pending_del is not None:
                 safe(h - 2, 0, s("confirm_delete", cfg).format(email=account_email(pending_del['id'], pending_del.get('name', ''))), theme.warn_bold)
+            elif pending_check is not None:
+                safe(h - 2, 0, s("confirm_check_switch", cfg).format(email=pending_check[1]), theme.warn_bold)
             elif pending is not None:
                 safe(h - 2, 0, s("confirm_switch", cfg).format(email=account_email(pending['id'], pending.get('name', ''))), theme.warn_bold)
             elif message:
@@ -5597,18 +5691,53 @@ def run_tui():
             i = max(0, min(len(vals) - 1, i + step))
             return vals[i]
 
+        def _make_result_entry(ev, path, lang_now, expanded=False):
+            ts = str(ev.get("ts") or "")
+            when = f"{ts[4:6]}-{ts[6:8]} {ts[9:11]}:{ts[11:13]}" if len(ts) >= 13 and "-" in ts else ts[:14]
+            v = ev.get("verdict")
+            zh = lang_now != "en"
+            icon, attr = (("●", theme.ok_bold) if v == "normal"
+                          else (("▲", theme.warn_bold) if v == "suspicious"
+                                else (("✕", theme.err_bold) if v == "degraded" else ("·", theme.muted))))
+            short_v = ({"normal": "正常", "suspicious": "可疑", "degraded": "降智",
+                        "inconclusive": "未定", "error": "失败"} if zh
+                       else {"normal": "Normal", "suspicious": "Suspect", "degraded": "Degraded",
+                             "inconclusive": "Inconcl", "error": "Error"}).get(v, str(v or "?"))
+            who = ev.get("account_email") or (f"…{ev.get('account_suffix')}" if ev.get("account_suffix") else "?")
+            trig = str(ev.get("trigger") or ev.get("kind") or "")
+            return {
+                "path": path, "ev": ev, "when": when, "verdict": v,
+                "badge": f"{icon} {short_v}", "attr": attr, "email": who, "trigger": trig,
+                "lines": format_check_evidence_lines(ev, lang_now), "expanded": expanded,
+            }
+
+        def _result_flat_rows():
+            flat = []
+            for ei, ent in enumerate(result_entries):
+                flat.append({"kind": "header", "ei": ei})
+                if ent["expanded"]:
+                    for line in ent["lines"]:
+                        flat.append({"kind": "detail", "ei": ei, "text": line})
+            return flat
+
         def open_result_panel(ev=None):
-            nonlocal result_overlay, result_lines, result_scroll, message
-            if ev is None:
-                ev, _p = latest_check_evidence()
-            if not ev:
+            nonlocal result_overlay, result_entries, result_cursor, result_scroll, message
+            lang_now = ui_lang(load_config())
+            items = list_check_evidence(limit=50)
+            if ev is not None:
+                ev_ts = ev.get("ts")
+                if not items or items[0][0].get("ts") != ev_ts:
+                    items = [(ev, None)] + [it for it in items if it[0].get("ts") != ev_ts]
+            if not items:
                 message = s("degrade_result_none", load_config())
                 return
-            result_lines = format_check_evidence_lines(ev, ui_lang(load_config()))
+            result_entries = [_make_result_entry(e, p, lang_now, expanded=(idx == 0))
+                              for idx, (e, p) in enumerate(items)]
+            result_cursor = 0
             result_scroll = 0
             result_overlay = True
 
-        def start_degrade_check():
+        def start_degrade_check(target_pid=None, target_email=None):
             nonlocal message
             cfg_now = load_config()
             if degrade_worker["thread"] is not None or _CHECK_STATE["running"]:
@@ -5617,29 +5746,64 @@ def run_tui():
             degrade_worker["result"] = None
             degrade_worker["path"] = None
             degrade_worker["stage"] = ""
+            degrade_worker["switched_to"] = None
             degrade_worker["started_at"] = time.time()
             t = threading.Thread(target=_degrade_check_worker,
-                                 args=(degrade_worker,), daemon=True)
+                                 args=(degrade_worker, target_pid, target_email), daemon=True)
             degrade_worker["thread"] = t
             t.start()
             message = s("degrade_running", cfg_now)
 
         def draw_result_overlay():
-            nonlocal result_scroll
+            nonlocal result_cursor, result_scroll, result_hitboxes
             h, w = stdscr.getmaxyx()
             stdscr.erase()
             cfg_l = load_config()
-            total = len(result_lines)
+            flat = _result_flat_rows()
+            total = len(flat)
             view_h = max(1, h - 3)
+            if total > 0:
+                result_cursor = max(0, min(result_cursor, total - 1))
+                if result_cursor < result_scroll:
+                    result_scroll = result_cursor
+                elif result_cursor >= result_scroll + view_h:
+                    result_scroll = result_cursor - view_h + 1
+            else:
+                result_cursor = 0
             max_scroll = max(0, total - view_h)
             result_scroll = max(0, min(result_scroll, max_scroll))
-            pos = f"{min(total, result_scroll + view_h)}/{total}" if total else "0/0"
-            cv.segs(0, 0, [(s("degrade_panel_title", cfg_l), theme.accent_bold),
-                           ("  " + pos, theme.muted)])
+            cnt_txt = s("check_records_count", cfg_l).format(n=len(result_entries))
+            pos = f"{result_cursor + 1}/{total}" if total else "0/0"
+            left_x = cv.segs(0, 0, [(s("degrade_panel_title", cfg_l), theme.accent_bold),
+                                    ("  " + cnt_txt, theme.muted)])
+            if left_x + 2 + _disp_width(pos) <= w:
+                safe(0, w - _disp_width(pos), pos, theme.muted)
             cv.hline(1, 0)
             rpad = 2 if total > view_h else 0
-            for i, line in enumerate(result_lines[result_scroll:result_scroll + view_h]):
-                safe(2 + i, 0, line, theme.result_line_attr(line), right_pad=rpad)
+            result_hitboxes = []
+            for i, item in enumerate(flat[result_scroll:result_scroll + view_h]):
+                fi = result_scroll + i
+                ry = 2 + i
+                is_cur = (fi == result_cursor)
+                rail = ("▌ ", theme.sel_rail) if is_cur else ("  ", theme.text)
+                result_hitboxes.append((ry, fi, item["kind"], item["ei"]))
+                if item["kind"] == "header":
+                    ent = result_entries[item["ei"]]
+                    caret = ("▼ ", theme.accent_bold) if ent["expanded"] else ("▶ ", theme.muted)
+                    em_w = max(12, w - rpad - 42)
+                    cv.segs(ry, 0, [
+                        rail, caret,
+                        (pad_disp(ent["when"], 12) + " ", theme.muted),
+                        (pad_disp(ent["badge"], 9) + " ", ent["attr"]),
+                        (trunc_disp(ent["email"], em_w), theme.sel_pill if is_cur else theme.text),
+                        ("  " + ent["trigger"] if ent["trigger"] else "", theme.muted),
+                    ], right_pad=rpad)
+                else:
+                    cv.segs(ry, 0, [
+                        rail,
+                        ("│ ", theme.muted),
+                        (item["text"], theme.result_line_attr(item["text"])),
+                    ], right_pad=rpad)
             if total == 0:
                 safe(2, 0, s("degrade_panel_empty", cfg_l), theme.muted)
             cv.scrollbar(2, h - 1, result_scroll, view_h, total)
@@ -5750,6 +5914,9 @@ def run_tui():
                 degrade_worker["thread"] = None
                 status, detail = degrade_worker["result"] or ("err", "")
                 cfg_now = load_config()
+                if degrade_worker.get("switched_to"):
+                    _sync_local_view()
+                    degrade_worker["switched_to"] = None
                 if status == "ok":
                     message = s("degrade_done", cfg_now).format(summary=detail)
                     _pth = degrade_worker.get("path")
@@ -5872,31 +6039,68 @@ def run_tui():
                 if ch == -1:
                     continue
                 _hh, _ww = stdscr.getmaxyx()
-                _maxs = max(0, len(result_lines) - max(1, _hh - 3))
+                flat = _result_flat_rows()
+                _maxc = max(0, len(flat) - 1)
                 if ch in (27, ord("q"), ord("v")):
                     result_overlay = False
                     continue
+                if not flat:
+                    continue
+                cur_item = flat[max(0, min(result_cursor, _maxc))]
+                cur_ei = cur_item["ei"]
+                def _header_row_of(ei):
+                    for fi, it in enumerate(_result_flat_rows()):
+                        if it["kind"] == "header" and it["ei"] == ei:
+                            return fi
+                    return 0
                 if ch in (curses.KEY_DOWN, ord("j")):
-                    result_scroll = min(_maxs, result_scroll + 1)
+                    result_cursor = min(_maxc, result_cursor + 1)
                 elif ch in (curses.KEY_UP, ord("k")):
-                    result_scroll = max(0, result_scroll - 1)
-                elif ch in (curses.KEY_NPAGE, ord(" ")):
-                    result_scroll = min(_maxs, result_scroll + max(1, _hh - 3))
+                    result_cursor = max(0, result_cursor - 1)
+                elif ch == curses.KEY_NPAGE:
+                    result_cursor = min(_maxc, result_cursor + max(1, _hh - 4))
                 elif ch == curses.KEY_PPAGE:
-                    result_scroll = max(0, result_scroll - max(1, _hh - 3))
+                    result_cursor = max(0, result_cursor - max(1, _hh - 4))
                 elif ch == curses.KEY_HOME:
-                    result_scroll = 0
+                    result_cursor = 0
                 elif ch == curses.KEY_END:
-                    result_scroll = _maxs
+                    result_cursor = _maxc
+                elif ch in (curses.KEY_ENTER, 10, 13, ord(" ")):
+                    result_entries[cur_ei]["expanded"] = not result_entries[cur_ei]["expanded"]
+                    result_cursor = _header_row_of(cur_ei)
+                elif ch in (curses.KEY_RIGHT, ord("l")):
+                    result_entries[cur_ei]["expanded"] = True
+                elif ch in (curses.KEY_LEFT, ord("h")):
+                    result_entries[cur_ei]["expanded"] = False
+                    result_cursor = _header_row_of(cur_ei)
+                elif ch in (9, ord("n")):  # Tab / n: next check header
+                    if result_entries:
+                        result_cursor = _header_row_of((cur_ei + 1) % len(result_entries))
+                elif ch in (getattr(curses, "KEY_BTAB", -999), ord("p")):  # Shift+Tab / p: prev header
+                    if result_entries:
+                        result_cursor = _header_row_of((cur_ei - 1) % len(result_entries))
+                elif ch == ord("e"):  # toggle expand/collapse all
+                    want = any(not ent["expanded"] for ent in result_entries)
+                    for ent in result_entries:
+                        ent["expanded"] = want
+                    result_cursor = _header_row_of(cur_ei)
                 elif ch == curses.KEY_MOUSE:
                     try:
                         _mid, _mx, _my, _mz, _mb = curses.getmouse()
                     except Exception:
-                        _mb = 0
+                        _my = _mb = 0
                     if _mb & curses.BUTTON4_PRESSED:
-                        result_scroll = max(0, result_scroll - 3)
+                        result_cursor = max(0, result_cursor - 3)
                     elif _mb & curses.BUTTON5_PRESSED:
-                        result_scroll = min(_maxs, result_scroll + 3)
+                        result_cursor = min(_maxc, result_cursor + 3)
+                    elif _mb & (getattr(curses, "BUTTON1_CLICKED", 0) | getattr(curses, "BUTTON1_PRESSED", 0)):
+                        for _ry, _fi, _rk, _rei in result_hitboxes:
+                            if _ry == _my:
+                                result_cursor = _fi
+                                if _rk == "header":
+                                    result_entries[_rei]["expanded"] = not result_entries[_rei]["expanded"]
+                                    result_cursor = _header_row_of(_rei)
+                                break
                 continue
             if overlay:
                 draw_sessions()
@@ -5938,7 +6142,7 @@ def run_tui():
             if ch == -1:  # getch timeout: redraw (also keeps pending confirm alive)
                 continue
             if ch == curses.KEY_MOUSE:
-                if pending is None and pending_del is None:
+                if pending is None and pending_del is None and pending_check is None:
                     try:
                         _mid, _mx, _my, _mz, _mb = curses.getmouse()
                     except Exception:
@@ -5986,6 +6190,15 @@ def run_tui():
                 else:
                     pending_del = None
                     message = s("delete_cancelled", load_config())
+                continue
+            if pending_check is not None:
+                if ch in (ord("y"), ord("Y")):
+                    _tpid, _tem = pending_check
+                    pending_check = None
+                    start_degrade_check(target_pid=_tpid, target_email=_tem)
+                else:
+                    pending_check = None
+                    message = s("check_cancelled", load_config())
                 continue
             if pending is not None:
                 if ch in (ord("y"), ord("Y")):
@@ -6085,7 +6298,15 @@ def run_tui():
                 overlay = True
                 continue
             if ch == ord("d"):
-                start_degrade_check()
+                _row_d = selectable[sel] if (selectable and 0 <= sel < len(selectable)) else None
+                if _row_d and _row_d["kind"] == "account" and not _row_d["q"].get("_pending"):
+                    _dq = _row_d["q"]
+                    if _dq["id"] == current_provider_id() or _dq.get("current"):
+                        start_degrade_check()
+                    else:
+                        pending_check = (_dq["id"], _dq.get("email") or account_email(_dq["id"], _dq.get("name", "")))
+                else:
+                    start_degrade_check()
                 continue
             if ch == ord("v"):
                 open_result_panel()
@@ -6227,7 +6448,14 @@ def run_tui():
                     message = msg
                     refresh_sys_state()
             elif row["kind"] == "action" and row.get("key") == "relogin":
-                if ch in (curses.KEY_ENTER, 10, 13, 32):
+                if ch in (curses.KEY_LEFT, ord("h"), curses.KEY_RIGHT, ord("l")):
+                    _opts = _relogin_target_options(cfg)
+                    _vals = [v for v, _l in _opts]
+                    _cur = action_targets.get("relogin")
+                    _idx = _vals.index(_cur) if _cur in _vals else 0
+                    _step = -1 if ch in (curses.KEY_LEFT, ord("h")) else 1
+                    action_targets["relogin"] = _vals[(_idx + _step) % len(_vals)]
+                elif ch in (curses.KEY_ENTER, 10, 13, 32):
                     script = _relogin_script_path()
                     if script is None:
                         message = s("relogin_missing", cfg)
@@ -6236,8 +6464,9 @@ def run_tui():
                     else:
                         import threading as _th
                         relogin_worker["result"] = None
+                        _rtgt = action_targets.get("relogin")
                         t = _th.Thread(target=_relogin_worker,
-                                       args=(relogin_worker, script), daemon=True)
+                                       args=(relogin_worker, script, _rtgt), daemon=True)
                         relogin_worker["thread"] = t
                         t.start()
                         message = s("relogin_running", cfg)
@@ -6270,8 +6499,21 @@ def run_tui():
                             tab_sel[0] = len(results)  # jump to the pending placeholder row on Accounts tab
                             message = s("add_running", cfg)
             elif row["kind"] == "action" and row.get("key") == "degrade_check":
-                if ch in (curses.KEY_ENTER, 10, 13, 32):
-                    start_degrade_check()
+                if ch in (curses.KEY_LEFT, ord("h"), curses.KEY_RIGHT, ord("l")):
+                    _opts = _degrade_target_options(cfg)
+                    _vals = [v for v, _l in _opts]
+                    _cur = action_targets.get("degrade_check")
+                    _idx = _vals.index(_cur) if _cur in _vals else 0
+                    _step = -1 if ch in (curses.KEY_LEFT, ord("h")) else 1
+                    action_targets["degrade_check"] = _vals[(_idx + _step) % len(_vals)]
+                elif ch in (curses.KEY_ENTER, 10, 13, 32):
+                    _dtgt = action_targets.get("degrade_check")
+                    if not _dtgt or _dtgt == current_provider_id():
+                        start_degrade_check()
+                    else:
+                        _opts = _degrade_target_options(cfg)
+                        _dem = next((lbl for v, lbl in _opts if v == _dtgt), str(_dtgt))
+                        pending_check = (_dtgt, _dem)
             elif row["kind"] == "action" and row.get("key") == "degrade_result":
                 if ch in (curses.KEY_ENTER, 10, 13, 32):
                     open_result_panel()
