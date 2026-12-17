@@ -111,7 +111,7 @@ usage limit, restart the Codex app-server daemon, and resume Herdr panes.
   `thread/resume` with "cutoff byte offset is past the source rollout".
   Auto-merge on switch is opt-in (default off); while off, TUI/status
   show the guidance tip (`tip_merge_off`).
-- Daemon handling: never unlink live app-server/updater sockets (protect symlink targets + /proc/net/unix paths), verify every restart with `daemon version`, and keep the systemd unit `KillMode=process` so watcher lifecycle never kills the Codex daemon.
+- Daemon handling: never unlink live app-server/updater sockets (protect symlink targets + /proc/net/unix paths), verify every restart with `daemon version` (a non-zero `daemon restart` is failure even if an older server still answers `version`; fall back to stop/start and, for an "unmanaged" server, terminate only the `app-server --managed-daemon` process owning the control socket before starting fresh), and keep the systemd unit `KillMode=process` so watcher lifecycle never kills the Codex daemon. If the current account appears in `flagged_accounts` (e.g. written by a manual CLI/TUI check), the watcher cycle switches away from it and preserves its annotated `disabled_reason`.
 - TUI layout: body clipped above the tip/message/footer lines with automatic
   scrolling so the selected row stays visible; the 3-line account cards
   mirror CC Switch (plan/login date/provider count + remaining bars/percent/

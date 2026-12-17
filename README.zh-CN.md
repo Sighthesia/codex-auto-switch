@@ -81,9 +81,13 @@
   计算恢复时刻，到点只单查该账号。`live` 模式恢复每次决策全量实时扫描 +
   `quota_rescan_min_sec` 突发复用。支持 business 工作区仅返回 `30_day` 档位的额度解析。
 - **daemon 生命周期** — 切号后的 daemon 重启用 `daemon version` 校验（必要时回退
-  stop + start）；绝不删除仍在使用的 daemon/updater socket；systemd 单元使用
-  `KillMode=process`，watcher 停止/重启不会连带杀掉 Codex daemon；卡在重连失败
-  横幅的 pane 会先确保 daemon 运行再发 Ctrl+R，最多每分钟重试一次。
+  stop + start）；`daemon restart` 失败时不会被仍在运行的旧/非托管 app server
+  蒙混过去：若 CLI 报「not managed」，只终止占用控制 socket 的
+  `app-server --managed-daemon` 进程再启动新的托管 daemon。绝不删除仍在使用的
+  daemon/updater socket；systemd 单元使用 `KillMode=process`，watcher 停止/重启
+  不会连带杀掉 Codex daemon；卡在重连失败横幅的 pane 会先确保 daemon 运行再发
+  Ctrl+R，最多每分钟重试一次。当前账号若出现在 `flagged_accounts`（即使是其它
+  进程如手动检测写入），watcher 下一轮会保留其标注原因并切换到其他账号。
 - **守卫措施** — 单实例锁、每 pane 触发冷却、每小时最多切换 3 次、干跑模式。
 - **可配置** — 账号池启用/停用与置顶、每账号额度门槛、候选选择策略、自定义续跑提示词、
   daemon 重启与通知开关。配置每轮热加载，改策略不用重启服务。交互式 `tui` 在一个界面里管理账号与策略。

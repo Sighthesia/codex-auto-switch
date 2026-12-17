@@ -558,6 +558,7 @@ _STR = {
         "confirm_switch": "切换到 {email}？ [y/N]",
         "executing": "执行中：切换到 {email} …",
         "stage_restart_daemon": "重启 Codex daemon…",
+        "daemon_restart_failed": "daemon 重启未确认，已切换账号但 daemon 可能仍在用旧进程",
         "switching": "切号中…",
         "switched": "已切换到 {email}", "switch_failed": "切换失败 rc={rc}",
         "switch_cancelled": "已取消切换",
@@ -716,6 +717,7 @@ _STR = {
         "confirm_switch": "Switch to {email}? [y/N]",
         "executing": "Switching to {email}…",
         "stage_restart_daemon": "Restarting Codex daemon…",
+        "daemon_restart_failed": "Daemon restart not confirmed; account switched but daemon may still be the old process",
         "switching": "Switching…",
         "switched": "Switched to {email}", "switch_failed": "Switch failed rc={rc}",
         "switch_cancelled": "Switch cancelled",
@@ -1929,32 +1931,155 @@ def start_daemon_verified():
         log(f"WARN daemon restart: {e}")
     return wait_daemon_ready(60)
 
+def _unix_socket_listener_pids(sock_path):
+    """PIDs holding the listening Unix socket at `sock_path` (Linux /proc)."""
+    if sys.platform.startswith("win") or not os.path.isdir("/proc"):
+        return []
+    try:
+        rp = os.path.realpath(str(sock_path))
+        inode = None
+        lines = Path("/proc/net/unix").read_text(encoding="utf-8", errors="ignore").splitlines()[1:]
+        for line in lines:
+            parts = line.split()
+            if len(parts) >= 8 and parts[7] == rp:
+                inode = parts[6]
+                break
+        if not inode:
+            return []
+        needle = f"socket:[{inode}]"
+        pids = []
+        for name in os.listdir("/proc"):
+            if not name.isdigit():
+                continue
+            fddir = f"/proc/{name}/fd"
+            try:
+                fds = os.listdir(fddir)
+            except OSError:
+                continue
+            for fd in fds:
+                try:
+                    if os.readlink(f"{fddir}/{fd}") == needle:
+                        pids.append(int(name))
+                        break
+                except OSError:
+                    continue
+        return pids
+    except OSError:
+        return []
+
+
+def _terminate_unmanaged_app_server():
+    """Stop a Codex app server the daemon CLI refuses to manage (for example
+    after daemon.pid was lost), so a fresh managed daemon can be started.
+    Only targets the process(es) owning the control socket with an
+    app-server --managed-daemon command line; never our own process."""
+    link = Path.home() / ".codex" / "app-server-control" / "app-server-control.sock"
+    pids = _unix_socket_listener_pids(link)
+    target = []
+    for pid in pids:
+        if pid == os.getpid():
+            continue
+        cmd = _proc_cmdline(pid)
+        if "app-server" in cmd and "--managed-daemon" in cmd:
+            target.append(pid)
+    if not target:
+        return False
+    log(f"WARN unmanaged app-server on control socket; terminating pid(s)={target}")
+    killed = []
+    for pid in target:
+        try:
+            os.kill(pid, signal.SIGTERM)
+            killed.append(pid)
+        except OSError:
+            continue
+    if not killed:
+        return False
+    deadline = time.time() + 15
+    while time.time() < deadline:
+        alive = []
+        for pid in killed:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                continue
+            except OSError:
+                alive.append(pid)
+                continue
+            try:
+                with open(f"/proc/{pid}/stat", "rb") as f:
+                    if f.read().rsplit(b") ", 1)[-1][:1] == b"Z":
+                        continue
+            except OSError:
+                pass
+            alive.append(pid)
+        if not alive:
+            break
+        time.sleep(0.5)
+    else:
+        for pid in killed:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        time.sleep(1)
+    try:
+        if link.is_symlink():
+            active = _active_unix_socket_paths()
+            target_path = os.path.realpath(str(link))
+            if active is not None and target_path not in active:
+                link.unlink()
+                log("cleaned dangling app-server-control.sock symlink")
+    except OSError:
+        pass
+    return True
+
+
 def restart_daemon_verified():
     """Restart the managed app-server daemon and verify it actually serves.
 
-    `daemon restart` can return rc=0 while leaving no reachable server
-    (symlink/socket gone); fall back to stop + start before giving up.
-    Returns True only when `daemon version` reports running."""
+    `daemon restart` can return rc=0 while leaving no reachable server, or
+    fail (rc!=0) while an older/unmanaged app server still answers `version`;
+    never treat that pre-existing server as a successful restart. Try
+    stop + start, and finally terminate an unmanaged app server on the
+    control socket before starting fresh. Returns True only when a fresh
+    `daemon version` reports running."""
     log("ACTION daemon restart")
+    restart_ok = False
     try:
         r = run(["codex", "app-server", "daemon", "restart"], timeout=300)
-        log(f"daemon restart rc={r.returncode} tail={r.stdout.strip()[-200:]}")
+        log(f"daemon restart rc={r.returncode} tail={r.stdout.strip()[-200:]} "
+            f"err={r.stderr.strip()[-200:]}")
+        restart_ok = r.returncode == 0
     except Exception as e:
         log(f"WARN daemon restart: {e}")
-    ok = wait_daemon_ready(60)
+    ok = restart_ok and wait_daemon_ready(60)
     if not ok:
-        log("WARN daemon not running after restart; trying stop/start")
+        log("WARN daemon restart did not confirm; trying stop/start")
         try:
             r = run(["codex", "app-server", "daemon", "stop"], timeout=60)
-            log(f"daemon stop rc={r.returncode} tail={r.stdout.strip()[-200:]}")
+            log(f"daemon stop rc={r.returncode} tail={r.stdout.strip()[-200:]} "
+                f"err={r.stderr.strip()[-200:]}")
         except Exception as e:
             log(f"WARN daemon stop: {e}")
+        start_ok = False
         try:
             r = run(["codex", "app-server", "daemon", "start"], timeout=300)
-            log(f"daemon start rc={r.returncode} tail={r.stdout.strip()[-200:]}")
+            log(f"daemon start rc={r.returncode} tail={r.stdout.strip()[-200:]} "
+                f"err={r.stderr.strip()[-200:]}")
+            start_ok = r.returncode == 0
         except Exception as e:
             log(f"WARN daemon start: {e}")
-        ok = wait_daemon_ready(60)
+        ok = start_ok and wait_daemon_ready(60)
+        if not ok and _terminate_unmanaged_app_server():
+            start_ok = False
+            try:
+                r = run(["codex", "app-server", "daemon", "start"], timeout=300)
+                log(f"daemon start rc={r.returncode} tail={r.stdout.strip()[-200:]} "
+                    f"err={r.stderr.strip()[-200:]}")
+                start_ok = r.returncode == 0
+            except Exception as e:
+                log(f"WARN daemon start: {e}")
+            ok = start_ok and wait_daemon_ready(60)
     removed = cleanup_stale_daemon_sockets()
     if removed:
         log(f"cleaned {removed} stale daemon socket(s) after restart")
@@ -3765,6 +3890,10 @@ def handle_flagged(st, affected, cfg, reason="capacity"):
             break
     previous_email = account_email(cur_id, prev_name) if cur_id else ""
     _mark_flagged(st, cur_id)
+    if cur_id:
+        _tc = st.setdefault("trigger_cooldown", {})
+        if isinstance(_tc, dict):
+            _tc[f"flaggedcur:{cur_id}"] = time.time()
     save_state(st)
     _auto_disable_account(cur_id, reason, cfg=cfg)
     pane_ids, exec_sessions = _resume_dispatch(affected, cfg)
@@ -4396,7 +4525,8 @@ def cmd_switch(args):
         print("已置顶（后续自动切换优先选此账号）。")
     if not no_restart:
         log(f"manual switch: daemon restart -> {name}")
-        restart_daemon_verified()
+        if not restart_daemon_verified():
+            print(s("daemon_restart_failed", cfg), file=sys.stderr)
     run_merge_after_switch(cfg)
     print("切号后降智检测（旗舰+luna 对照，只通知不动作）…")
     _run_degrade_check_sync(cfg)
@@ -5610,11 +5740,15 @@ def _tui_switch_worker(holder, provider_id, email):
             holder["result"] = ("err", str(r.returncode))
             return
         cfg = load_config()
+        restart_ok = True
         if cfg.get("restart_daemon", True):
             holder["stage"] = s("stage_restart_daemon", cfg)
-            restart_daemon_verified()
+            restart_ok = restart_daemon_verified()
         _schedule_degrade_check(cfg, apply_direct=True)
-        holder["result"] = ("ok", email or provider_id)
+        if not restart_ok:
+            holder["result"] = ("err", s("daemon_restart_failed", cfg))
+        else:
+            holder["result"] = ("ok", email or provider_id)
     except Exception as e:  # noqa: BLE001
         holder["result"] = ("err", f"{type(e).__name__}: {e}"[:160])
 
@@ -8070,6 +8204,7 @@ def cycle(st, cfg, from_start=False):
     # Degrade-check signal: a background check (after a switch) found the
     # account degraded / flagged. Mark it and switch away on this cycle.
     _sig = _FLAGGED_SIGNAL.pop("pending", None)
+    _sig_handled_pid = None
     if isinstance(_sig, dict) and _sig.get("account"):
         _sig_acct = _sig.get("account")
         _sig_reason = _sig.get("reason") or "degrade-check"
@@ -8080,6 +8215,25 @@ def cycle(st, cfg, from_start=False):
             log(f"EVENT degrade-check flagged current account={str(_sig_acct)[:8]} "
                 f"reasons={_sig.get('reasons')}")
             handle_flagged(st, {}, cfg, reason=_sig_reason)
+            _sig_handled_pid = _sig_acct
+            save_state(st)
+    # Current account flagged by another process (manual CLI/TUI check or a
+    # direct after-switch check): switch away instead of leaving the user on
+    # a disabled/flagged account.
+    _cur_flag_now = current_provider_id()
+    if (_cur_flag_now and _cur_flag_now in _flagged_active(st)
+            and _cur_flag_now != _sig_handled_pid):
+        _fkey = f"flaggedcur:{_cur_flag_now}"
+        _fcd = st.get("trigger_cooldown") or {}
+        _fwait = max(5, int(cfg.get("trigger_cooldown_sec", TRIGGER_COOLDOWN_SEC) or 0))
+        now_f = time.time()
+        if now_f - float(_fcd.get(_fkey, 0) or 0) >= _fwait:
+            _acfg_cur = _merged_account_cfg_from_raw(
+                load_raw_config().get("accounts"), _account_config_selectors(_cur_flag_now))
+            _r_q = str(_acfg_cur.get("disabled_reason") or "").strip() or "flagged"
+            log(f"EVENT current account flagged externally "
+                f"current={str(_cur_flag_now)[:8]} reason={_r_q}")
+            handle_flagged(st, {}, cfg, reason=_r_q)
             save_state(st)
     hit_sessions, cap_sessions = scan_rollouts(
         st, [p["session"] for p in registered], from_start=from_start)

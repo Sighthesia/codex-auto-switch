@@ -117,10 +117,16 @@ supporting feature so you can see why a switch happened (and to whom).
   `quota_rescan_min_sec` burst reuse. Quota-tier parsing handles 30-day-only
   business workspaces.
 - **Daemon lifecycle** — every switch restart is verified with
-  `daemon version` (stop/start fallback); live daemon/updater sockets are
-  never unlinked; the systemd unit uses `KillMode=process` so watcher
-  lifecycle cannot kill the Codex daemon; panes stuck on reconnect banners
-  get the daemon ensured and Ctrl+R at most once a minute.
+  `daemon version` (stop/start fallback); a failed `daemon restart` is
+  never masked by a pre-existing unmanaged app server: if the CLI reports
+  "not managed", only the `app-server --managed-daemon` process owning the
+  control socket is terminated and a fresh managed daemon is started. Live
+  daemon/updater sockets are never unlinked; the systemd unit uses
+  `KillMode=process` so watcher lifecycle cannot kill the Codex daemon;
+  panes stuck on reconnect banners get the daemon ensured and Ctrl+R at
+  most once a minute. A current account found in `flagged_accounts` (even
+  when written by another process, e.g. a manual check) is switched away
+  from on the next watcher cycle with its annotated reason preserved.
 - **Guards** — single-instance lock, per-pane trigger cooldown, max
   3 switches/hour, dry-run mode.
 - **On-demand** — by default the watcher is not resident at login: a
