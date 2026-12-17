@@ -172,13 +172,14 @@ def notify(title, body, urgency="critical"):
         log(f"WARN notify: {e}")
     return False
 
-def _notify_exhausted(st, body, key="last_quota_warn", throttle_sec=6 * 3600):
+def _notify_exhausted(st, body, key="last_quota_warn", throttle_sec=6 * 3600,
+                      title="Codex 额度耗尽，无法自动继续"):
     """Merged 'quota exhausted, cannot auto-continue' notice (#3 of 6).
     Throttled via st[key]; the clock advances only on actual delivery."""
     now = time.time()
     if st is not None and now - st.get(key, 0) <= throttle_sec:
         return False
-    if notify("Codex 额度耗尽，无法自动继续", body, "critical"):
+    if notify(title, body, "critical"):
         if st is not None:
             st[key] = now
         return True
@@ -2618,7 +2619,7 @@ def handle_exhausted(st, affected, cfg):
     if not cfg.get("auto_switch", True):
         log(f"auto_switch=false: exhausted panes={pane_ids}; not switching (prev={previous_email})")
         _notify_exhausted(st,
-                          "当前账号额度已用尽，且 auto_switch 已关闭：不会自动切换账号。请手动切换账号后继续会话。",
+                          "当前账号额度已用完，但你已关闭自动切号，工具不会自动切换。请自己切换到其他账号，再回到会话里继续。",
                           key="last_exhausted_warn", throttle_sec=3600)
         return False
     # Guard pre-check: if the anti-flap guard would trip anyway, skip the
@@ -2696,12 +2697,12 @@ def handle_exhausted(st, affected, cfg):
         usage = _usage_brief(earliest_q) if earliest_q else ""
         log(f"WAITING no usable account; earliest_reset={when} account={who}; panes={pane_ids}")
         if earliest_q:
-            body = (f"所有账号额度均不可用，没有可切换的账号。最早恢复：{who} 于 {when}"
+            body = (f"所有账号的额度都用完了，没有可切换的账号。最早恢复的是 {who}，时间 {when}"
                     + (f"（{usage}）" if usage else "")
-                    + "。有额度恢复后将自动切换并继续会话。")
+                    + "。额度一恢复，工具会自动切号并续跑等待中的会话，不用你处理。")
         else:
-            body = ("未能确认任何可用账号（额度查询失败或无候选），将持续重试；"
-                    "有额度恢复后将自动切换并继续会话。")
+            body = ("暂时找不到可用的账号（额度查询失败或没有候选账号），工具会持续重试查找。"
+                    "额度一恢复就会自动切号并续跑等待中的会话，不用你处理。")
         _notify_exhausted(st, body, key="last_exhausted_warn", throttle_sec=3600)
     else:
         # Union, don't replace: a second pane hitting the limit while
@@ -4819,7 +4820,7 @@ def cycle(st, cfg, from_start=False):
                 cooldowns.pop(pane, None)
             save_state(st)
             _notify_exhausted(st,
-                              f"已检测到会话触发额度耗尽，但当前账号额度查询失败（{err}），暂无法确认与切号；将持续重试。",
+                              f"有会话因额度不足中断了，但暂时查不到当前账号的额度（{err}），还不能确认要不要切号。工具会继续重试查询，不用你现在处理。",
                               key="last_quota_query_warn", throttle_sec=3600)
             save_state(st)
             return bool(panes)
@@ -4864,8 +4865,9 @@ def cycle(st, cfg, from_start=False):
         q = cc_quota(cur) if cur else None
         if q and q.get("ok") and ((q.get("five") or 0) >= 100 or (q.get("seven") or 0) >= 100):
             if _notify_exhausted(st,
-                                 "当前账号 5h/周额度已用尽，未检测到耗尽事件，未触发自动切换；工具将继续检测，长时间未见恢复请检查 session。",
-                                 key="last_quota_warn", throttle_sec=6 * 3600):
+                                 "当前账号额度已用完，但工具没有检测到会话因此中断，所以这次没有自动切号。如果某个会话界面确实显示额度不足，请手动切换到其他账号。",
+                                 key="last_quota_warn", throttle_sec=6 * 3600,
+                                 title="Codex 当前账号额度已用完"):
                 save_state(st)
                 log(f"WARN current account quota exhausted but no limit event seen: {q}")
     return bool(panes)
