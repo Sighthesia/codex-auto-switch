@@ -1068,9 +1068,13 @@ def login_chatgpt_web(mk, pid, email, password, totp_secret, manual_timeout=600,
         # Manual verification / CAPTCHA states: keep page open and wait.
         need_manual = False
         reason = ""
-        if "phone-verification" in url or any(x in low for x in (
-                "check your phone", "verification code we just sent", "verify your phone",
-                "whatsapp", "sent to +", "6-digit code", "enter the code we sent")):
+        # NOTE: authenticator (TOTP) pages also say "6-digit code" — they
+        # are NOT manual phone steps; the MFA branch below fills/submits
+        # them automatically. Exclude them from phone detection.
+        if ("authenticator" not in low and "mfa-challenge" not in url) and (
+                "phone-verification" in url or any(x in low for x in (
+                    "check your phone", "verification code we just sent", "verify your phone",
+                    "whatsapp", "sent to +", "6-digit code", "enter the code we sent"))):
             if "email" not in low or "phone" in low or "whatsapp" in low or "check your phone" in low:
                 need_manual = True
                 m = re.search(r"sent to ([+0-9() -]{6,})", text, re.I)
