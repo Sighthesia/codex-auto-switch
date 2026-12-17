@@ -41,17 +41,31 @@ supporting feature so you can see why a switch happened (and to whom).
 - **No-account waiting** — if every account is exhausted, it notifies once
   (desktop notification) and re-checks every 2 minutes; as soon as any
   account's quota frees up it switches and resumes automatically.
-- **Degrade check** — `codex-auto-switch check` probes the current account for
-  model degradation in three layers: connectivity (per-model latency and
+- **Degrade check** — `codex-auto-switch check` (a thin wrapper around the
+  standalone `codex-auto-switch-degrade` detector) probes the current account
+  for model degradation in four layers: connectivity (per-model latency and
   overload errors), fingerprint (Dubias number sampling judged by the official
-  `lmfpd` CLI, with a luna control), and capability (luna vs flagship on the
-  same questions). Run the full check or a single layer manually; every probe
-  is serial. After each successful switch the newest astra/sol flagship is
-  auto-checked against the luna control (full three-layer check by default)
-  in the background — notify + evidence under
-  `~/.local/state/codex-auto-switch/checks/` only, never a switch. Probe tokens
-  are read-only (current Codex account by default; `--source pi` uses pi's
-  openai-codex token).
+  `lmfpd` CLI, with a luna control), capability (luna vs flagship on the
+  same questions), and persistent (GPT-6.3 Astra is asked for both
+  `reasoning.effort=disabled` — the wire value of its new persistent effort —
+  and `high`; a degraded account routed to the luna pool rejects `disabled`
+  with `unsupported_value`, while a capacity-flagged account returns
+  `server_is_overloaded` at one or both efforts). "Selected model is at
+  capacity" (Codex's wording for `server_is_overloaded`) means the account has
+  been flagged: the detector marks it degraded, and the watcher
+  detects that error in rollouts/panes (or a degraded after-switch check),
+  records the account as flagged for 6 h, switches to the best unflagged
+  usable account and resumes the affected sessions. Run the full
+  check or a single layer manually; every probe is serial. After each
+  successful switch the configured plan (`auto` = newest astra/sol flagship,
+  `manual` = ticked models) is auto-checked against the luna control (full
+  four-layer check by default) in the background — notify + evidence under
+  `~/.local/state/codex-auto-switch/checks/`; a degraded verdict is handed to
+  the watcher, which flags the account and switches away. Probe tokens are read-only (current Codex account by default;
+  `--source pi` uses pi's openai-codex token). Probe/verdict logic lives in
+  its own stdlib-only script (`tools/degrade-check.py`, installed as
+  `codex-auto-switch-degrade`) so detection methods can be edited and shipped
+  independently of the watcher/TUI.
 - **Resume notifications** — the switch notification lists the resumed
   session(s) (title + short id); a second notification fires only after a
   new rollout `task_complete` event for a Herdr pane (or when a headless
@@ -69,7 +83,7 @@ supporting feature so you can see why a switch happened (and to whom).
   countdown). `--watch` refreshes it in place; `--json` is machine-readable.
   (The CC Switch CLI only offers per-provider quota queries; this fills the
   aggregate-view gap.)
-- **Automatic re-login** — TUI row **Re-login expired** or
+- **Automatic re-login** — the TUI **Account ops** action or
   `tools/relogin-moltskin.py --auto --all` drives the Moltskin browser
   profile named after each account through the same browser OAuth flow CC
   Switch uses (no device-code login; Team workspaces supported), validates
@@ -78,13 +92,25 @@ supporting feature so you can see why a switch happened (and to whom).
   consumes the authorize link copied by CC Switch GUI. `--add
   email---password---2FA` creates the Moltskin profile, performs the
   ChatGPT login (pause for manual SMS/email/CAPTCHA verification), and adds
-  the account + official card to CC Switch; the TUI exposes both Re-login
-  expired and Add account actions.
+  the account + official card to CC Switch. Since CC Switch 4.0.56 no longer
+  auto-creates the card from OAuth-store changes, `--add` creates the card
+  directly (GUI stopped, locks, DB backup) and reuses/repairs an existing
+  OAuth-only account with the same email; `--ensure-cards` backfills missing
+  cards. The TUI exposes both through one merged **Account ops** action
+  (target: all expired / one account / add account); the account helper
+  publishes its configurable parameters via `--describe` and the TUI renders
+  them directly.
 - **Single-source quota and token safety** — quotas come only from
   `cc-switch provider quota`; live scans are serialized with a cross-process
-  `quota.lock`, repeated trigger scans reuse the last live scan for
-  `quota_rescan_min_sec`, and the watch service forces one fresh check on
-  every start. Quota-tier parsing handles 30-day-only business workspaces.
+  `quota.lock`, and the watch service forces one fresh check on every start
+  and seeds the decision ledger from it. In the default `smart` refresh
+  mode, switch decisions rank candidates from that cached ledger and live-
+  verify only the chosen account before switching (one query instead of all
+  cards); exhausted accounts wait for the reset of the window that blocks
+  them (5h, weekly, or the configured floors) and only that account is
+  re-queried when due. `live` mode restores full per-decision scans with
+  `quota_rescan_min_sec` burst reuse. Quota-tier parsing handles 30-day-only
+  business workspaces.
 - **Daemon lifecycle** — every switch restart is verified with
   `daemon version` (stop/start fallback); live daemon/updater sockets are
   never unlinked; the systemd unit uses `KillMode=process` so watcher
@@ -197,7 +223,9 @@ the detached watcher only while Codex is running).
 codex-auto-switch status            # all official accounts: 5h/7d remaining + reset times
 codex-auto-switch status --watch    # refresh every 30s in place
 codex-auto-switch status --json     # machine-readable
-codex-auto-switch check             # degrade check, all three layers (serial, manual)
+codex-auto-switch check             # degrade check, all four layers (serial, manual)
+codex-auto-switch-degrade --plan --level full --json   # detector directly (machine-readable)
+codex-auto-switch-degrade full gpt-6.2-sol gpt-6.3-astra  # explicit models instead of the plan
 codex-auto-switch check latency [model...]    # connectivity layer only
 codex-auto-switch check fingerprint <model>   # number fingerprint + official Dubias verdict
 codex-auto-switch check capability [model...] # capability differential (luna control)
@@ -302,6 +330,7 @@ prefix), account email, or provider name.
 | Key | Default | Meaning |
 |---|---|---|
 | `auto_switch` | `true` | Master switch. Off = detect + notify only, never switch. |
+| `auto_switch_on_capacity` | `true` | Switch away when the account is flagged ("Selected model is at capacity"); flagged accounts are skipped for 6 h. |
 | `auto_continue` | `true` | Send the resume prompt to restored panes after a switch. |
 | `continue_prompt` | `"continue"` | Prompt text sent after switching. Placeholders: `{account}`, `{previous_account}`, `{pane}`. Empty string disables prompting. |
 | `restart_daemon` | `true` | Restart `codex app-server daemon` after switching. |
@@ -309,7 +338,9 @@ prefix), account email, or provider name.
 | `resume_backend` | `"auto"` | How restored sessions are continued: `auto` (Herdr panes in-TUI; pane-less sessions headless), `herdr` (in-TUI only), `exec` (terminate the session's TUI, then `codex exec resume` in the background with retries while the daemon releases its writer lock; reopen with `codex resume <id>`), `none` (switch only). |
 | `exec_resume_window_sec` | `600` | Recency window for DB-scan detection of pane-less sessions (fresh limit events in threads updated within this window). |
 | `quota_cache_ttl_sec` | `120` | Fallback TTL for the on-disk quota snapshot used by `status`/TUI display. The snapshot actually stays valid until the next quota reset (earliest upcoming 5h/7d reset at query time); this value only applies when no future reset is known. Reopening before that boundary performs no query (and no token rotation); the watcher forces one fresh check on every service start to update this snapshot, and its WAITING recheck fires at the reset boundary instead of polling. `0` = disable snapshot (always query live). |
-| `quota_rescan_min_sec` | `60` | Reuse the last live quota scan for switch decisions within this window, collapsing repeated limit-dialog triggers into one query. `0` = every decision re-queries all cards. |
+| `quota_rescan_min_sec` | `60` | Reuse the last live quota scan for switch decisions within this window in `live` mode (and burst reuse), collapsing repeated limit-dialog triggers into one query. `0` = every decision re-queries all cards. |
+| `quota_refresh_mode` | `"smart"` | `smart`: rank candidates from the cached quota ledger (seeded by the startup scan, updated on every live query), live-verify only the account about to be switched to, and re-query just the due account at its reset time while WAITING. `live`: full live scan of every card on each decision (old behaviour). |
+| `quota_decision_ttl_sec` | `1800` | Max age of the ledger's last full scan before `smart` mode falls back to a full live scan when no cached candidate survives live verification (or the ledger is missing/invalid). Single-account updates do not extend this clock; invalidated immediately on config/account-set changes or a manual/external switch. |
 | `notify` | `true` | Desktop notifications: `"all"` (everything), `"important"` (critical only: pool exhausted, switch failure, degraded verdict), or `"off"`. Legacy booleans still work (`true` → `all`, `false` → `off`). Bodies stay within 2 compact lines; Linux uses replace-in-place by category and a 5s timeout for non-critical toasts. |
 | `selection` | `"lowest_five_hour"` | Candidate ranking: `lowest_five_hour`, `lowest_weekly`, `earliest_reset`, `combined` (0.7·5h+0.3·7d), `pool_order` (per-account `priority`, lower first). |
 | `language` | `null` (auto) | UI language for `status`/TUI: `"zh"`, `"en"`, or `null` = auto-detect from locale (`en_*` → en, else zh). Switchable on the TUI Language row. Logs and desktop notifications remain Chinese. |
@@ -322,9 +353,12 @@ prefix), account email, or provider name.
 | `idle_grace_sec` | `300` | How long to stay alive after the last Codex client disappears. |
 | `degrade_check_on_switch` | `true` | Auto-run a degrade check after every successful switch (background, serial, never blocks the switch; skipped while one is running). |
 | `degrade_check_level` | `"full"` | Auto-check depth: `latency` / `fingerprint` / `full` (default full). |
-| `degrade_check_model` | `null` | Model for the auto check; `null`/`"auto"` = newest astra/sol flagship compared against the luna control. Selectable in the TUI Settings tab, which also shows the resolved auto pair. |
+| `degrade_check_models` | `[]` | Target models to check (multi-select in the TUI, all compared against luna). Empty = the script picks the newest astra/sol flagship automatically. `degrade_check_model` remains as the legacy single-model key and is migrated on load. |
 | `degrade_check_runs` | `2` | Fingerprint samples 1–3 (3 for confidence scores; 2 is a partial verdict). |
 | `degrade_check_proxy` | `null` | Proxy for probe requests, e.g. `"http://127.0.0.1:10808"` (the systemd service usually has no proxy env, so auto checks rely on it); an `https_proxy` env var wins; `null` with no env = direct. |
+| `relogin_manual_timeout` | `600` | Seconds to wait for manual SMS/email/CAPTCHA verification during `--add` (TUI: Manual verify wait). |
+| `relogin_email_profile` | `null` | Moltskin mail-profile id/name for email-OTP autofill (TUI: Email OTP profile). |
+| `relogin_no_restart_gui` | `false` | Refuse to temporarily restart a running CC Switch GUI when writing (fails instead). |
 | `accounts.<id-or-email>` | — | Per-account overrides: `enabled` (false = never an auto-switch candidate; manual `switch` still allowed), `priority`, `min_five_hour_remaining`, `min_weekly_remaining` (explicit `null` = no floor for that account, overriding the global). |
 
 Example:
@@ -354,13 +388,20 @@ and **Settings** sections. The body scrolls automatically to keep the selected
 account/setting visible; the bottom tip/message/footer lines stay fixed and
 never overwrite the last setting. The UI is bilingual (中文/English via the
 `language` config or the Language row in the TUI; default follows your
-locale). Keys:
+locale). The TUI also shows the resolved paths (home collapsed to `~`):
+**Settings → Degrade Check** has a **Degrade script** row followed by the
+helper's parameters, **Actions → Account Actions** has one merged **Account
+ops** action, the **Account script** path and its parameters, and
+**Actions → System & Service** shows the **Config path**; press Enter on a
+path row to view the full path in the message line. Helper parameters are
+rendered from each script's `--describe` JSON, so adding/renaming a script
+option only requires editing the script. Keys:
 
 | Key | Action |
 |---|---|
 | `↑`/`↓` or `j`/`k` | select account or setting |
 | `Space` | account: enable/disable · bool setting: toggle |
-| `Enter` | account: manual switch (with confirmation) · bool: toggle · enum/int: cycle · prompt text: edit (blank = auto/none) · action rows (check updates / service / **Re-login expired** / **Add account** / **Degrade check**) run |
+| `Enter` | account: manual switch (with confirmation) · bool: toggle · enum/int: cycle · prompt text: edit (blank = auto/none) · action rows (check updates / service / **Account ops** / **Degrade check**) run |
 | `r` | query the selected account (or current account when a non-account row is selected); spinner shows on that row |
 | `R` | query all accounts (spinner on every row) |
 | `p` | pin/unpin selected account |
@@ -368,7 +409,7 @@ locale). Keys:
 | `PgUp`/`PgDn`/`Home`/`End`, mouse wheel | page through rows (scrollbar shown when content overflows) |
 | `←`/`→` or `h`/`l` | adjust priority (account) · cycle strategy · step quota floor (includes `off`) |
 | `S` | open cross-account sessions list (Enter resumes there; `/` filters live by title/account/ID; Esc clears filter, then exits) |
-| `d` | run a degrade check now on the current account (flagship + luna control, three layers, background serial; opens the result panel on completion) |
+| `d` | run a degrade check now on the current account (flagship + luna control, four layers, background serial; opens the result panel on completion) |
 | `v` | open the latest degrade-check result panel (↑↓/PgUp/PgDn/Home/End/wheel scroll, Esc back) |
 | `L` | open the event log panel (latest 30 switch/resume/degrade/alert entries, collapsible accordion, Esc back) |
 | `q` | quit |
@@ -384,20 +425,29 @@ samples, auto-check model, check proxy). Enter on the **Degrade check** action (
 check on the current account for the newest flagship + luna control (serial, live
 stage in the message line); on completion a scrollable result panel opens with the
 verdict, reasons, per-model latency, fingerprint prediction/top3/luna rank/sample
-stats, and per-question capability passes (wrong answers shown). Press `v` or the
+stats, and per-question capability passes (wrong answers shown). The result list
+is an accordion: each record has a verdict badge (● green healthy, ▲ amber
+suspicious, ✕ red degraded/dead, ? muted inconclusive) and expands into a
+colour-coded, icon-prefixed detail view — verdict/account header, numbered
+judgement reasons (✓ support, ✕ degradation evidence, ▲ missing/unavailable),
+and per-layer sections with one line per model/sample/question (`✓` pass, `✕`
+fail or predicted luna, `▲` overloaded/mismatch, `•` control baseline). Press `v` or the
 **Check results** action any time to reopen the latest result; it shares the
 single-flight flag with the after-switch auto check, so they never overlap.
 Quota data loads asynchronously: the screen renders immediately, a braille
 spinner marks every row being queried, and `r`/`R` never freeze input. All
 changes write the config file immediately (the watcher hot-reloads it); a
 manual switch from the TUI goes through `cc-switch provider switch` plus the
-configured daemon restart. The **Re-login expired** action runs
-`codex-auto-switch-relogin --auto --all` in a background thread, so the UI
-stays responsive and reports the completion/failure summary at the bottom.
-The **Add account** action opens a semi-masked input line for
-`email---password---2FA` (email stays plaintext; password and 2FA show `*`;
-Ctrl+U clears, Ctrl+A/Ctrl+E jump to start/end), runs `--add` in the background, and resumes
-automatically after any manual browser verification. While add/re-login runs,
+configured daemon restart. The merged **Account ops** action picks a target with `←`/`→`: all expired
+accounts (runs `codex-auto-switch-relogin --auto --all`), a single account
+(`--auto --account`), or **Add account**. Re-login runs in a background
+thread, so the UI stays responsive and reports the completion/failure summary
+at the bottom. Add opens a semi-masked input line for `email---password---2FA`
+(email stays plaintext; password and 2FA show `*`; Ctrl+U clears,
+Ctrl+A/Ctrl+E jump to start/end), runs `--add` in the background, and resumes
+automatically after any manual browser verification. Config-valued script
+parameters (`--manual-timeout`, `--email-profile`, `--no-restart-gui`) are
+passed on every invocation. While add/re-login runs,
 the bottom message line streams the latest stage log (with elapsed time),
 and a placeholder card (email + current stage) appears at the end of the
 accounts section until the refreshed list replaces it on completion.
@@ -415,11 +465,26 @@ Moltskin profile named after the email (module set to AI Web) with encrypted
 credentials, drives
 ChatGPT email -> password -> TOTP login, waits in the visible window if SMS /
 email / CAPTCHA verification is required, then runs the browser OAuth flow,
-writes a new CC Switch account entry (backup + locks + GUI restart), waits for
-the auto-synced official card, and repairs `meta.providerType=codex_oauth`
-when the CC Switch version omits it. `--email-profile <Moltskin profile>`
-binds a webmail profile for email-OTP autofill; `--manual-timeout` controls
-how long to wait for manual verification.
+writes a new CC Switch account entry (backup + locks + GUI restart), creates
+the official card directly while the GUI is stopped (CC Switch 4.0.56 no
+longer auto-creates managed cards from OAuth-store writes), and sets
+`meta.providerType=codex_oauth`. If the email already exists in the OAuth
+store without a card, `--add` reuses that account, updates its tokens, and
+adds the missing card. `--email-profile <Moltskin profile>` binds a webmail
+profile for email-OTP autofill; `--manual-timeout` controls how long to wait
+for manual verification.
+
+Backfill missing official cards (e.g. an OAuth account CC Switch and this
+tool do not show):
+
+```bash
+codex-auto-switch-relogin --ensure-cards
+codex-auto-switch-relogin --ensure-cards 'email@example.com'
+```
+
+Lists OAuth accounts with no bound official card, backs up the CC Switch DB,
+creates the cards with the GUI stopped under locks, and restarts the GUI.
+Safe to run repeatedly.
 
 Delete an existing account (the Moltskin profile is kept):
 
@@ -488,20 +553,24 @@ profile per account email.
   The watcher/status path never exchanges refresh tokens, calls
   `backend-api/wham/usage` itself, or writes the CC Switch OAuth store —
   CC Switch owns token rotation, locking, and persistence there. The
-  explicit `relogin-moltskin.py --auto/--add` helper is the sole exception:
-  it atomically updates the OAuth store under `quota.lock` +
-  `state-mutation.lock` with a backup and restarts the GUI. A card missing
-  `meta.providerType` still uses the unavailable path in the watcher, but
-  `--add` repairs `providerType=codex_oauth` on the newly auto-created card.
+  explicit `relogin-moltskin.py --auto/--add/--ensure-cards` helper is the
+  sole exception: it atomically updates the OAuth store under `quota.lock` +
+  `state-mutation.lock` with a backup and restarts the GUI, and creates or
+  repairs the bound official provider cards in SQLite while the GUI is
+  stopped (`--add` / `--ensure-cards`). A card missing `meta.providerType`
+  still uses the unavailable path in the watcher until repaired.
   If the refresh token is expired, the account shows unavailable until
   re-login.
 - Every `cc-switch provider quota` invocation may exchange and rotate the
   account's refresh token. Overlapping or frequent queries can therefore
   trip OpenAI's refresh-token reuse detection and invalidate logins.
   Live queries are serialized across processes with `quota.lock`, bursty
-  trigger scans reuse the last live scan for `quota_rescan_min_sec`, and
-  the service forces exactly one fresh check on every start (after that the
-  display snapshot and decision cache avoid repeat queries). Account labels
+  trigger scans reuse the last live scan for `quota_rescan_min_sec` (in
+  `live` mode), and the service forces exactly one fresh check on every
+  start; after that the display snapshot and the decision ledger
+  (`quota_refresh_mode=smart`) avoid repeat full scans: only the account
+  chosen for switching is live-verified, and WAITING wakes at the blocking
+  window's reset to query that single account. Account labels
   always resolve from the card's bound OAuth account, never the card's
   display name. Every view is stamped with the query time
   (`数据来源 … 更新于 HH:MM:SS` / title bar), so a GUI/tool divergence is

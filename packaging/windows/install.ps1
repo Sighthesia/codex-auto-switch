@@ -14,6 +14,12 @@ $DestDir = Join-Path $env:LOCALAPPDATA "Programs\codex-auto-switch"
 New-Item -ItemType Directory -Force -Path $DestDir | Out-Null
 $Script = Join-Path $DestDir "codex-auto-switch.py"
 Copy-Item $Src $Script -Force
+$ToolsDir = Join-Path $DestDir "tools"
+New-Item -ItemType Directory -Force -Path $ToolsDir | Out-Null
+$DegradeSrc = Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) "..\..\tools\degrade-check.py"
+if (Test-Path $DegradeSrc) {
+    Copy-Item $DegradeSrc (Join-Path $ToolsDir "degrade-check.py") -Force
+}
 
 # Seed on-demand config if absent (%APPDATA%\codex-auto-switch\config.json)
 $ConfigDir = Join-Path $env:APPDATA "codex-auto-switch"

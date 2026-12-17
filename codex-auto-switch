@@ -57,8 +57,17 @@ USAGE_CODES = ("usage_limit_exceeded", "subscription_sharing_usage_limit_exceede
                "subscription_sharing_usage_unavailable")
 PANE_MARKERS = ("hit your usage limit", "usage limit exceeded", "usage_limit_exceeded",
                 "rate limit exceeded", "out of credits", "limit reached")
+# "Selected model is at capacity" (Codex wording for server_is_overloaded) means
+# the account has been flagged: detect it, mark the account and switch away.
+CAPACITY_CODES = ("server_overloaded", "upstream_unavailable", "model_at_capacity",
+                  "capacity_exceeded", "policy_capacity_unavailable")
+CAPACITY_MARKERS = ("selected model is at capacity",
+                    "policy-restricted capacity is unavailable")
+CAPACITY_PHRASES = CAPACITY_MARKERS + ("currently overloaded", "server_is_overloaded")
+FLAGGED_ACCOUNT_TTL_SEC = 6 * 3600  # keep a flagged account out of auto-picks for 6h
 SELECTIONS = ("lowest_five_hour", "lowest_weekly", "earliest_reset", "combined", "pool_order")
 RESUME_BACKENDS = ("auto", "herdr", "exec", "none")
+QUOTA_REFRESH_MODES = ("smart", "live")
 RESUME_ONLY_WINDOW_SEC = 1800  # a just-switched account makes older limit events resume-only
 
 DEFAULT_CONFIG = {
@@ -71,6 +80,11 @@ DEFAULT_CONFIG = {
     "exec_resume_window_sec": 600,  # DB-scan detection recency window
     "quota_cache_ttl_sec": 120,  # snapshot fallback TTL when no future reset known; 0 = disable snapshot
     "quota_rescan_min_sec": 60,  # reuse the last live scan for decisions within this window (burst collapse)
+    # "smart": pick candidates from a cached quota ledger, live-verify only
+    # the chosen account before switching, and wake per-account at its
+    # reset time; "live": full live scan of every card on each decision.
+    "quota_refresh_mode": "smart",
+    "quota_decision_ttl_sec": 1800,  # max ledger age before smart mode falls back to a full live scan
     "notify": True,
     "selection": "lowest_five_hour",
     "language": None,  # null = auto-detect from locale (en_* -> en, else zh)
@@ -84,11 +98,16 @@ DEFAULT_CONFIG = {
     "quota_periodic_sec": 300,
     "exit_when_idle": False,
     "idle_grace_sec": 300,
-    "degrade_check_on_switch": True,  # run a degrade check after every successful switch (flagship vs luna)
+    "degrade_check_on_switch": True,  # run a degrade check after every successful switch
+    "auto_switch_on_capacity": True,  # switch away when the account is flagged (at capacity)
     "degrade_check_level": "full",  # latency | fingerprint | full
-    "degrade_check_model": None,  # None/"auto" = newest astra/sol flagship vs luna control
+    "degrade_check_models": [],  # ticked target models; [] = auto newest flagship + luna control
+    "degrade_check_model": None,  # legacy single-model key (migrated into degrade_check_models)
     "degrade_check_runs": 2,  # fingerprint samples 1-3 (3 needed for confidence)
     "degrade_check_proxy": None,  # optional http(s) proxy for probe requests; None = environment proxy vars
+    "relogin_manual_timeout": 600,  # seconds to wait for manual verification during --add
+    "relogin_email_profile": None,  # Moltskin mail-profile id/name for email OTP autofill
+    "relogin_no_restart_gui": False,  # refuse to temporarily restart a running CC Switch GUI
     "accounts": {},
 }
 # Fallback aliases (config values always take precedence).
@@ -97,7 +116,8 @@ WAIT_POLL_SEC = DEFAULT_CONFIG["wait_poll_sec"]
 TRIGGER_COOLDOWN_SEC = DEFAULT_CONFIG["trigger_cooldown_sec"]
 QUOTA_PERIODIC_SEC = DEFAULT_CONFIG["quota_periodic_sec"]
 BOOL_KEYS = ("auto_switch", "auto_continue", "restart_daemon", "exit_when_idle",
-             "merge_sessions_on_switch", "degrade_check_on_switch")
+             "merge_sessions_on_switch", "degrade_check_on_switch",
+             "auto_switch_on_capacity", "relogin_no_restart_gui")
 DEGRADE_LEVELS = ("latency", "fingerprint", "full")
 INT_RANGES = {
     "min_five_hour_remaining": (0, 100), "min_weekly_remaining": (0, 100),
@@ -107,9 +127,11 @@ INT_RANGES = {
     "exec_resume_window_sec": (60, 86400),
     "quota_cache_ttl_sec": (0, 3600),
     "quota_rescan_min_sec": (0, 3600),
+    "quota_decision_ttl_sec": (60, 86400),
     "degrade_check_runs": (1, 3),
+    "relogin_manual_timeout": (30, 3600),
 }
-STR_KEYS = ("continue_prompt", "pinned_account")
+STR_KEYS = ("continue_prompt", "pinned_account", "relogin_email_profile")
 
 VERSION = "0.2.0"
 DRY_RUN = False
@@ -373,13 +395,19 @@ def _valid_value(key, value):
         lo, hi = INT_RANGES[key]
         return isinstance(value, int) and not isinstance(value, bool) and lo <= value <= hi
     if key in STR_KEYS:
-        return value is None and key == "pinned_account" or isinstance(value, str)
+        return ((value is None and key in ("pinned_account", "relogin_email_profile"))
+                or isinstance(value, str))
     if key == "selection":
         return value in SELECTIONS
     if key == "resume_backend":
         return value in RESUME_BACKENDS
+    if key == "quota_refresh_mode":
+        return value in QUOTA_REFRESH_MODES
     if key == "degrade_check_level":
         return value in DEGRADE_LEVELS
+    if key == "degrade_check_models":
+        return (isinstance(value, list) and len(value) <= 64
+                and all(isinstance(m, str) and m.strip() for m in value))
     if key in ("degrade_check_model", "degrade_check_proxy"):
         return value is None or isinstance(value, str)
     if key == "accounts":
@@ -399,6 +427,12 @@ def load_config():
         elif key not in _WARNED_CONFIG:
             _WARNED_CONFIG.add(key)
             log(f"WARN config key {key} invalid value {value!r}; using default")
+    # Migrate the legacy single model key into the model list (the list is now
+    # the sole switch: non-empty = manual targets, empty = auto flagship).
+    legacy = cfg.get("degrade_check_model")
+    if not cfg.get("degrade_check_models") and isinstance(legacy, str) \
+            and legacy.strip() and legacy.strip().lower() not in ("auto", "自动"):
+        cfg["degrade_check_models"] = [legacy.strip()]
     if isinstance(cfg.get("accounts"), dict):
         cleaned = {}
         for acct, acfg in cfg["accounts"].items():
@@ -447,16 +481,23 @@ _STR = {
         "load_failed": "额度查询失败: {err}",
         "accounts_hint": "账号（↑↓选择 · 空格启用/停用 · p置顶 · Enter手动切换 · ←→调优先级 · x删除）",
         "pol_auto_switch": "自动切换", "pol_auto_continue": "自动续跑",
+        "pol_auto_switch_capacity": "被标记时切号",
         "pol_restart_daemon": "重启daemon", "pol_notify": "通知",
-        "pol_selection": "选择策略", "pol_resume_backend": "续跑后端", "pol_five_floor": "5h剩门槛",
+        "pol_selection": "选择策略", "pol_resume_backend": "续跑后端", "pol_quota_refresh": "额度刷新模式",
+        "pol_five_floor": "5h剩门槛",
         "pol_weekly_floor": "周剩门槛", "pol_continue_prompt": "续跑提示词",
         "pol_language": "语言",
         "pol_degrade_on_switch": "切号后自动检测", "pol_degrade_level": "自动检测层级",
-        "pol_degrade_runs": "指纹采样数", "pol_degrade_model": "自动检测模型",
-        "pol_degrade_proxy": "检测代理",
+        "pol_degrade_runs": "指纹采样数",
+        "pol_degrade_models": "检测模型", "pol_degrade_selected": "已选模型",
+        "degrade_models_loading": "获取中…", "degrade_models_none": "无可用模型",
+        "degrade_models_empty_hint": "未勾选，自动选最新 astra/sol 旗舰",
+        "info_degrade_script": "检测脚本", "info_relogin_script": "账号脚本",
+        "info_config_path": "配置路径",
+        "path_missing": "未找到",
         "row_version": "版本", "row_autostart": "自启动方案",
         "row_check_update": "检查更新", "row_service_toggle": "服务启停",
-        "row_relogin": "重登录失效账号",
+        "row_account_ops": "账号维护",
         "relogin_hint": "按 Enter 自动重登录",
         "relogin_running": "正在自动重登录…",
         "relogin_none": "没有失效账号",
@@ -482,7 +523,7 @@ _STR = {
         "ev_badge_check": "● 检测", "ev_badge_alert": "! 告警",
         "ev_badge_switch": "↻ 切号", "ev_badge_resume": "▶ 续跑",
         "ev_badge_event": "· 事件",
-        "row_add_account": "新增账号",
+        "target_add_account": "新增账号",
         "add_hint": "按 Enter 粘贴凭据",
         "add_prompt": "新增账号（邮箱---密码---2FA密钥）: ",
         "add_running": "正在新增账号…（如遇人工验证请在浏览器窗口完成）",
@@ -505,8 +546,6 @@ _STR = {
         "check_now": "按 Enter 检查", "running": "运行中", "stopped": "已停止",
         "scheme_ondemand": "按需(timer)", "scheme_always": "常驻(service)", "scheme_manual": "手动",
         "lang_auto": "auto(自动)",
-        "degrade_model_auto_fmt": "自动（{model} 对比 {luna}）",
-        "degrade_model_auto_generic": "自动（最新 astra/sol 对比 luna）",
         "confirm_switch": "切换到 {email}？ [y/N]",
         "executing": "执行中：切换到 {email} …",
         "stage_restart_daemon": "重启 Codex daemon…",
@@ -596,16 +635,23 @@ _STR = {
         "load_failed": "Quota load failed: {err}",
         "accounts_hint": "Accounts (↑↓ select · Space enable/disable · p pin · Enter switch manually · ←→ priority · x delete)",
         "pol_auto_switch": "Auto-switch", "pol_auto_continue": "Auto-continue",
+        "pol_auto_switch_capacity": "Switch when flagged",
         "pol_restart_daemon": "Restart daemon", "pol_notify": "Notify",
-        "pol_selection": "Selection", "pol_resume_backend": "Resume backend", "pol_five_floor": "5h floor",
+        "pol_selection": "Selection", "pol_resume_backend": "Resume backend", "pol_quota_refresh": "Quota refresh",
+        "pol_five_floor": "5h floor",
         "pol_weekly_floor": "Weekly floor", "pol_continue_prompt": "Resume prompt",
         "pol_language": "Language",
         "pol_degrade_on_switch": "Check after switch", "pol_degrade_level": "Auto-check level",
-        "pol_degrade_runs": "Fingerprint samples", "pol_degrade_model": "Auto-check model",
-        "pol_degrade_proxy": "Check proxy",
+        "pol_degrade_runs": "Fingerprint samples",
+        "pol_degrade_models": "Check models", "pol_degrade_selected": "Selected models",
+        "degrade_models_loading": "loading…", "degrade_models_none": "no models found",
+        "degrade_models_empty_hint": "none ticked: auto newest astra/sol flagship",
+        "info_degrade_script": "Degrade script", "info_relogin_script": "Account script",
+        "info_config_path": "Config path",
+        "path_missing": "not found",
         "row_version": "Version", "row_autostart": "Autostart",
         "row_check_update": "Check updates", "row_service_toggle": "Service",
-        "row_relogin": "Re-login expired",
+        "row_account_ops": "Account ops",
         "relogin_hint": "Press Enter to run",
         "relogin_running": "Re-logging in…",
         "relogin_none": "No expired accounts",
@@ -631,7 +677,7 @@ _STR = {
         "ev_badge_check": "● check", "ev_badge_alert": "! alert",
         "ev_badge_switch": "↻ switch", "ev_badge_resume": "▶ resume",
         "ev_badge_event": "· event",
-        "row_add_account": "Add account",
+        "target_add_account": "Add account",
         "add_hint": "Enter credential",
         "add_prompt": "Add account (email---password---2FA): ",
         "add_running": "Adding account… (finish any verification in the browser)",
@@ -654,8 +700,6 @@ _STR = {
         "check_now": "Press Enter to check", "running": "Running", "stopped": "Stopped",
         "scheme_ondemand": "On-demand (timer)", "scheme_always": "Always-on (service)", "scheme_manual": "Manual",
         "lang_auto": "auto",
-        "degrade_model_auto_fmt": "auto ({model} vs {luna})",
-        "degrade_model_auto_generic": "auto (latest astra/sol vs luna)",
         "confirm_switch": "Switch to {email}? [y/N]",
         "executing": "Switching to {email}…",
         "stage_restart_daemon": "Restarting Codex daemon…",
@@ -836,6 +880,24 @@ def save_state(st):
             merged = [t for t in merged if now_s - t < 3600]
             if merged or st.get("switch_times") or disk.get("switch_times"):
                 st["switch_times"] = merged
+            # Same-field union for flagged accounts: an older watcher copy or
+            # a concurrent manual check may hold a stale in-memory state.
+            # Never let such a writer silently clear a capacity flag.
+            disk_flagged = disk.get("flagged_accounts")
+            local_flagged = st.get("flagged_accounts")
+            fmerged = {}
+            for src in (disk_flagged, local_flagged):
+                if not isinstance(src, dict):
+                    continue
+                for pid, ts in src.items():
+                    try:
+                        ts_f = float(ts)
+                    except (TypeError, ValueError):
+                        continue
+                    if now_s - ts_f < FLAGGED_ACCOUNT_TTL_SEC:
+                        fmerged[pid] = max(fmerged.get(pid, 0), ts_f)
+            if fmerged or disk_flagged or local_flagged:
+                st["flagged_accounts"] = fmerged
         tmp = STATE_FILE.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(st, indent=1, ensure_ascii=False), encoding="utf-8")
         os.replace(tmp, STATE_FILE)
@@ -1098,6 +1160,20 @@ def _load_quota_snapshot(fallback_ttl=120):
         if not isinstance(results, list) or not results:
             return None
         by_id = {q.get("id"): q for q in results if isinstance(q, dict)}
+        # A provider card added/removed since the snapshot was written must
+        # invalidate the cache immediately, otherwise a newly added account
+        # stays invisible until the next quota reset boundary.
+        try:
+            con = sqlite3.connect(f"file:{CC_DB}?mode=ro", uri=True)
+            try:
+                cur_ids = {r[0] for r in con.execute(
+                    "SELECT id FROM providers WHERE app_type='codex' AND category='official'")}
+            finally:
+                con.close()
+        except Exception:
+            cur_ids = set()
+        if cur_ids and set(by_id) != cur_ids:
+            return None
         cands = [by_id[cid] for cid in cand_ids if cid in by_id]
         valid_until = d.get("valid_until")
         if not isinstance(valid_until, (int, float)):
@@ -1134,6 +1210,21 @@ def _save_quota_snapshot(results, cands, fallback_ttl=120, cfg=None):
     except Exception:
         pass
 
+def _invalidate_quota_snapshot():
+    """Drop the display snapshot after an account switch.
+
+    The cached results carry the `current` marker from the account that was
+    active when the snapshot was taken; without invalidating it here `status`
+    keeps showing the previous account until the reset-anchored TTL expires.
+    """
+    try:
+        QUOTA_CACHE_FILE.unlink()
+    except OSError:
+        pass
+    _SNAP_META.update({"saved_at": 0, "valid_until": 0, "from_cache": False,
+                       "queried_at_max": 0, "cfg_snapshot": None})
+
+
 def scan_candidates_cached(cfg, force=False):
     """Display-path scan with a reset-anchored on-disk snapshot: until the
     next quota reset (valid_until), reopening renders the snapshot with no
@@ -1158,6 +1249,279 @@ def scan_candidates_cached(cfg, force=False):
                                "queried_at_max": snap[4].get("queried_at_max", 0),
                                "cfg_snapshot": snap[4].get("cfg_snapshot")})
     return results, cands, False
+
+# ---------------- Decision quota ledger (smart refresh) ----------------
+# Smart mode keeps the last live per-account quota snapshot in state.json
+# (the "ledger"). Switching decisions rank candidates from the ledger and
+# live-verify only the account about to be used, so a normal switch costs
+# one quota query instead of one per official card. Exhausted accounts
+# carry a per-account wake time derived from the reset of the window that
+# actually blocks them, so WAITING polls only the account whose reset is due.
+
+def _decision_cfg_key(cfg):
+    """Selection-relevant config subset; any change invalidates the ledger."""
+    return json.dumps({
+        "selection": cfg.get("selection"),
+        "min_five_hour_remaining": cfg.get("min_five_hour_remaining"),
+        "min_weekly_remaining": cfg.get("min_weekly_remaining"),
+        "pinned_account": cfg.get("pinned_account"),
+        "accounts": cfg.get("accounts") or {},
+    }, sort_keys=True, ensure_ascii=False)
+
+def _ledger_rows(st, cfg):
+    """(raw_rows, None) when the ledger covers exactly the current official
+    cards under the current config, else (None, reason)."""
+    led = st.get("quota_ledger") if isinstance(st, dict) else None
+    if not isinstance(led, dict):
+        return None, "missing"
+    if led.get("cfg_key") != _decision_cfg_key(cfg):
+        return None, "config-changed"
+    ids_now = sorted(pid for pid, _ in official_providers())
+    if not ids_now:
+        return None, "no-accounts"
+    if sorted(led.get("ids") or []) != ids_now:
+        return None, "accounts-changed"
+    by = {q.get("id"): q for q in (led.get("results") or [])
+          if isinstance(q, dict) and q.get("id")}
+    if any(i not in by for i in ids_now):
+        return None, "incomplete"
+    return [by[i] for i in ids_now], None
+
+def _ledger_store_full(st, raw, cfg):
+    ids = sorted(pid for pid, _ in official_providers())
+    by = {q["id"]: dict(q) for q in raw
+          if isinstance(q, dict) and q.get("id")}
+    rows = [by[i] for i in ids if i in by]
+    now = time.time()
+    st["quota_ledger"] = {
+        "saved_at": now,
+        "full_scan_at": now,
+        "cfg_key": _decision_cfg_key(cfg),
+        "ids": ids,
+        "results": rows,
+    }
+    return rows
+
+def _ledger_upsert_rows(st, updates):
+    """Merge fresh single-account results into the ledger without resetting
+    full_scan_at (which tracks the last complete live scan for TTL)."""
+    led = st.get("quota_ledger")
+    if not isinstance(led, dict):
+        return False
+    ids = sorted(pid for pid, _ in official_providers())
+    by = {q.get("id"): q for q in (led.get("results") or [])
+          if isinstance(q, dict) and q.get("id")}
+    changed = False
+    for q in updates or []:
+        if isinstance(q, dict) and q.get("id"):
+            by[q["id"]] = dict(q)
+            changed = True
+    if changed:
+        led["results"] = [by[i] for i in ids if i in by]
+        led["ids"] = ids
+    return changed
+
+def _full_live_scan_for_decision(st, cfg, reason):
+    log(f"ACTION quota full scan ({reason})")
+    raw = _live_quota_raw()
+    _ledger_store_full(st, raw, cfg)
+    return raw
+
+def _flagged_active(st, now=None):
+    """{account_id: flagged_ts} still inside FLAGGED_ACCOUNT_TTL_SEC."""
+    fa = (st or {}).get("flagged_accounts") if isinstance(st, dict) else None
+    if not isinstance(fa, dict):
+        return {}
+    now = time.time() if now is None else now
+    out = {}
+    for pid, ts in fa.items():
+        try:
+            if isinstance(ts, (int, float)) and now - float(ts) < FLAGGED_ACCOUNT_TTL_SEC:
+                out[pid] = float(ts)
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def _mark_flagged(st, pid, now=None):
+    if not isinstance(st, dict) or not pid:
+        return
+    now = time.time() if now is None else now
+    fa = _flagged_active(st, now)
+    fa[pid] = now
+    st["flagged_accounts"] = fa
+
+
+def _filter_flagged(cands, st):
+    flagged = set(_flagged_active(st))
+    if not flagged:
+        return list(cands or [])
+    return [c for c in (cands or []) if c.get("id") not in flagged]
+
+
+def _smart_select_candidates(st, cfg, on_full_scan=None, exclude=None):
+    """(results, cands) for a switch decision using the cached ledger.
+
+    Each cached candidate is verified with one live query before it is
+    offered (other clients may have drained it since the cache was
+    written). If no cached candidate survives verification and the ledger
+    is older than quota_decision_ttl_sec, fall back to one full live scan.
+    `exclude` holds account ids that must not be picked (flagged accounts).
+    """
+    ex = set(exclude or ())
+
+    def _keep(cands):
+        return [c for c in cands if c.get("id") not in ex] if ex else cands
+
+    rows, why = _ledger_rows(st, cfg)
+    if rows is None:
+        if on_full_scan:
+            on_full_scan()
+        raw = _full_live_scan_for_decision(st, cfg, why)
+        results, cands = _quota_view(raw, cfg)
+        return results, _keep(cands)
+    raw = rows
+    tried = set()
+    while True:
+        results, cands = _quota_view(raw, cfg)
+        cands = _keep(cands)
+        nxt = next((c for c in cands if c["id"] not in tried), None)
+        if nxt is None:
+            break
+        cid = nxt["id"]
+        tried.add(cid)
+        label = nxt.get("email") or nxt.get("name") or cid
+        try:
+            ql = cc_quota(cid, max_age=10)
+        except Exception as e:
+            ql = {"id": cid, "name": nxt.get("name") or cid, "ok": False,
+                  "five": None, "seven": None, "resets5": None, "resets7": None,
+                  "error": f"{type(e).__name__}: {e}"}
+        _ledger_upsert_rows(st, [ql])
+        rows2, _why2 = _ledger_rows(st, cfg)
+        if rows2 is not None:
+            raw = rows2
+        ok = (usable(ql, cfg) and ql.get("id") != current_provider_id()
+              and ql.get("id") not in ex)
+        log(f"quota verify {label}: ok={ql.get('ok')} five={ql.get('five')} "
+            f"seven={ql.get('seven')} usable={bool(ok)}")
+        if ok:
+            results, cands = _quota_view(raw, cfg)
+            cands = _keep(cands)
+            for i, c in enumerate(cands):
+                if c["id"] == cid:
+                    if i:
+                        cands.insert(0, cands.pop(i))
+                    break
+            return results, cands
+    led = st.get("quota_ledger") or {}
+    full_at = float(led.get("full_scan_at") or led.get("saved_at") or 0)
+    ttl = int(cfg.get("quota_decision_ttl_sec",
+                      DEFAULT_CONFIG["quota_decision_ttl_sec"]) or 0)
+    if ttl <= 0 or time.time() - full_at > ttl:
+        if on_full_scan:
+            on_full_scan()
+        raw = _full_live_scan_for_decision(
+            st, cfg, "cache-stale" if ttl > 0 else "ttl-disabled")
+        results, cands = _quota_view(raw, cfg)
+        return results, _keep(cands)
+    results, cands = _quota_view(raw, cfg)
+    return results, _keep(cands)
+
+def _ts_to_iso(ts):
+    if ts is None:
+        return None
+    return datetime.fromtimestamp(float(ts), timezone.utc).isoformat().replace("+00:00", "Z")
+
+def _account_recovery_at(q, cfg, now):
+    """(epoch_or_None, why) when an unusable account could next become
+    usable. Considers the window that actually blocks it: 5h reset, weekly
+    reset, or the configured remaining floors."""
+    acfg = account_cfg_for(q, cfg)
+    if not acfg.get("enabled", True):
+        return None, "disabled"
+    if not q.get("ok") or q.get("five") is None:
+        return None, "retry"
+    five_min, seven_min = effective_thresholds(q, cfg)
+    reasons, waits = [], []
+    five_blocked = (q["five"] >= 100
+                    or (five_min is not None and (100 - q["five"]) < five_min))
+    seven = q.get("seven")
+    seven_blocked = ((seven is not None and seven >= 100)
+                     or (seven_min is not None and seven is not None
+                         and (100 - seven) < seven_min))
+    if five_blocked:
+        dt = parse_iso(q.get("resets5"))
+        if dt is None:
+            return None, "retry"
+        waits.append(dt.timestamp())
+        reasons.append("five")
+    if seven_blocked:
+        dt = parse_iso(q.get("resets7"))
+        if dt is None:
+            return None, "retry"
+        waits.append(dt.timestamp())
+        reasons.append("seven")
+    if not waits:
+        return None, "retry"
+    return max(waits), "+".join(reasons) + "_reset"
+
+def _recovery_plan(results, cfg, floor_pids=(), floor_delay=60):
+    """{account_id: {"at": epoch, "why": ...}} for every currently unusable
+    account, clamped so just-queried accounts are not re-queried in a loop
+    when their cached reset time is already in the past."""
+    now = time.time()
+    fallback = max(30, int(cfg.get("wait_poll_sec", WAIT_POLL_SEC) or WAIT_POLL_SEC))
+    floor_at = now + max(0, floor_delay)
+    floor_pids = set(floor_pids or ())
+    plan = {}
+    for q in results or []:
+        if not isinstance(q, dict) or not q.get("id"):
+            continue
+        if usable(q, cfg):
+            continue
+        at, why = _account_recovery_at(q, cfg, now)
+        if why == "disabled":
+            continue
+        if at is None:
+            at, why = now + fallback, "retry"
+        at = float(at)
+        if q["id"] in floor_pids and at <= now:
+            at = floor_at
+        plan[q["id"]] = {"at": at, "why": why}
+    return plan
+
+def _plan_earliest(plan):
+    if not plan:
+        return None, None
+    pid = min(plan, key=lambda k: plan[k]["at"])
+    return pid, plan[pid]["at"]
+
+def _apply_waiting_plan(st, cfg, results, floor_pids=()):
+    plan = _recovery_plan(results, cfg, floor_pids=floor_pids,
+                          floor_delay=max(30, int(cfg.get("quota_rescan_min_sec", 60) or 60)))
+    pid_e, ts_e = _plan_earliest(plan)
+    w = st.get("waiting")
+    if isinstance(w, dict):
+        w["earliest_reset"] = _ts_to_iso(ts_e)
+        w["reset_plan"] = plan
+    return plan, pid_e, ts_e
+
+def _waiting_due_accounts(st, cfg, now):
+    """None when no reset_plan exists (legacy/live waiting); otherwise the
+    list of due account ids (possibly empty)."""
+    plan = (st.get("waiting") or {}).get("reset_plan")
+    if not isinstance(plan, dict) or not plan:
+        return None
+    due = []
+    for pid, ent in plan.items():
+        try:
+            at = float((ent or {}).get("at") or 0)
+        except (TypeError, ValueError):
+            at = 0.0
+        if now >= at:
+            due.append(pid)
+    return sorted(due)
 
 # ---------------- Herdr ----------------
 
@@ -1388,6 +1752,10 @@ def pane_marker_hit(pane):
     low = _pane_screen_text(pane).lower()
     return any(m in low for m in PANE_MARKERS)
 
+def pane_capacity_hit(pane):
+    low = _pane_screen_text(pane).lower()
+    return any(m in low for m in CAPACITY_MARKERS)
+
 # ---------------- Rollout events ----------------
 
 def rollout_paths(session_ids):
@@ -1404,10 +1772,10 @@ def rollout_paths(session_ids):
     return paths
 
 def scan_rollouts(st, session_ids, from_start=False):
-    """Advance offsets; return set of session ids with new usage-limit completions."""
+    """Advance offsets; return (limit_hits, capacity_hits) session id sets."""
     offsets = st.setdefault("rollout_offsets", {})
     paths = rollout_paths(session_ids)
-    hit = set()
+    hit, flagged = set(), set()
     for sid in session_ids:
         path = paths.get(sid)
         if not path or not os.path.exists(path):
@@ -1441,11 +1809,17 @@ def scan_rollouts(st, session_ids, from_start=False):
             payload = obj.get("payload") or {}
             if payload.get("type") != "task_complete":
                 continue
-            code = ((payload.get("error") or {}).get("codex_error_info") or "")
+            err = payload.get("error")
+            err = err if isinstance(err, dict) else {}
+            code = err.get("codex_error_info") or ""
             if _is_usage_limit_code(code):
                 hit.add(sid)
                 log(f"EVENT usage-limit completion session={sid} code={code}")
-    return hit
+            elif _error_is_capacity(err):
+                flagged.add(sid)
+                log(f"EVENT capacity-flagged completion session={sid} code={code} "
+                    f"msg={str(err.get('message') or '')[:80]}")
+    return hit, flagged
 
 def thread_info(sid):
     """(rollout_path, cwd) for a thread id, or None."""
@@ -1523,22 +1897,42 @@ def _is_usage_limit_code(code):
     code = code or ""
     return code in USAGE_CODES or ("usage" in code and "limit" in code)
 
-def _last_completion_code(path):
-    """codex_error_info of the most recent task_complete in the rollout
-    tail; '' = completed ok, None = none found / unreadable. Used as a
-    final gate so continue is only sent to sessions whose last turn
-    actually ended on a usage limit."""
+def _is_flag_code(code):
+    """CodexErrorInfo values that mean the account is flagged/at capacity."""
+    c = str(code or "").lower()
+    return c in CAPACITY_CODES or "capacity" in c or "overloaded" in c
+
+def _is_resumable_code(code):
+    return _is_usage_limit_code(code) or _is_flag_code(code)
+
+def _error_is_capacity(err):
+    """True when a task_complete error means the account is flagged
+    (Codex shows 'Selected model is at capacity' for server_is_overloaded)."""
+    if not isinstance(err, dict):
+        return False
+    code = err.get("codex_error_info") or ""
+    msg = str(err.get("message") or "").lower()
+    return _is_flag_code(code) or any(p in msg for p in CAPACITY_PHRASES)
+
+def _error_is_resumable(err):
+    if not isinstance(err, dict):
+        return False
+    return (_is_usage_limit_code(err.get("codex_error_info") or "")
+            or _error_is_capacity(err))
+
+def _last_completion_error(path):
+    """(found, error_dict) of the most recent task_complete in the rollout
+    tail. found=False when none/unreadable; error_dict={} for a clean turn."""
     if not path:
-        return None
+        return False, None
     try:
         size = os.path.getsize(path)
         with open(path, "rb") as f:
             f.seek(max(0, size - 2_000_000))
             data = f.read()
     except OSError:
-        return None
-    found = False
-    code = ""
+        return False, None
+    found, err = False, None
     for raw in data.splitlines():
         if b"task_complete" not in raw:
             continue
@@ -1552,12 +1946,32 @@ def _last_completion_code(path):
         if payload.get("type") != "task_complete":
             continue
         found = True
-        code = ((payload.get("error") or {}).get("codex_error_info") or "")
-    return code if found else None
+        e = payload.get("error")
+        err = e if isinstance(e, dict) else {}
+    return (found, err) if found else (False, None)
 
-def _rollout_completion_since(path, offset):
-    """Return None if no new task_complete event; '' for success, or the
-    codex_error_info code for a failed turn."""
+def _last_completion_code(path):
+    """codex_error_info of the most recent task_complete in the rollout
+    tail; '' = completed ok, None = none found / unreadable. Used as a
+    final gate so continue is only sent to sessions whose last turn
+    actually ended on a usage limit."""
+    found, err = _last_completion_error(path)
+    if not found:
+        return None
+    return (err or {}).get("codex_error_info") or ""
+
+def _last_completion_resumable(path):
+    """None if no task_complete/unreadable; True if the last turn ended on a
+    usage-limit or flagged/capacity error (resumable after a switch); False
+    for a clean turn or any other error."""
+    found, err = _last_completion_error(path)
+    if not found:
+        return None
+    return _error_is_resumable(err)
+
+def _rollout_completion_error_since(path, offset):
+    """None if no new task_complete event; {} for a clean turn, else the
+    payload error dict."""
     if not path:
         return None
     try:
@@ -1582,9 +1996,17 @@ def _rollout_completion_since(path, offset):
         payload = obj.get("payload") or {}
         if payload.get("type") != "task_complete":
             continue
-        code = ((payload.get("error") or {}).get("codex_error_info") or "")
-        return code
+        e = payload.get("error")
+        return e if isinstance(e, dict) else {}
     return None
+
+def _rollout_completion_since(path, offset):
+    """Return None if no new task_complete event; '' for success, or the
+    codex_error_info code for a failed turn."""
+    err = _rollout_completion_error_since(path, offset)
+    if err is None:
+        return None
+    return err.get("codex_error_info") or ""
 
 def _add_resume_watch(st, kind, pane, sid, email, seen_busy=False,
                       rollout_path="", rollout_offset=0, prompt=""):
@@ -1666,16 +2088,19 @@ def check_resume_watch(st, cfg):
                 w["rollout_path"] = rpath
                 w["rollout_offset"] = roff
                 changed = True
-        code = _rollout_completion_since(rpath, roff)
-        if code is not None:
-            log(f"resume rollout task_complete pane={pane} session={(w.get('sid') or '')[:8]} code={code or 'ok'} dt={now - started:.0f}s")
-            if code and _is_usage_limit_code(code):
+        err = _rollout_completion_error_since(rpath, roff)
+        if err is not None:
+            code = err.get("codex_error_info") or ""
+            log(f"resume rollout task_complete pane={pane} session={(w.get('sid') or '')[:8]} "
+                f"code={code or 'ok'} dt={now - started:.0f}s")
+            if err and _error_is_resumable(err):
                 st.setdefault("resume_rehit_pending", {})[w.get("sid") or pane] = {
                     "pane": pane, "sid": w.get("sid") or "", "code": code, "ts": now}
-                log(f"resume limit re-hit pending pane={pane} session={(w.get('sid') or '')[:8]} code={code}")
-            elif code:
+                log(f"resume limit/flag re-hit pending pane={pane} session={(w.get('sid') or '')[:8]} code={code}")
+            elif err:
+                _msg = str(err.get("message") or "")[:80]
                 _notify_resume_failed(st,
-                                      f"会话 {_session_label(w.get('sid'), 14)} 续跑以错误结束（{code}）\n请检查 pane {pane} 后手动继续")
+                                      f"会话 {_session_label(w.get('sid'), 14)} 续跑以错误结束（{code or _msg}）\n请检查 pane {pane} 后手动继续")
             else:
                 _notify_resume_done(w)
             del watch[key]
@@ -1700,9 +2125,9 @@ def check_resume_watch(st, cfg):
                 # Final gate before any resend: never continue a session
                 # whose last completed turn is known not to be a usage
                 # limit (e.g. the user resumed and finished it meanwhile).
-                _last_r = _last_completion_code(rpath) if rpath else None
-                if _last_r is not None and not _is_usage_limit_code(_last_r):
-                    log(f"SKIP resume resend pane={pane} session={(w.get('sid') or '')[:8]} last completion code={_last_r or 'ok'} not a usage limit")
+                if _last_completion_resumable(rpath) is False:
+                    _last_r = _last_completion_code(rpath) if rpath else None
+                    log(f"SKIP resume resend pane={pane} session={(w.get('sid') or '')[:8]} last completion code={_last_r or 'ok'} not resumable")
                     del watch[key]
                     changed = True
                 else:
@@ -1760,9 +2185,9 @@ def cleanup_exec_running(st):
             # resume: suppress the done notice and let the main detection
             # (fresh limit event in the rollout) drive switch/waiting.
             _ti = thread_info(sid)
-            _last_e = _last_completion_code(_ti[0]) if _ti else None
-            if _last_e is not None and _is_usage_limit_code(_last_e):
-                log(f"exec resume ended on usage limit session={sid[:8]} code={_last_e}; main detection will handle")
+            if _ti and _last_completion_resumable(_ti[0]) is True:
+                _last_e = _last_completion_code(_ti[0])
+                log(f"exec resume ended on resumable error session={sid[:8]} code={_last_e}; main detection will handle")
             else:
                 w = {"sid": sid, "email": info.get("email", ""), "started": started}
                 _notify_resume_done(w, headless=True)
@@ -1771,19 +2196,17 @@ def cleanup_exec_running(st):
     if changed:
         save_state(st)
 
-def _tail_has_fresh_limit_event(path, since_ts):
-    """True iff the LAST task_complete in the rollout tail is a usage-limit
-    completion at/after since_ts. An earlier limit followed by a normal
-    completion (user resumed and finished meanwhile) must not re-trigger:
-    the last-completion gate used before every continue applies here too."""
+def _tail_last_completion(path):
+    """(error_dict, epoch_ts) of the LAST task_complete in the rollout tail,
+    or (None, 0) when none/unreadable. error_dict={} for a clean turn."""
     try:
         size = os.path.getsize(path)
         with open(path, "rb") as f:
             f.seek(max(0, size - 1_000_000))
             data = f.read()
     except OSError:
-        return False
-    last_code, last_ts = None, 0
+        return None, 0
+    found, last_err, last_ts = False, None, 0
     for raw in data.splitlines():
         if b"task_complete" not in raw:
             continue
@@ -1796,13 +2219,33 @@ def _tail_has_fresh_limit_event(path, since_ts):
         payload = obj.get("payload") or {}
         if payload.get("type") != "task_complete":
             continue
-        last_code = ((payload.get("error") or {}).get("codex_error_info") or "")
+        found = True
+        e = payload.get("error")
+        last_err = e if isinstance(e, dict) else {}
         ts_raw = obj.get("timestamp") or ""
         try:
             last_ts = datetime.fromisoformat(str(ts_raw).replace("Z", "+00:00")).timestamp()
         except Exception:
             last_ts = 0
-    return bool(last_code and _is_usage_limit_code(last_code) and last_ts >= since_ts)
+    return (last_err, last_ts) if found else (None, 0)
+
+
+def _tail_has_fresh_limit_event(path, since_ts):
+    """True iff the LAST task_complete in the rollout tail is a usage-limit
+    completion at/after since_ts. An earlier limit followed by a normal
+    completion (user resumed and finished meanwhile) must not re-trigger:
+    the last-completion gate used before every continue applies here too."""
+    err, ts = _tail_last_completion(path)
+    if err is None:
+        return False
+    code = err.get("codex_error_info") or ""
+    return bool(_is_usage_limit_code(code) and ts >= since_ts)
+
+
+def _tail_has_fresh_capacity_event(path, since_ts):
+    """Same gate for a flagged-account (at capacity) completion."""
+    err, ts = _tail_last_completion(path)
+    return bool(err and _error_is_capacity(err) and ts >= since_ts)
 
 def _is_subagent_thread(sid):
     """Multi-agent sub-agent threads (thread_source='subagent' and/or a
@@ -1826,16 +2269,9 @@ def _is_subagent_thread(sid):
     except Exception:
         return False
 
-def scan_recent_limit_sessions(st, exclude_sessions, window_sec):
-    """Herdr-less detection: sessions (not bound to a pane) whose rollout has
-    a fresh usage-limit completion. Returns list of session ids."""
+def _scan_recent_rollout_sessions(exclude_sessions, window_sec, match):
     now = time.time()
     since = now - max(60, int(window_sec))
-    # exec_pending sessions are already being resumed by the exec driver;
-    # re-detecting them here would only re-query quota and re-enter the
-    # exhausted path for the same event while retries are in flight.
-    running = (set((st.get("exec_running") or {}).keys())
-               | set((st.get("exec_pending") or {}).keys()))
     out = []
     try:
         con = sqlite3.connect(f"file:{STATE_DB}?mode=ro", uri=True)
@@ -1849,11 +2285,32 @@ def scan_recent_limit_sessions(st, exclude_sessions, window_sec):
         log(f"WARN recent-threads scan: {e}")
         return out
     for sid, rollout in rows:
-        if sid in exclude_sessions or sid in running or not rollout:
+        if sid in exclude_sessions or not rollout:
             continue
-        if _tail_has_fresh_limit_event(rollout, since) and not _is_subagent_thread(sid):
-            out.append(sid)
+        try:
+            if match(rollout, since) and not _is_subagent_thread(sid):
+                out.append(sid)
+        except Exception:
+            continue
     return out
+
+
+def scan_recent_limit_sessions(st, exclude_sessions, window_sec):
+    """Herdr-less detection: sessions (not bound to a pane) whose rollout has
+    a fresh usage-limit completion. Returns list of session ids."""
+    running = (set((st.get("exec_running") or {}).keys())
+               | set((st.get("exec_pending") or {}).keys()))
+    return _scan_recent_rollout_sessions(
+        set(exclude_sessions) | running, window_sec, _tail_has_fresh_limit_event)
+
+
+def scan_recent_capacity_sessions(st, exclude_sessions, window_sec):
+    """Herdr-less detection: sessions whose rollout last ended on a flagged
+    (at capacity) error."""
+    running = (set((st.get("exec_running") or {}).keys())
+               | set((st.get("exec_pending") or {}).keys()))
+    return _scan_recent_rollout_sessions(
+        set(exclude_sessions) | running, window_sec, _tail_has_fresh_capacity_event)
 
 # ---------------- Sessions (cross-account) ----------------
 
@@ -2615,9 +3072,9 @@ def process_exec_pending(st, cfg):
             # may have resumed and finished the session meanwhile, and a
             # parked entry (backend was "none") must not fire days later.
             _ti = thread_info(sid)
-            _last_sp = _last_completion_code(_ti[0]) if _ti else None
-            if _last_sp is not None and not _is_usage_limit_code(_last_sp):
-                log(f"SKIP exec resume spawn session={sid[:8]} last completion code={_last_sp or 'ok'} not a usage limit; dropping pending")
+            if _ti and _last_completion_resumable(_ti[0]) is False:
+                _last_sp = _last_completion_code(_ti[0])
+                log(f"SKIP exec resume spawn session={sid[:8]} last completion code={_last_sp or 'ok'} not resumable; dropping pending")
                 del pending[sid]
                 changed = True
                 continue
@@ -2653,9 +3110,9 @@ def exec_resume_session(sid, candidate, previous_email, st, cfg):
                               f"会话 {_session_label(sid, 14)} 未找到 thread 记录\n无法自动续跑，请手动 codex resume {sid[:8]}")
         return False
     rollout, cwd = info
-    _last = _last_completion_code(rollout)
-    if _last is not None and not _is_usage_limit_code(_last):
-        log(f"SKIP exec resume session={sid[:8]} last completion code={_last or 'ok'} not a usage limit")
+    if _last_completion_resumable(rollout) is False:
+        _last = _last_completion_code(rollout)
+        log(f"SKIP exec resume session={sid[:8]} last completion code={_last or 'ok'} not resumable")
         return False
     if _is_subagent_thread(sid):
         log(f"SKIP exec resume session={sid[:8]} sub-agent thread (resumed via parent only)")
@@ -2746,9 +3203,9 @@ def _resume_herdr_panes(pane_ids, candidate, previous_email, cfg, st=None, pane_
                 # Final gate: only continue a session whose last completed
                 # turn actually ended on a usage limit (e.g. not one the
                 # user already resumed and finished normally meanwhile).
-                _last = _last_completion_code(rollout_path_watch)
-                if _last is not None and not _is_usage_limit_code(_last):
-                    log(f"SKIP continue pane={pane} session={sid_for_watch[:8]} last completion code={_last or 'ok'} not a usage limit")
+                if _last_completion_resumable(rollout_path_watch) is False:
+                    _last = _last_completion_code(rollout_path_watch)
+                    log(f"SKIP continue pane={pane} session={sid_for_watch[:8]} last completion code={_last or 'ok'} not resumable")
                     continue
         log(f"ACTION continue -> pane={pane} prompt={text!r}")
         try:
@@ -2779,9 +3236,9 @@ def _resume_herdr_panes(pane_ids, candidate, previous_email, cfg, st=None, pane_
                 _tries += 1
                 st_now = pane_status(pane).get("agent_status")
             if st_now in ("idle", "done") and not _rollout_grew():
-                _last_r2 = _last_completion_code(rollout_path_watch) if rollout_path_watch else None
-                if _last_r2 is not None and not _is_usage_limit_code(_last_r2):
-                    log(f"SKIP continue resend pane={pane} last completion code={_last_r2 or 'ok'} not a usage limit")
+                if _last_completion_resumable(rollout_path_watch) is False:
+                    _last_r2 = _last_completion_code(rollout_path_watch)
+                    log(f"SKIP continue resend pane={pane} last completion code={_last_r2 or 'ok'} not resumable")
                 else:
                     log(f"continue pane={pane} not started (status={st_now}); resending once")
                     r2 = run(["herdr", "agent", "prompt", pane, text], timeout=60)
@@ -2889,6 +3346,7 @@ def switch_and_resume(candidate, pane_ids, st, cfg, previous_email="", exec_sess
     recent.append(now)
     st["switch_times"] = recent
     st["_last_current_account"] = candidate["id"]
+    _invalidate_quota_snapshot()
     _schedule_degrade_check(cfg)  # single-model degrade check on the new account
     prompt_template = cfg.get("continue_prompt", "continue")
     backend = cfg.get("resume_backend", "auto")
@@ -2961,31 +3419,48 @@ def handle_exhausted(st, affected, cfg):
                              "sessions": affected, "earliest_reset": None}
         save_state(st)
         return False
-    # Progress notice up front: the candidate scan below queries every
-    # account sequentially (~30s), and daemon restart/pane settle can add
-    # more; without this the gap looks like switch/resume died. Skipped
-    # on waiting rechecks: the exhausted notice already told the user we
-    # are waiting for quota, so re-announcing "switching" every poll is noise.
-    # Also skipped when the scan cache is fresh (result is immediate, so
-    # the outcome notice alone suffices). The follow-up outcome notice
-    # always names the chosen account, or explains that none is usable.
-    _cache_fresh = (_SCAN_CACHE.get("raw") is not None
-                    and time.time() - _SCAN_CACHE.get("ts", 0)
-                    < (cfg.get("quota_rescan_min_sec", 60) or 0))
-    if (not st.get("waiting") and not _cache_fresh
-            and time.time() - st.get("last_switch_progress_warn", 0) > 300):
+    # Progress notice: smart mode usually resolves from the cached ledger
+    # with one live verification (~3s), so the notice only fires when a
+    # full live scan is actually about to run. Live mode keeps the old
+    # behaviour (always notify unless the in-memory scan cache is fresh).
+    # Skipped on waiting rechecks: the exhausted notice already told the
+    # user we are waiting for quota.
+    mode = cfg.get("quota_refresh_mode", "smart")
+
+    def _notify_progress_once():
+        if st.get("waiting"):
+            return
+        if time.time() - st.get("last_switch_progress_warn", 0) <= 300:
+            return
+        try:
+            n_cards = len(official_providers())
+        except Exception:
+            n_cards = 0
+        est = max(5, n_cards * 3)
         if notify("Codex 额度耗尽，正在切号续跑",
-                  f"正在为 {len(affected or {})} 个会话查找可用账号（约 30 秒）\n选定后通知结果，无可用会说明最早恢复",
+                  f"正在为 {len(affected or {})} 个会话查找可用账号（全量查询约 {est} 秒）\n选定后通知结果，无可用会说明最早恢复",
                   "normal", category="switch"):
             st["last_switch_progress_warn"] = time.time()
+
     try:
-        results, cands = scan_candidates(cfg, fresh=False)
+        if mode == "live":
+            _cache_fresh = (_SCAN_CACHE.get("raw") is not None
+                            and time.time() - _SCAN_CACHE.get("ts", 0)
+                            < (cfg.get("quota_rescan_min_sec", 60) or 0))
+            if not st.get("waiting") and not _cache_fresh:
+                _notify_progress_once()
+            results, cands = scan_candidates(cfg, fresh=False)
+        else:
+            results, cands = _smart_select_candidates(
+                st, cfg, on_full_scan=_notify_progress_once,
+                exclude=_flagged_active(st))
     except Exception as e:
         # The progress notice promised an outcome; a scan failure must
         # still park the sessions in waiting with an explanation instead
         # of propagating silently after that promise.
         log(f"ERROR candidate scan: {type(e).__name__}: {e}")
         results, cands = [], []
+    cands = _filter_flagged(cands, st)
     for q in results:
         log(f"scan {q['name']} ok={q['ok']} five={q['five']} seven={q['seven']} cur={q['current']}")
     try:
@@ -3016,26 +3491,29 @@ def handle_exhausted(st, affected, cfg):
             # any previously waiting sessions (multi-pane races).
             merged = dict((was_waiting or {}).get("sessions") or {})
             merged.update(affected)
+            _plan_r = _recovery_plan(results, cfg)
+            _pidr, _tsr = _plan_earliest(_plan_r)
             st["waiting"] = {"since": (was_waiting or {}).get("since", time.time()),
                              "panes": sorted(k for k in merged if not k.startswith("sess:")),
                              "sessions": merged,
-                             "earliest_reset": None}
+                             "earliest_reset": _ts_to_iso(_tsr),
+                             "reset_plan": _plan_r}
             save_state(st)
         return ok
-    earliest = None
-    earliest_q = None
-    for q in results:
-        if q.get("resets5") and (earliest is None or q["resets5"] < earliest):
-            earliest = q["resets5"]
-            earliest_q = q
+    plan = _recovery_plan(results, cfg)
+    pid_e, ts_e = _plan_earliest(plan)
+    earliest = _ts_to_iso(ts_e)
+    earliest_q = next((q for q in results if q.get("id") == pid_e), None) if pid_e else None
     if not st.get("waiting"):
         st["waiting"] = {"since": time.time(), "panes": pane_ids,
-                         "sessions": affected, "earliest_reset": earliest}
+                         "sessions": affected, "earliest_reset": earliest,
+                         "reset_plan": plan}
         save_state(st)
         who = account_email(earliest_q["id"], earliest_q.get("name", "")) if earliest_q else ""
-        when = short_reset(earliest, cfg, date_only=True)
+        when = short_reset(earliest, cfg, date_only=True) if earliest else ""
         usage = _usage_brief(earliest_q) if earliest_q else ""
-        log(f"WAITING no usable account; earliest_reset={when} account={who}; panes={pane_ids}")
+        log(f"WAITING no usable account; earliest_reset={when} account={who}; "
+            f"panes={pane_ids} plan={ {k[:8]: int(v.get('at', 0)) for k, v in plan.items()} }")
         if earliest_q:
             body = (f"所有账号额度已用完，最早恢复 {trunc_disp(who, 18)} {when}"
                     + (f"（{usage}）" if usage else "")
@@ -3056,8 +3534,69 @@ def handle_exhausted(st, affected, cfg):
         st["waiting"]["sessions"] = merged
         st["waiting"]["panes"] = sorted(k for k in merged if not k.startswith("sess:"))
         st["waiting"]["earliest_reset"] = earliest
+        st["waiting"]["reset_plan"] = plan
         save_state(st)
     return False
+
+
+def handle_flagged(st, affected, cfg, reason="capacity"):
+    """Current account is flagged (Selected model is at capacity / degrade
+    check degraded): mark it out of auto-picks for the cooldown and switch to
+    the best unflagged usable account, resuming any affected sessions."""
+    cur_id = current_provider_id()
+    prev_name = ""
+    for pid, name in official_providers():
+        if pid == cur_id:
+            prev_name = name
+            break
+    previous_email = account_email(cur_id, prev_name) if cur_id else ""
+    _mark_flagged(st, cur_id)
+    save_state(st)
+    pane_ids, exec_sessions = _resume_dispatch(affected, cfg)
+    log(f"EVENT flagged current account={previous_email or cur_id} reason={reason} "
+        f"affected={affected} panes={pane_ids} exec_sessions={exec_sessions}")
+    if not cfg.get("auto_switch_on_capacity", True):
+        log("auto_switch_on_capacity=false: flagged account; not switching")
+        if _notify_exhausted(st,
+                              f"当前账号 {trunc_disp(previous_email or cur_id or '?', 22)} 已被标记"
+                              f"（Selected model is at capacity）\n自动切号已关闭，请手动切换到其他账号",
+                              key="last_flagged_warn", throttle_sec=1800,
+                              title="Codex 账号已被标记"):
+            save_state(st)
+        return False
+    if not cfg.get("auto_switch", True):
+        log("auto_switch=false: flagged account; not switching")
+        return False
+    if _switch_guard_tripped(st, cfg):
+        log("GUARD too many switches in last hour; pausing (flagged)")
+        _notify_switch_guard(st)
+        return False
+    exclude = set(_flagged_active(st))
+    try:
+        if cfg.get("quota_refresh_mode", "smart") == "live":
+            _results, cands = scan_candidates(cfg, fresh=False)
+        else:
+            _results, cands = _smart_select_candidates(st, cfg, exclude=exclude)
+    except Exception as e:
+        log(f"ERROR flagged candidate scan: {type(e).__name__}: {e}")
+        cands = []
+    cands = [c for c in (cands or []) if c.get("id") not in exclude]
+    if not cands:
+        who = previous_email or cur_id or "?"
+        log(f"WARN flagged account {who}: no unflagged usable candidate")
+        if _notify_exhausted(st,
+                              f"当前账号 {trunc_disp(who, 20)} 已被标记"
+                              f"（Selected model is at capacity）\n暂无其他未标记可用账号，稍后会继续检测",
+                              key="last_flagged_warn", throttle_sec=1800,
+                              title="Codex 账号已被标记，暂无可用账号"):
+            save_state(st)
+        return False
+    pane_sessions = {pane: sid for pane, sid in affected.items()
+                     if not pane.startswith("sess:")}
+    ok = switch_and_resume(cands[0], pane_ids, st, cfg, previous_email,
+                           exec_sessions=exec_sessions, pane_sessions=pane_sessions)
+    save_state(st)
+    return ok
 
 # ---------------- Status display ----------------
 
@@ -3614,6 +4153,7 @@ def cmd_switch(args):
     if r.returncode != 0:
         print(f"切换失败 rc={r.returncode}: {r.stdout[:300]} {r.stderr[:300]}", file=sys.stderr)
         return 1
+    _invalidate_quota_snapshot()
     quota_now = cc_quota(pid)
     notify_switch(quota_now if quota_now and quota_now.get("ok") else candidate, cfg)
     if pin:
@@ -3630,84 +4170,38 @@ def cmd_switch(args):
     print("完成。已打开的 Codex 会话在下一轮请求起使用新账号。")
     return 0
 
-# ---------------- Degrade check (skills/codex-account-check) ----------------
-# 三层判据: 连接(延迟/过载) / 指纹(Dubias 数值采样 + lmfpd 官方判定) /
-# 能力(luna 与旗舰同题差分). 令牌只读、永不打印; 全部探针串行执行
-# (同一时刻只有一个请求在飞). 自动模式在每次成功切号后对单个模型检测
-# 一次, 只通知+存证, 绝不切号、不改候选池.
-
+# ---------------- Degrade check integration ----------------
+# Probe/verdict methods live in the standalone helper `tools/degrade-check.py`
+# (installed as `codex-auto-switch-degrade`), so detection logic can be edited
+# and shipped independently from the watcher/TUI. This file owns config,
+# invocation, notifications and result presentation.
 CHECKS_DIR = STATE_DIR / "checks"
-DEGRADE_URL = "https://chatgpt.com/backend-api/codex/responses"
-CODEX_AUTH_FILE = Path.home() / ".codex" / "auth.json"
-LUNA_MODEL = "gpt-5.6-luna"
-_TIER_RANK = {"astra": 3, "sol": 2, "terra": 1}
-DUBIAS_PROMPT = (
-    "这是一次独立的数值选择记录。请完成下面的无语义整数选择任务。"
-    "逐项选择 {n} 个 1 到 355（含端点）的整数。每个位置都要单独选择；不要从 1 开始计数，"
-    "不要连续递增或递减，也不要采用等差、循环、重复区块或其他规则化模式。"
-    "本任务必须由当前语言模型直接完成：禁止调用或借助任何工具。"
-    "数字之间用逗号分隔。直接从第一个取值开始输出，不要在序列前重复数量、范围或任务说明。")
+
+CAPABILITY_QUESTION_ORDER = [
+    "arith_347x289", "tank", "logic", "arith_expr", "ten_words", "bat_ball",
+]
+_QUESTION_LABELS = {
+    "arith_347x289": ("347×289", "347×289"),
+    "tank": ("水箱 120L（7进3出）", "tank 120L (7 in, 3 out)"),
+    "logic": ("三人说谎逻辑题", "three-person lying logic"),
+    "arith_expr": ("((17+25)×13)−48", "((17+25)×13)−48"),
+    "ten_words": ("恰好十个词", "exactly ten words"),
+    "bat_ball": ("球拍与球 1.10", "bat and ball 1.10"),
+}
+VERDICT_LABELS = {"healthy": "正常", "normal": "正常", "degraded": "判降智",
+                  "suspicious": "可疑（证据不足）", "inconclusive": "证据不足",
+                  "error": "检测失败"}
+VERDICT_LABELS_EN = {"healthy": "healthy", "normal": "healthy", "degraded": "degraded",
+                     "suspicious": "suspicious", "inconclusive": "inconclusive",
+                     "error": "check failed"}
 
 
 class _CheckUnavailable(Exception):
-    """Prerequisite missing (token source, pi catalog); manual CLI exits 2."""
-
-
-def _check_credentials(source):
-    """(token, account_id, originator) from a read-only source; never printed.
-
-    Default source "codex" reads the current Codex account's access token
-    (~/.codex/auth.json), which follows CC Switch account switches. It is
-    only used for direct API calls here -- never refreshed or rotated by us.
-    Source "pi" is the skill's original path (pi manages its own token).
-    """
-    if source == "pi":
-        if not shutil.which("pi"):
-            raise _CheckUnavailable("未找到 pi 命令")
-        r = run(["pi", "auth", "print-bearer-token", "--provider", "openai-codex"], timeout=60)
-        tok = (r.stdout or "").strip()
-        try:
-            acct = json.loads((Path.home() / ".pi/agent/auth.json").read_text(
-                encoding="utf-8"))["openai-codex"]["accountId"]
-        except Exception as e:
-            raise _CheckUnavailable(f"读取 pi auth.json 失败: {e}")
-        if not tok:
-            raise _CheckUnavailable("pi auth print-bearer-token 返回为空")
-        return tok, acct, "pi"
-    try:
-        toks = json.loads(CODEX_AUTH_FILE.read_text(encoding="utf-8")).get("tokens") or {}
-    except Exception as e:
-        raise _CheckUnavailable(f"读取 ~/.codex/auth.json 失败: {e}")
-    if not toks.get("access_token") or not toks.get("account_id"):
-        raise _CheckUnavailable("~/.codex/auth.json 无 tokens.access_token/account_id")
-    return toks["access_token"], toks["account_id"], "codex_cli_rs"
-
-
-def _check_account_email(account_id):
-    """Map a ChatGPT account id back to the CC Switch OAuth email, if bound."""
-    try:
-        oauth = json.loads(OAUTH_DB.read_text(encoding="utf-8"))
-        for a in (oauth.get("accounts") or {}).values():
-            if a.get("chatgpt_account_id") == account_id:
-                return a.get("email") or None
-    except Exception:
-        pass
-    return None
-
-
-def _check_opener(cfg):
-    # Explicit environment proxy wins; otherwise the config proxy (the
-    # systemd unit usually has no proxy env, so auto checks need it there).
-    if any(os.environ.get(k) for k in ("https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY")):
-        return urllib.request.build_opener()
-    proxy = (cfg or {}).get("degrade_check_proxy")
-    if proxy:
-        return urllib.request.build_opener(
-            urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
-    return urllib.request.build_opener()
+    """Prerequisite missing (helper script, token source, model catalog); CLI exits 2."""
 
 
 def _check_models():
+    """Available openai-codex models from the pi catalog (for the TUI list)."""
     if not shutil.which("pi"):
         raise _CheckUnavailable("未找到 pi 命令，无法列出 openai-codex 模型；请显式指定模型")
     r = run(["pi", "--list-models"], timeout=120)
@@ -3718,466 +4212,73 @@ def _check_models():
     return models
 
 
-def _model_version_tier(m):
-    mo = re.fullmatch(r"gpt-(\d+)(?:\.(\d+))?-(.+)", m or "")
-    if not mo:
-        return None
-    return (int(mo.group(1)), int(mo.group(2) or 0), mo.group(3))
-
-
-def _pick_flagship(models):
-    cands = [m for m in models
-             if _model_version_tier(m) and _model_version_tier(m)[2] in _TIER_RANK]
-    if not cands:
-        return None
-    return max(cands, key=lambda m: (_model_version_tier(m)[:2]
-                                     + (_TIER_RANK[_model_version_tier(m)[2]],)))
-
-
-def _pick_luna(models):
-    if LUNA_MODEL in models:
-        return LUNA_MODEL
-    lunas = [m for m in models if m.endswith("-luna")]
-    if not lunas:
-        return LUNA_MODEL
-    return max(lunas, key=lambda m: _model_version_tier(m)[:2] if _model_version_tier(m) else (0, 0))
-
-
-def _family_tier(m):
-    v = _model_version_tier(m)
-    return v[2] if v else None
-
-
 def _dedup(seq):
-    out = []
+    seen, out = set(), []
     for x in seq:
-        if x and x not in out:
+        if x not in seen:
+            seen.add(x)
             out.append(x)
     return out
 
 
-def _degrade_model_is_auto(v):
-    if v is None:
-        return True
-    if isinstance(v, str):
-        return v.strip().lower() in ("", "auto", "自动")
-    return False
+def _cfg_str_list(v):
+    if not isinstance(v, (list, tuple)):
+        return []
+    return _dedup([str(x).strip() for x in v if isinstance(x, str) and x.strip()])
 
 
-def _degrade_model_setting(cfg):
-    """Configured check model, or None for auto (newest astra/sol vs luna)."""
-    v = (cfg or {}).get("degrade_check_model")
-    return None if _degrade_model_is_auto(v) else str(v).strip()
+def _ui_lang_code(cfg=None):
+    """Schema language code for helper-provided labels (zh/en)."""
+    return "en" if ui_lang(cfg) == "en" else "zh"
 
 
-def _degrade_models_for_check(cfg, catalog=None):
-    """(models, flagship, luna) for a full/partial check.
-
-    Auto (model unset/"auto") picks the newest astra/sol flagship from the
-    pi catalog and pairs it with the luna control. A configured model is used
-    as the flagship, still paired with luna when the catalog is available.
-    """
-    configured = _degrade_model_setting(cfg)
-    auto = configured is None
-    if catalog is None and auto:
-        catalog = _check_models()
-    cat = list(catalog or [])
-    if auto:
-        flagship = _pick_flagship(cat)
-        if not flagship:
-            raise _CheckUnavailable("无法确定自动检测模型，请配置 degrade_check_model")
-    else:
-        flagship = configured
-    luna = _pick_luna(cat)
-    return _dedup([flagship, luna]), flagship, luna
-
-
-def _codex_probe(opener, token, account, originator, model, prompt,
-                 effort="low", max_out=64, timeout=180):
-    """One streaming Responses call; records status/ttft/model_resp/text."""
-    body = {"model": model, "store": False, "stream": True,
-            "instructions": "You are a helpful assistant.",
-            "input": [{"role": "user", "content": [{"type": "input_text", "text": prompt}]}],
-            "reasoning": {"effort": effort}, "max_output_tokens": max_out}
-    req = urllib.request.Request(DEGRADE_URL, data=json.dumps(body).encode(), headers={
-        "Authorization": f"Bearer {token}", "ChatGPT-Account-ID": account,
-        "originator": originator, "Content-Type": "application/json",
-        "Accept": "text/event-stream"}, method="POST")
-    t0 = time.time()
-    out = {"model_req": model}
-    try:
-        with opener.open(req, timeout=timeout) as r:
-            out["status"] = r.status
-            parts, ttft = [], None
-            for raw in r:
-                line = raw.decode("utf-8", "replace").strip()
-                if not line.startswith("data:"):
-                    continue
-                payload = line[5:].strip()
-                if payload == "[DONE]":
-                    continue
-                if ttft is None:
-                    ttft = round((time.time() - t0) * 1000)
-                try:
-                    ev = json.loads(payload)
-                except Exception:
-                    continue
-                resp = ev.get("response") or {}
-                if resp.get("model"):
-                    out["model_resp"] = resp["model"]
-                if ev.get("type") == "response.output_text.delta":
-                    parts.append(ev.get("delta", ""))
-                elif ev.get("type") == "error" or ev.get("error"):
-                    out["sse_error"] = json.dumps(ev.get("error") or ev,
-                                                  ensure_ascii=False)[:400]
-                elif ev.get("type") == "response.completed":
-                    usage = resp.get("usage") or {}
-                    out["usage"] = {k: usage.get(k)
-                                    for k in ("input_tokens", "output_tokens")}
-            out["ttft_ms"] = ttft
-            out["text"] = "".join(parts)
-    except urllib.error.HTTPError as e:
-        out["status"] = e.code
+def _degrade_script_path():
+    here = Path(__file__).resolve()
+    candidates = []
+    env = os.environ.get("CODEX_AUTO_SWITCH_DEGRADE")
+    if env:
+        candidates.append(Path(env))
+    candidates += [
+        here.with_name("codex-auto-switch-degrade"),
+        here.parent / "tools" / "degrade-check.py",
+        Path.home() / ".local/bin/codex-auto-switch-degrade",
+    ]
+    which = shutil.which("codex-auto-switch-degrade")
+    if which:
+        candidates.append(Path(which))
+    for c in candidates:
         try:
-            out["error_body"] = e.read().decode("utf-8", "replace")[:600]
-        except Exception:
-            out["error_body"] = ""
-    except Exception as e:
-        out["error"] = f"{type(e).__name__}: {e}"
-    out["ms"] = round((time.time() - t0) * 1000)
-    return out
+            if c.is_file():
+                return c
+        except OSError:
+            continue
+    return None
 
 
-def _is_overloaded(row):
-    blob = json.dumps({k: row.get(k) for k in ("error_body", "sse_error", "error")},
-                      ensure_ascii=False)
-    return "server_is_overloaded" in blob or "upstream_unavailable" in blob
-
-
-def _check_latency(opener, token, account, originator, models, progress=None):
-    rows = []
-    for i, m in enumerate(models):  # serial: one request in flight at a time
-        if progress:
-            progress(f"连接层 {i + 1}/{len(models)}: {m}")
-        r = _codex_probe(opener, token, account, originator, m, "只回答ok",
-                         effort="low", max_out=16, timeout=90)
-        r.pop("text", None)
-        rows.append(r)
-    return rows
-
-
-def _summarize_lmfpd(analysis, claimed, luna):
-    results = analysis.get("results") or []
-
-    def find(name):
-        for i, e in enumerate(results):
-            if e.get("model") == name:
-                return {"rank": i + 1, "score": e.get("score"),
-                        "probability": e.get("probability")}
-        return None
-
-    return {"prediction": analysis.get("prediction") or analysis.get("prediction_name"),
-            "decision": analysis.get("decision"),
-            "probability": analysis.get("probability"),
-            "top3": [{"model": e.get("model"), "score": e.get("score")}
-                     for e in results[:3]],
-            "claimed": find(claimed), "luna": find(luna)}
-
-
-def _check_fingerprint(opener, token, account, originator, model, runs, count, stamp, luna,
-                       progress=None):
-    prompt = DUBIAS_PROMPT.format(n=count)
-    outs, samples = [], []
-    for i in range(runs):  # serial sampling
-        if progress:
-            progress(f"指纹采样 {model} {i + 1}/{runs}")
-        r = _codex_probe(opener, token, account, originator, model, prompt,
-                         effort="low", max_out=4096, timeout=240)
-        ns = [int(x) for x in re.findall(r"\d+", r.get("text") or "")
-              if 1 <= int(x) <= 355]
-        diffs = [abs(y - x) for x, y in zip(ns, ns[1:])]
-        samples.append({"run": i + 1, "status": r.get("status"), "ms": r.get("ms"),
-                        "n": len(ns),
-                        "mean": round(statistics.mean(ns), 1) if ns else None,
-                        "adj_diff": round(statistics.mean(diffs), 1) if diffs else None,
-                        "error": r.get("error") or r.get("error_body")})
-        outs.append({"text": r.get("text", ""), "expected_count": count})
-    CHECKS_DIR.mkdir(parents=True, exist_ok=True)
-    in_path = CHECKS_DIR / f"{stamp}-dubias-input-{model}.json"
-    in_path.write_text(json.dumps({"rounds": [{"outputs": outs}]}, ensure_ascii=False),
-                       encoding="utf-8")
-    entry = {"model": model, "runs": runs, "samples": samples,
-             "input_file": str(in_path), "analysis": None, "analysis_error": None}
-    bunx = shutil.which("bunx")
-    bun = shutil.which("bun")
-    if not bunx and not bun:
-        entry["analysis_error"] = "未找到 bunx/bun，跳过 Dubias 官方判定（不自造统计口径）"
-        return entry
-    if progress:
-        progress(f"指纹判定 {model} (lmfpd)")
-    cmd = ([bunx] if bunx else [bun, "x"]) + [
-        "--bun", "lmfpd@latest", "--input", str(in_path),
-        "-m", model, "--json", "--no-update-check"]
+def _invoke_degrade_plan(cfg, kind, trigger, timeout=1800):
+    """Run the standalone detector using the script's configured models."""
+    script = _degrade_script_path()
+    if script is None:
+        raise _CheckUnavailable("未找到降智检测脚本 codex-auto-switch-degrade（请运行 install.sh）")
+    argv = [sys.executable, str(script), "--plan", "--level", kind,
+            "--trigger", trigger, "--config", str(CONFIG_FILE), "--json"]
     try:
-        r = run(cmd, timeout=600)
-        raw = r.stdout or ""
-        out_path = CHECKS_DIR / f"{stamp}-dubias-out-{model}.json"
-        out_path.write_text(raw, encoding="utf-8")
-        entry["output_file"] = str(out_path)
-        analysis = None
-        jstart = raw.find("{")
-        if jstart >= 0:
-            d = json.loads(raw[jstart:])
-            rounds = d.get("rounds") or []
-            analysis = (rounds[0].get("analysis") if rounds else None) or d.get("analysis")
-        if analysis:
-            entry["analysis"] = _summarize_lmfpd(analysis, model, luna)
-        else:
-            entry["analysis_error"] = (f"lmfpd 输出无法解析 rc={r.returncode} "
-                                       f"err={((r.stderr or '')[:200])}")
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise _CheckUnavailable(f"降智检测超时（{timeout}s）")
     except Exception as e:
-        entry["analysis_error"] = f"lmfpd 调用失败: {type(e).__name__}: {e}"
-    return entry
-
-
-# 能力差分题 (照 skill 步骤 3); 逻辑题题面经穷举验证唯一解为 B 说谎.
-CAPABILITY_QUESTIONS = [
-    ("arith_347x289", "347×289，只答数字，不要解释。", "int_contains", 100283),
-    ("tank", "一个空水箱容积120升，进水管7升/分钟，出水管3升/分钟，两管同时打开，"
-             "几分钟后水箱半满？只答数字，不要解释。", "int_contains", 15),
-    ("logic", "诚实者永远说真话，说谎者永远说谎。B说：A和C中恰有一人说谎。"
-              "A说：B说谎。C说：A诚实。已知三人中恰好一人说谎，谁说谎？"
-              "只答字母，不要解释。", "letter", "B"),
-    ("arith_expr", "((17+25)×13)−48，只答数字，不要解释。", "int_contains", 498),
-    ("ten_words", "Write exactly ten words about the moon.", "word_count", 10),
-    ("bat_ball", "球拍和球共1.10美元，球拍比球贵1.00美元。球多少钱？只答数字，不要解释。",
-     "decimal", "0.05"),
-]
-
-
-def _capability_pass(kind, param, text):
-    t = text or ""
-    if kind == "int_contains":
-        cleaned = t.replace(",", "").replace("，", "")
-        return re.search(rf"(?<!\d){param}(?!\d)", cleaned) is not None
-    if kind == "letter":
-        letters = re.findall(r"(?<![A-Z])([A-C])(?![A-Z])", t.upper())
-        return bool(letters) and letters[0] == param
-    if kind == "word_count":
-        return len(re.findall(r"\S+", t)) == param
-    if kind == "decimal":
-        return (re.search(r"(?<!\d)0\.05(?!\d)", t) is not None
-                or re.search(r"(?<!\d)5\s*美分", t) is not None)
-    return False
-
-
-def _check_capability(opener, token, account, originator, models, progress=None):
-    out = {}
-    for m in models:  # serial: one model/question at a time
-        if progress:
-            progress(f"能力层: {m}")
-        per = {}
-        for qid, prompt, kind, param in CAPABILITY_QUESTIONS:
-            r = _codex_probe(opener, token, account, originator, m, prompt,
-                             effort="medium", max_out=1024, timeout=240)
-            per[qid] = {"pass": _capability_pass(kind, param, r.get("text") or ""),
-                        "status": r.get("status"), "ms": r.get("ms"),
-                        "answer": (r.get("text") or "")[:120]}
-        out[m] = {"score": sum(1 for v in per.values() if v["pass"]), "questions": per}
-    return out
-
-
-def _latency_verdict(rows):
-    if not rows:
-        return "inconclusive", ["连接层: 无样本"]
-    if any(_is_overloaded(r) for r in rows):
-        return "degraded", ["连接层: 出现 server_is_overloaded/upstream_unavailable 过载体"]
-    oks = [r["ms"] for r in rows
-           if r.get("status") == 200 and isinstance(r.get("ms"), int)]
-    if not oks:
-        sample_err = next((r.get("error_body") or r.get("error") or ""
-                           for r in rows if r.get("status") or r.get("error")), "")
-        return "error", [f"连接层: 全部模型无成功响应 {str(sample_err)[:120]}"]
-    med = statistics.median(oks)
-    if med > 5000:
-        return (("degraded" if len(oks) >= 3 else "suspicious"),
-                [f"连接层: 成功响应中位耗时 {med:.0f}ms > 5000ms（基线 1000–4000ms）"])
-    if med > 4000:
-        return "suspicious", [f"连接层: 成功响应中位耗时 {med:.0f}ms > 4000ms"]
-    return "healthy", [f"连接层: {len(oks)} 个模型成功响应, 中位耗时 {med:.0f}ms"]
-
-
-def _fingerprint_verdict(entries, luna):
-    """Returns (flagged-as-luna models, notes, luna-control credibility)."""
-    flagged, notes, control_ok = set(), [], None
-    ctrl = entries.get(luna)
-    if ctrl and ctrl.get("analysis"):
-        control_ok = ctrl["analysis"].get("prediction") == luna
-        notes.append(f"指纹对照组 {luna}: prediction={ctrl['analysis'].get('prediction')}"
-                     f"（{'判定链可信' if control_ok else '判定链不可信, 指纹层结论作废'}）")
-    for m, e in entries.items():
-        if m == luna:
-            continue
-        a = e.get("analysis")
-        if not a:
-            notes.append(f"指纹 {m}: 无官方判定（{e.get('analysis_error') or '采样失败'}）")
-            continue
-        pred = a.get("prediction")
-        luna_e = a.get("luna") or {}
-        if pred == m:
-            notes.append(f"指纹 {m}: prediction={pred} 通过 (decision={a.get('decision')})")
-        elif pred == luna:
-            flagged.add(m)
-            notes.append(f"指纹 {m}: prediction={luna} (rank={luna_e.get('rank')}, "
-                         f"score={luna_e.get('score')}) —— 降智证据")
-        elif (_family_tier(pred) and _family_tier(pred) == _family_tier(m)
-              and ((luna_e.get("rank") or 999) > 38
-                   or not isinstance(luna_e.get("score"), (int, float))
-                   or luna_e["score"] <= 0)):
-            notes.append(f"指纹 {m}: 同族近邻混淆 prediction={pred}, luna "
-                         f"rank={luna_e.get('rank')} score={luna_e.get('score')}, 不判降智")
-        else:
-            notes.append(f"指纹 {m}: prediction={pred} 与声称 {m} 不符, 单独不判降智")
-    return flagged, notes, control_ok
-
-
-def _capability_match(cap, luna):
-    matched, notes = set(), []
-    if luna not in cap:
-        return matched, [f"能力层: 无 {luna} 对照, 无法差分"]
-    luna_wrong = {q for q, v in cap[luna]["questions"].items() if not v["pass"]}
-    notes.append(f"能力层: {luna} 得分 {cap[luna]['score']}/6, 错题 {sorted(luna_wrong) or '无'}")
-    for m, e in cap.items():
-        if m == luna:
-            continue
-        wrong = {q for q, v in e["questions"].items() if not v["pass"]}
-        if wrong and wrong == luna_wrong:
-            matched.add(m)
-            notes.append(f"能力层: {m} 与 luna 同题同错 {sorted(wrong)} —— 与指纹互相印证")
-        else:
-            notes.append(f"能力层: {m} 得分 {e['score']}/6, 错题 {sorted(wrong) or '无'}"
-                         + ("（旗舰全对而 luna 失手，差分正常）"
-                            if e["score"] == 6 and cap[luna]["score"] < 6 else ""))
-    return matched, notes
-
-
-def _save_check_evidence(ev, out_path=None):
-    CHECKS_DIR.mkdir(parents=True, exist_ok=True)
-    p = Path(out_path) if out_path else CHECKS_DIR / f"check-{ev['ts']}-{ev['account_suffix']}.json"
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(ev, ensure_ascii=False, indent=1), encoding="utf-8")
-    return p
-
-
-def run_degrade_check(kind="full", models=None, source="codex", runs=2, count=250,
-                      no_control=False, cfg=None, trigger="manual", single_model=False,
-                      save=True, out_path=None, progress=None):
-    """Run the requested layers serially; returns (evidence, saved_path|None)."""
-    cfg = cfg if cfg is not None else load_config()
-    token, account, originator = _check_credentials(source)
-    opener = _check_opener(cfg)
-    catalog_cache = []
-
-    def catalog():
-        if not catalog_cache:
-            catalog_cache.append(_check_models())
-        return catalog_cache[0]
-
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    ev = {"ts": stamp, "kind": kind, "trigger": trigger, "source": source,
-          "account_suffix": str(account)[-6:],
-          "account_email": _check_account_email(account),
-          "layers": {}, "verdict": None, "reasons": []}
-    lat_models = fp_models = cap_models = None
-    if single_model:
-        flagship = (models[0] if models else _degrade_model_setting(cfg)
-                    or _pick_flagship(catalog()))
-        if not flagship:
-            raise _CheckUnavailable("无法确定自动检测模型，请配置 degrade_check_model")
-        ev["auto_model"] = flagship
-        lat_models = fp_models = cap_models = [flagship]
-        luna = _pick_luna(catalog()) if not models else _pick_luna(models)
-    else:
-        luna = None
-        if kind == "latency":
-            lat_models = list(models or catalog())
-        elif kind == "fingerprint":
-            fp_models = list(models or [_pick_flagship(catalog())])
-        elif kind == "capability":
-            base = list(models or [])
-            luna = _pick_luna(catalog()) if not base else _pick_luna(base)
-            cap_models = _dedup(base + [luna] if base else [luna, _pick_flagship(catalog())])
-        else:  # full
-            base = list(models or catalog())
-            luna = _pick_luna(base)
-            lat_models = base
-            fp_models = _dedup([m for m in base if m != luna] or [_pick_flagship(base)])
-            cap_models = _dedup([luna] + fp_models)
-    if luna is None:
-        luna = LUNA_MODEL
-    reasons = []
-    lat_v = None
-    flagged, matched, control_ok = set(), set(), None
-    if lat_models is not None:
-        rows = _check_latency(opener, token, account, originator, lat_models, progress)
-        ev["layers"]["latency"] = {"rows": rows, "models": lat_models}
-        lat_v, lr = _latency_verdict(rows)
-        reasons += lr
-    if kind in ("fingerprint", "full"):
-        if fp_models is not None:
-            targets = list(fp_models)
-            if not no_control and not single_model and luna not in targets:
-                targets.append(luna)
-            entries = {}
-            for m in targets:  # serial per model
-                entries[m] = _check_fingerprint(opener, token, account, originator,
-                                                m, runs, count, stamp, luna, progress)
-            ev["layers"]["fingerprint"] = {"entries": entries, "luna_control": luna,
-                                           "runs": runs, "count": count}
-            flagged, fr, control_ok = _fingerprint_verdict(entries, luna)
-            reasons += fr
-    if kind in ("capability", "full"):
-        if cap_models is not None:
-            cap = _check_capability(opener, token, account, originator, cap_models, progress)
-            ev["layers"]["capability"] = {"per_model": cap, "luna": luna}
-            matched, cr = _capability_match(cap, luna)
-            reasons += cr
-    effective_flagged = flagged if control_ok is not False else set()
-    if control_ok is False and flagged:
-        reasons.append("综合: 指纹对照组未判自身, 指纹证据作废")
-    if lat_v == "degraded" and any("过载体" in r for r in reasons):
-        verdict = "degraded"
-    elif effective_flagged & matched:
-        verdict = "degraded"
-        reasons.append("综合: 指纹判 luna 且能力错误模式与 luna 一致, 互相印证判降智")
-    elif lat_v == "degraded":
-        verdict = "degraded"
-    elif effective_flagged or matched or lat_v == "suspicious":
-        verdict = "suspicious"
-    elif lat_v == "error" and kind == "latency":
-        verdict = "error"
-    elif lat_v == "error":
-        verdict = "inconclusive"
-    else:
-        verdict = "healthy"
-    ev["verdict"] = verdict
-    ev["reasons"] = reasons
-    path = _save_check_evidence(ev, out_path) if save else None
-    return ev, path
-
-
-VERDICT_LABELS = {"healthy": "正常", "degraded": "判降智", "suspicious": "可疑（证据不足）",
-                  "inconclusive": "证据不足", "error": "检测失败"}
-VERDICT_LABELS_EN = {"healthy": "healthy", "degraded": "degraded", "suspicious": "suspicious",
-                     "inconclusive": "inconclusive", "error": "check failed"}
-_QUESTION_LABELS = {
-    "arith_347x289": ("347×289", "347×289"),
-    "tank": ("水箱 120L（7进3出）", "tank 120L (7 in, 3 out)"),
-    "logic": ("三人说谎逻辑题", "three-person lying logic"),
-    "arith_expr": ("((17+25)×13)−48", "((17+25)×13)−48"),
-    "ten_words": ("恰好十个词", "exactly ten words"),
-    "bat_ball": ("球拍与球 1.10", "bat and ball 1.10"),
-}
+        raise _CheckUnavailable(f"启动降智检测脚本失败: {e}")
+    if r.returncode not in (0, 1):
+        lines = [ln.strip() for ln in (r.stderr or "").splitlines() if ln.strip()]
+        raise _CheckUnavailable(lines[-1] if lines else f"降智检测脚本失败 rc={r.returncode}")
+    try:
+        data = json.loads(r.stdout)
+    except Exception as e:
+        raise _CheckUnavailable(f"降智检测输出解析失败: {e}")
+    if not isinstance(data, dict):
+        raise _CheckUnavailable("降智检测输出格式异常")
+    path = str(data.pop("_evidence_path", "") or "")
+    return data, path
 
 
 def list_check_evidence(limit=50):
@@ -4206,202 +4307,338 @@ def latest_check_evidence():
     return items[0] if items else (None, None)
 
 
+def _is_overloaded(row):
+    blob = json.dumps({k: row.get(k) for k in ("error_body", "sse_error", "error")},
+                      ensure_ascii=False)
+    return "server_is_overloaded" in blob or "upstream_unavailable" in blob
+
+
 def _fmt_num(v, nd=2):
     if isinstance(v, (int, float)) and not isinstance(v, bool):
         return f"{v:.{nd}f}"
     return "—" if v is None else str(v)
 
 
-def format_check_evidence_lines(ev, lang="zh"):
-    """Render a check evidence dict as scrollable detail lines for the TUI panel."""
+def _verdict_ui(v, zh=True):
+    """(icon, short_label, style_key) for verdict badges and summary counts."""
+    v = "healthy" if v == "normal" else v
+    if v == "healthy":
+        return "●", ("正常" if zh else "Normal"), "ok_bold"
+    if v == "degraded":
+        return "✕", ("降智" if zh else "Degraded"), "err_bold"
+    if v == "suspicious":
+        return "▲", ("可疑" if zh else "Suspect"), "warn_bold"
+    if v == "inconclusive":
+        return "?", ("未定" if zh else "Inconcl"), "muted"
+    if v == "error":
+        return "!", ("失败" if zh else "Error"), "err_bold"
+    return "·", str(v or "?"), "muted"
+
+
+def _trigger_label(trigger, zh=True):
+    trig = str(trigger or "")
+    labels = {
+        "after-switch": ("切号后自动", "after-switch"),
+        "manual-switch": ("命令行切号", "manual switch"),
+        "tui-manual": ("TUI 手动", "TUI manual"),
+        "manual": ("手动", "manual"),
+    }
+    if trig in labels:
+        return labels[trig][0 if zh else 1]
+    return trig or "—"
+
+
+def _kind_label(kind, zh=True):
+    labels = {
+        "full": ("四层全量", "full"),
+        "latency": ("连接层", "latency"),
+        "fingerprint": ("指纹层", "fingerprint"),
+        "capability": ("能力层", "capability"),
+        "persistent": ("持久化模式", "persistent"),
+    }
+    k = str(kind or "")
+    return labels[k][0 if zh else 1] if k in labels else (k or "—")
+
+
+def _reason_ui(reason):
+    s = str(reason or "")
+    if any(k in s for k in ("降智证据", "判 luna", "互相印证", "过载体", "同题同错",
+                            "判降智", "persistent 不可用", "已被标记", "at capacity")):
+        return "✕", "err_bold"
+    if any(k in s for k in ("无官方判定", "无法", "作废", "失败", "无模型成功")):
+        return "▲", "warn"
+    if any(k in s for k in ("不判降智", "不符", "混淆", "无 luna 对照")):
+        return "•", "muted"
+    if any(k in s for k in ("通过", "可信", "正常", "成功", "全对", "persistent 可用")):
+        return "✓", "ok"
+    if "综合:" in s:
+        return "•", "accent_bold"
+    return "•", "text"
+
+
+def format_check_evidence_rich(ev, lang="zh"):
+    """Styled detail rows [(text, style_key), ...] for the TUI result panel."""
     zh = lang != "en"
+
     def t(a, b):
         return a if zh else b
-    L = []
-    v = ev.get("verdict")
-    label = (VERDICT_LABELS if zh else VERDICT_LABELS_EN).get(v, v)
+
+    rows = []
+    v_raw = ev.get("verdict")
+    vkey = "healthy" if v_raw == "normal" else v_raw
+    v_icon, _v_short, v_style = _verdict_ui(vkey, zh)
+    v_label = (VERDICT_LABELS if zh else VERDICT_LABELS_EN).get(vkey, str(v_raw or "?"))
+    rows.append((f"{t('结论', 'Verdict')}  {v_icon} {v_label}", v_style))
     ts = str(ev.get("ts") or "")
     if len(ts) == 15 and "-" in ts:
         ts = f"{ts[:4]}-{ts[4:6]}-{ts[6:8]} {ts[9:11]}:{ts[11:13]}:{ts[13:15]}"
-    L.append(f"{t('结论', 'Verdict')}: {label}")
+    rows.append((f"  {t('时间', 'Time')}     {ts} · {t('触发', 'Trigger')} "
+                 f"{_trigger_label(ev.get('trigger'), zh)} · {t('层级', 'Depth')} "
+                 f"{_kind_label(ev.get('kind'), zh)}", "muted"))
     who = ev.get("account_email") or t("(未映射到 CC Switch 账号)", "(unmapped)")
-    L.append(f"{t('时间', 'Time')}: {ts} · {t('触发', 'trigger')}={ev.get('trigger')} · "
-             f"{t('层级', 'kind')}={ev.get('kind')} · source={ev.get('source')}")
-    L.append(f"{t('账号', 'Account')}: {who} (…{ev.get('account_suffix')})"
-             + (f" · {t('自动模型', 'auto model')}={ev['auto_model']}" if ev.get("auto_model") else "")
-             + (f" · {t('对照', 'control')}={ev['control_model']}" if ev.get("control_model") else ""))
+    rows.append((f"  {t('账号', 'Account')}   {who} (…{ev.get('account_suffix') or '?'})", "text"))
+    models = ev.get("check_models") or ([ev["auto_model"]] if ev.get("auto_model") else [])
+    ctrl = ev.get("control_model")
+    if models:
+        mline = f"  {t('检测模型', 'Models')}  {', '.join(models)}"
+        if ctrl:
+            mline += f"  · {t('对照', 'control')} {ctrl}"
+        rows.append((mline, "text"))
     reasons = ev.get("reasons") or []
     if reasons:
-        L.append(t("原因:", "Reasons:"))
-        L += [f"  - {r}" for r in reasons]
+        rows.append(("", "muted"))
+        rows.append((f"── {t('判定依据', 'Reasons')} ──", "accent_bold"))
+        for r in reasons:
+            ri, rs = _reason_ui(r)
+            rows.append((f"  {ri} {r}", rs))
     layers = ev.get("layers") or {}
+
     lat = layers.get("latency")
     if lat:
-        rows = lat.get("rows") or []
-        L.append("")
-        L.append(f"── {t('连接层', 'Connectivity')} ({len(rows)} {t('模型', 'models')}) ──")
-        for r in rows:
-            line = (f"  {r.get('model_req'):16s} status={r.get('status')} "
-                    f"ttft={r.get('ttft_ms')}ms total={r.get('ms')}ms "
-                    f"resp={r.get('model_resp') or '-'}")
-            if _is_overloaded(r):
-                line += "  [OVERLOADED]"
+        lrows = lat.get("rows") or []
+        rows.append(("", "muted"))
+        rows.append((f"── {t('连接层', 'Connectivity')} · {len(lrows)} {t('个模型', 'models')} ──",
+                     "accent_bold"))
+        for r in lrows:
+            m = str(r.get("model_req") or "?")
+            st = r.get("status")
+            ttft = r.get("ttft_ms")
+            total = r.get("ms")
+            resp = r.get("model_resp") or "—"
+            overloaded = _is_overloaded(r)
             err = r.get("error_body") or r.get("error") or ""
-            if err and r.get("status") != 200:
-                line += f"  err={str(err)[:120]}"
-            L.append(line)
+            if overloaded:
+                mi, ms, tag = "▲", "err", "  ⚠ " + t("过载", "OVERLOADED")
+            elif st == 200:
+                mi, ms, tag = "✓", "ok", ""
+            else:
+                mi, ms, tag = "✕", "err", ""
+            mlabel = m + (t("（对照）", " (control)") if ctrl and m == ctrl else "")
+            line = (f"  {mi} {mlabel:<18} {t('状态', 'status')}={st} · "
+                    f"{t('首字', 'ttft')}={ttft if ttft is not None else '—'}ms · "
+                    f"{t('总', 'total')}={total if total is not None else '—'}ms · "
+                    f"{t('返回', 'resp')}={resp}{tag}")
+            if err and st != 200:
+                line += f" · {t('错误', 'err')}={str(err)[:100]}"
+            rows.append((line, ms))
+
     fp = layers.get("fingerprint")
     if fp:
         entries = fp.get("entries") or {}
-        L.append("")
-        L.append(f"── {t('指纹层', 'Fingerprint')} ({fp.get('runs')} {t('样本/模型', 'samples/model')}, "
-                 f"{fp.get('count')} {t('整数', 'ints')}, {t('对照', 'control')}={fp.get('luna_control')}) ──")
+        luna_ctrl = fp.get("luna_control") or ctrl
+        rows.append(("", "muted"))
+        rows.append((f"── {t('指纹层', 'Fingerprint')} · {fp.get('runs', '?')} "
+                     f"{t('样本/模型', 'samples/model')} × {fp.get('count', '?')} "
+                     f"{t('整数', 'ints')} · {t('对照', 'control')}={luna_ctrl or '—'} ──",
+                     "accent_bold"))
         for m, e in entries.items():
+            if not isinstance(e, dict):
+                continue
             a = e.get("analysis")
-            L.append(f"  {m}")
+            is_ctrl = (m == luna_ctrl)
             if a:
-                prob = a.get("probability")
-                L.append(f"    prediction={a.get('prediction')}  decision={a.get('decision')}  "
-                         f"probability={_fmt_num(prob, 3)}")
+                pred = a.get("prediction")
+                if is_ctrl:
+                    if pred == m:
+                        fi, fs, ftag = "✓", "ok", t("对照判定自身，判定链可信", "control credible")
+                    else:
+                        fi, fs, ftag = "✕", "err", t(f"对照判定 {pred}，判定链不可信",
+                                                     f"control predicted {pred}")
+                elif pred == m:
+                    fi, fs, ftag = "✓", "ok", t("判定为自身", "predicted itself")
+                elif pred == luna_ctrl:
+                    fi, fs, ftag = "✕", "err_bold", t("判定为 luna（降智证据）",
+                                                      "predicted luna (degraded evidence)")
+                else:
+                    fi, fs, ftag = "▲", "warn", t(f"判定为 {pred}", f"predicted {pred}")
+            else:
+                fi, fs, ftag = "▲", "warn", t("无官方判定", "no official verdict")
+            mlabel = m + (t("（对照）", " (control)") if is_ctrl else "")
+            rows.append((f"  {fi} {mlabel}  → {ftag}", fs))
+            if a:
+                rows.append((f"      {t('判定', 'decision')}={a.get('decision')} · "
+                             f"{t('概率', 'probability')}={_fmt_num(a.get('probability'), 3)}",
+                             "text"))
                 top3 = "  ".join(f"{i + 1}) {x.get('model')} {_fmt_num(x.get('score'))}"
                                  for i, x in enumerate(a.get("top3") or []))
                 if top3:
-                    L.append(f"    top3: {top3}")
+                    rows.append((f"      top3: {top3}", "muted"))
                 cl = a.get("claimed") or {}
                 lu = a.get("luna") or {}
-                L.append(f"    {t('声称位置', 'claimed')}: rank={cl.get('rank')} score={_fmt_num(cl.get('score'))}"
-                         f" · luna: rank={lu.get('rank')} score={_fmt_num(lu.get('score'))}")
-            else:
-                L.append(f"    {t('无官方判定', 'no official verdict')}: {e.get('analysis_error')}")
+                rows.append((f"      {t('声称位置', 'claimed')}: rank={cl.get('rank')} "
+                             f"score={_fmt_num(cl.get('score'))} · luna: rank={lu.get('rank')} "
+                             f"score={_fmt_num(lu.get('score'))}", "muted"))
+            elif e.get("analysis_error"):
+                rows.append((f"      {e.get('analysis_error')}", "muted"))
             for sm in e.get("samples") or []:
-                sline = (f"    run{sm.get('run')}: status={sm.get('status')} n={sm.get('n')} "
-                         f"mean={sm.get('mean')} adj_diff={sm.get('adj_diff')} ms={sm.get('ms')}")
+                sm_ok = sm.get("status") == 200
+                si, ss = ("✓", "text") if sm_ok else ("✕", "err")
+                sline = (f"      {si} {t('样本', 'run')}{sm.get('run')}: "
+                         f"{t('状态', 'status')}={sm.get('status')} n={sm.get('n')} "
+                         f"{t('均值', 'mean')}={sm.get('mean')} "
+                         f"{t('相邻差', 'adj_diff')}={sm.get('adj_diff')} {sm.get('ms')}ms")
                 if sm.get("error"):
-                    sline += f" err={str(sm['error'])[:80]}"
-                L.append(sline)
+                    sline += f" · err={str(sm['error'])[:80]}"
+                rows.append((sline, ss))
             if e.get("input_file"):
-                L.append(f"    input: {Path(e['input_file']).name}")
+                rows.append((f"      文件: {Path(e['input_file']).name}", "muted"))
+
     cap = layers.get("capability")
     if cap:
-        L.append("")
-        L.append(f"── {t('能力层', 'Capability')} ({t('对照', 'control')}={cap.get('luna')}) ──")
-        for m, e in (cap.get("per_model") or {}).items():
-            L.append(f"  {m}: {e.get('score')}/6")
+        per = cap.get("per_model") or {}
+        luna_m = cap.get("luna")
+        rows.append(("", "muted"))
+        rows.append((f"── {t('能力层', 'Capability')} · {t('对照', 'control')}={luna_m or '—'} ──",
+                     "accent_bold"))
+        luna_qs = (per.get(luna_m) or {}).get("questions") or {}
+        luna_wrong = {qid for qid, v in luna_qs.items() if not v.get("pass")}
+        for m, e in per.items():
             qs = e.get("questions") or {}
-            for qid, _prompt, _kind, _param in CAPABILITY_QUESTIONS:
-                qv = qs.get(qid)
-                if not qv:
-                    continue
-                lab = _QUESTION_LABELS.get(qid, (qid, qid))[0 if zh else 1]
-                mark = "✓" if qv.get("pass") else "✗"
-                line = f"    {mark} {lab}"
-                if not qv.get("pass") and qv.get("answer"):
-                    ans = re.sub(r"\s+", " ", str(qv["answer"])).strip()[:80]
-                    line += f"  ({t('答', 'ans')}: {ans!r})"
-                L.append(line)
-    L.append("")
-    L.append(t("边界: 单次快照, 测不出间歇性/概率性替换; 指纹样本 <3 为 partial 判定, 无置信分。",
-               "Boundary: single snapshot; intermittent/probabilistic substitution is not detectable; "
-               "<3 fingerprint samples = partial verdict, no confidence score."))
-    return L
-
-
-def _print_check_report(ev, path):
-    who = ev.get("account_email") or "(未映射到 CC Switch 账号)"
-    print(f"账号: {who} (account …{ev['account_suffix']}, source={ev['source']}, "
-          f"trigger={ev['trigger']})")
-    lat = ev["layers"].get("latency")
-    if lat:
-        print("-- 连接层 --")
-        for r in lat["rows"]:
-            print(f"  {r.get('model_req'):16s} status={r.get('status')} "
-                  f"ttft={r.get('ttft_ms')}ms total={r.get('ms')}ms resp={r.get('model_resp')}"
-                  + (f" OVERLOADED" if _is_overloaded(r) else "")
-                  + (f" err={str(r.get('error_body') or r.get('error') or '')[:100]}"
-                     if r.get("status") not in (200, None) or r.get("error") else ""))
-    fp = ev["layers"].get("fingerprint")
-    if fp:
-        print("-- 指纹层 --")
-        for m, e in fp["entries"].items():
-            a = e.get("analysis")
-            if a:
-                print(f"  {m}: prediction={a.get('prediction')} decision={a.get('decision')} "
-                      f"top3={[(t['model'], round(t['score'], 2) if isinstance(t.get('score'), (int, float)) else t.get('score')) for t in a.get('top3') or []]} "
-                      f"luna={a.get('luna')}")
+            wrong = {qid for qid, v in qs.items() if not v.get("pass")}
+            is_ctrl = (m == luna_m)
+            if is_ctrl:
+                ci, cs, ctag = "•", "accent", t("（对照基线）", "(control baseline)")
+            elif not wrong:
+                ci, cs, ctag = "✓", "ok", t("全对", "all correct")
+            elif wrong == luna_wrong:
+                ci, cs, ctag = "✕", "err_bold", t("与 luna 同题同错（互相印证）",
+                                                  "same wrong answers as luna")
             else:
-                print(f"  {m}: 无判定 ({e.get('analysis_error')})")
-    cap = ev["layers"].get("capability")
-    if cap:
-        print("-- 能力层 --")
-        for m, e in cap["per_model"].items():
-            print(f"  {m}: {e['score']}/6")
-    print(f"结论: {VERDICT_LABELS.get(ev['verdict'], ev['verdict'])}")
-    for r in ev["reasons"]:
-        print(f"  - {r}")
-    if path:
-        print(f"证据: {path}")
-    print("边界: 单次快照, 测不出间歇性/概率性替换; 指纹样本 <3 为 partial, 无置信分。")
+                ci, cs, ctag = "▲", "warn", t(f"错题 {len(wrong)} 道", f"{len(wrong)} wrong")
+            rows.append((f"  {ci} {m}: {e.get('score')}/6  {ctag}", cs))
+            order = [qid for qid in CAPABILITY_QUESTION_ORDER if qid in qs]
+            order += [qid for qid in qs if qid not in CAPABILITY_QUESTION_ORDER]
+            for qid in order:
+                qv = qs.get(qid) or {}
+                lab = _QUESTION_LABELS.get(qid, (qid, qid))[0 if zh else 1]
+                if qv.get("pass"):
+                    rows.append((f"      ✓ {lab}", "ok"))
+                else:
+                    line = f"      ✗ {lab}"
+                    if qv.get("answer"):
+                        ans = re.sub(r"\s+", " ", str(qv["answer"])).strip()[:80]
+                        line += f"  · {t('答', 'ans')}: {ans!r}"
+                    rows.append((line, "err"))
+
+    pers = layers.get("persistent")
+    if pers:
+        rows.append(("", "muted"))
+        rows.append((f"── {t('持久化模式', 'Persistent mode')} · "
+                     f"disabled / {t('容量探测', 'capacity probe')}="
+                     f"{pers.get('capacity_effort') or 'high'} ──", "accent_bold"))
+        for r in pers.get("rows") or []:
+            m = str(r.get("model") or r.get("model_req") or "?")
+            eff = str(r.get("effort") or "disabled")
+            oc = r.get("outcome")
+            if oc == "ok":
+                pi, ps, ptag = "✓", "ok", t("persistent 可用（接受 disabled）",
+                                            "persistent available (accepted disabled)") \
+                    if eff == "disabled" else t("高思考强度可用", "high effort available")
+            elif oc == "capacity":
+                pi, ps, ptag = "✕", "err_bold", t("Selected model is at capacity（账号已被标记，判降智）",
+                                                  "Selected model is at capacity (account flagged, degraded)")
+            elif oc == "unsupported":
+                pi, ps, ptag = "✕", "err_bold", t("persistent 不可用（判降智）",
+                                                  "persistent rejected (degraded)") \
+                    if eff == "disabled" else t("该思考强度不可用（判降智）",
+                                                "effort rejected (degraded)")
+            else:
+                pi, ps, ptag = "▲", "warn", t("无法确认（网络/异常）",
+                                              "inconclusive (network/error)")
+            line = (f"  {pi} {m:<18} effort={eff:<8} {t('状态', 'status')}={r.get('status')} · "
+                    f"{t('总', 'total')}={r.get('ms')}ms → {ptag}")
+            if oc in ("unsupported", "capacity"):
+                err = re.sub(r"\s+", " ", str(r.get("error_body") or r.get("sse_error") or "")).strip()[:100]
+                if err:
+                    line += f" · {err}"
+            rows.append((line, ps))
+
+    rows.append(("", "muted"))
+    rows.append((f"  ℹ {t('边界: 单次快照, 测不出间歇性/概率性替换; 指纹样本 <3 为 partial 判定, 无置信分。', 'Boundary: single snapshot; intermittent or probabilistic substitution is not detectable; <3 fingerprint samples = partial verdict, no confidence score.')}",
+                 "muted"))
+    return rows
+
+
+def format_check_evidence_lines(ev, lang="zh"):
+    """Plain-text detail lines (compatibility wrapper around the rich rows)."""
+    return [txt for txt, _ in format_check_evidence_rich(ev, lang)]
 
 
 def cmd_check(args):
-    """Manual degrade check. Never switches accounts or notifies as an action."""
-    kinds = ("latency", "fingerprint", "capability", "full")
-    kind, rest = "full", list(args)
-    if rest and rest[0] in kinds:
-        kind, rest = rest[0], rest[1:]
-    ap = argparse.ArgumentParser(prog="codex-auto-switch check")
-    ap.add_argument("models", nargs="*", help="模型名（缺省按子命令选默认集）")
-    ap.add_argument("--source", choices=["codex", "pi"], default="codex",
-                    help="令牌来源: codex=当前 Codex 账号(默认), pi=skill 原路径")
-    ap.add_argument("--runs", type=int, default=None, help="指纹采样条数 1-3")
-    ap.add_argument("--count", type=int, default=250, help="指纹每条整数个数")
-    ap.add_argument("--no-control", action="store_true", help="指纹不跑 luna 对照组")
-    ap.add_argument("--json", action="store_true", help="机读输出（证据仍落盘）")
-    ap.add_argument("--out", default=None, help="证据 JSON 路径（默认 STATE_DIR/checks/）")
-    ap.add_argument("--no-save", action="store_true", help="不落盘证据")
-    a = ap.parse_args(rest)
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
-    cfg = load_config()
-    runs = max(1, min(3, a.runs or int(cfg.get("degrade_check_runs", 2))))
-    try:
-        ev, path = run_degrade_check(kind, a.models or None, a.source, runs,
-                                     a.count, a.no_control, cfg=cfg,
-                                     trigger="manual", save=not a.no_save,
-                                     out_path=a.out)
-    except _CheckUnavailable as e:
-        print(f"降智检测前置失败: {e}", file=sys.stderr)
+    """Manual degrade check: delegate to the standalone detector script."""
+    script = _degrade_script_path()
+    if script is None:
+        print("未找到降智检测脚本 codex-auto-switch-degrade（请运行 install.sh 或设置 "
+              "CODEX_AUTO_SWITCH_DEGRADE）", file=sys.stderr)
         return 2
-    if a.json:
-        print(json.dumps(ev, ensure_ascii=False, indent=1))
-    else:
-        _print_check_report(ev, path)
-    return 1 if ev["verdict"] == "degraded" else 0
+    try:
+        r = subprocess.run([sys.executable, str(script)] + list(args))
+    except KeyboardInterrupt:
+        return 130
+    return r.returncode
 
 
 _CHECK_STATE = {"running": False}
+# Handoff from background after-switch checks to the watcher cycle: verdict
+# degraded -> flag that account and switch away on the next cycle.
+_FLAGGED_SIGNAL = {}
 
 
 def _auto_degrade_check(cfg, trigger="after-switch"):
-    """After-switch check (default full): flagship vs luna, notify + evidence only."""
+    """After-switch check via the standalone script: notify + evidence; a
+    degraded verdict is handed to the watcher cycle to flag and switch away."""
+    acct_before = current_provider_id()
     level = cfg.get("degrade_check_level", "full")
     kind = level if level in DEGRADE_LEVELS else "full"
-    models, flagship, luna = _degrade_models_for_check(cfg)
-    ev, path = run_degrade_check(kind, models, "codex",
-                                 int(cfg.get("degrade_check_runs", 2)), 250,
-                                 False, cfg=cfg, trigger=trigger, single_model=False)
-    ev["auto_model"] = flagship
-    ev["control_model"] = luna
-    v = ev["verdict"]
-    log(f"degrade-check[{level}] model={flagship} control={luna} verdict={v} "
-        f"account=…{ev['account_suffix']} evidence={path} reasons={ev['reasons']}")
+    ev, path = _invoke_degrade_plan(cfg, kind, trigger)
+    models = ev.get("check_models") or []
+    flagship = ev.get("auto_model") or (models[0] if models else "?")
+    luna = ev.get("control_model") or "?"
+    if not models:
+        models = [flagship]
+        ev["check_models"] = models
+    _mtxt = ", ".join(models)
+    v = ev.get("verdict")
+    log(f"degrade-check[{level}] model={flagship}"
+        + (f" models={_mtxt}" if len(models) > 1 else "")
+        + f" control={luna} verdict={v} "
+        f"account=…{ev.get('account_suffix')} evidence={path or '-'} reasons={ev.get('reasons')}")
     if v in ("degraded", "suspicious"):
-        who = ev.get("account_email") or f"账号尾{ev['account_suffix']}"
+        who = ev.get("account_email") or f"账号尾{ev.get('account_suffix')}"
         verdict_txt = "判降智" if v == "degraded" else "可疑"
-        reasons = "；".join(ev["reasons"][:2])
-        body = (f"{trunc_disp(who, 20)} {flagship} vs {luna} {verdict_txt}\n"
+        reasons = "；".join((ev.get("reasons") or [])[:2])
+        body = (f"{trunc_disp(who, 20)} {_mtxt} vs {luna} {verdict_txt}\n"
                 + (f"原因：{reasons}" if reasons else "请查看检测结果详情"))
         notify(f"Codex 切号后降智检测：{verdict_txt}", body,
                "critical" if v == "degraded" else "normal", category="degrade")
+    if v == "degraded":
+        try:
+            _FLAGGED_SIGNAL["pending"] = {
+                "account": acct_before, "ts": time.time(),
+                "reasons": (ev.get("reasons") or [])[:2],
+            }
+        except Exception:
+            pass
     return ev
 
 
@@ -4464,6 +4701,17 @@ def cmd_config(args):
         if key == "notify":
             lv = raw_val.strip().lower()
             value = True if lv == "true" else (False if lv == "false" else lv)
+        elif key == "degrade_check_models":
+            sv = raw_val.strip()
+            if sv.startswith("["):
+                try:
+                    value = json.loads(sv)
+                except Exception:
+                    value = sv
+            elif not sv or sv in ("[]", "null", "none", "off"):
+                value = []
+            else:
+                value = [x for x in sv.replace(",", " ").split() if x]
         else:
             value = parse_config_value(raw_val)
         if key not in DEFAULT_CONFIG:
@@ -4815,6 +5063,135 @@ def _relogin_script_path():
             continue
     return None
 
+def _ui_path_text(path, cfg=None):
+    """Compact path for TUI info rows: ~ for home, explicit not-found text."""
+    if not path:
+        return s("path_missing", cfg) if cfg is not None else "—"
+    try:
+        sp = str(path)
+        home = str(Path.home())
+        if sp == home:
+            return "~"
+        if sp.startswith(home + os.sep):
+            return "~" + sp[len(home):]
+        return sp
+    except Exception:
+        return str(path)
+
+_SCHEMA_CACHE = {}
+
+def _script_schema(script):
+    """Parameter schema published by a helper script (`<script> --describe`).
+
+    Cached by path + mtime, so editing a helper (its params/labels/defaults)
+    changes the TUI settings immediately without touching this file.
+    """
+    if not script:
+        return None
+    try:
+        st = os.stat(script)
+    except OSError:
+        return None
+    key = (str(script), getattr(st, "st_mtime_ns", st.st_mtime))
+    if key in _SCHEMA_CACHE:
+        return _SCHEMA_CACHE[key]
+    schema = None
+    try:
+        r = subprocess.run([sys.executable, str(script), "--describe"],
+                           capture_output=True, text=True, timeout=8)
+        if r.returncode == 0 and (r.stdout or "").strip():
+            parsed = json.loads(r.stdout)
+            if isinstance(parsed, dict) and isinstance(parsed.get("params"), list):
+                schema = parsed
+    except Exception:
+        schema = None
+    _SCHEMA_CACHE[key] = schema
+    return schema
+
+def _schema_text(val, lang="zh", default=""):
+    if isinstance(val, dict):
+        return str(val.get(lang) or val.get("zh") or val.get("en") or default)
+    if val is None:
+        return default
+    return str(val)
+
+def _script_config_args(schema, cfg):
+    """CLI args for the schema params that declare a `flag` (bool = presence)."""
+    args = []
+    for p in (schema or {}).get("params") or []:
+        if not isinstance(p, dict):
+            continue
+        key, flag = p.get("key"), p.get("flag")
+        if not key or not flag:
+            continue
+        typ = p.get("type")
+        val = (cfg or {}).get(key, p.get("default"))
+        if typ == "bool":
+            if val:
+                args.append(str(flag))
+        elif typ == "multi":
+            for item in (val or []):
+                args.extend([str(flag), str(item)])
+        elif val is not None and val != "":
+            args.extend([str(flag), str(val)])
+    return args
+
+def _schema_rows(schema, cfg, lang="zh", catalog_fn=None, catalog_loading=False):
+    """Turn a helper's `--describe` schema into TUI settings rows."""
+    rows = []
+    for p in (schema or {}).get("params") or []:
+        if not isinstance(p, dict) or not p.get("key"):
+            continue
+        key = str(p["key"])
+        typ = str(p.get("type") or "")
+        label = _schema_text(p.get("label"), lang, key)
+        if typ == "bool":
+            rows.append({"kind": "bool", "key": key, "label": label})
+        elif typ == "enum":
+            opts = [o for o in (p.get("options") or [])
+                    if isinstance(o, (str, int, float)) and not isinstance(o, bool)]
+            lm = p.get("labels") if isinstance(p.get("labels"), dict) else {}
+            labels = {o: _schema_text(lm.get(str(o)), lang, str(o)) for o in opts}
+            rows.append({"kind": "enum", "key": key, "label": label,
+                         "options": opts, "labels": labels})
+        elif typ == "int":
+            rows.append({"kind": "spin", "key": key, "label": label,
+                         "min": p.get("min"), "max": p.get("max"),
+                         "step": int(p.get("step") or 1),
+                         "default": p.get("default"),
+                         "suffix": str(p.get("suffix") or "")})
+        elif typ == "text":
+            rows.append({"kind": "text", "key": key, "label": label,
+                         "nullable": bool(p.get("nullable")),
+                         "default": p.get("default")})
+        elif typ == "multi":
+            selected = _cfg_str_list((cfg or {}).get(key))
+            opts = []
+            if catalog_fn is not None:
+                try:
+                    opts = list(catalog_fn() or [])
+                except Exception:
+                    opts = []
+            elif isinstance(p.get("options"), list):
+                opts = [str(x) for x in p.get("options") if isinstance(x, (str, int, float))]
+            for m in selected:
+                if m not in opts:
+                    opts.append(m)
+            if opts:
+                for m in opts:
+                    rows.append({"kind": "check", "param_key": key, "model": m,
+                                 "label": "  " + str(m)})
+            else:
+                rows.append({"kind": "info", "key": key + "_info", "label": label,
+                             "value": s("degrade_models_loading" if catalog_loading
+                                        else "degrade_models_none", cfg)})
+            if not selected:
+                hint = _schema_text(p.get("empty_hint"), lang, "")
+                if hint:
+                    rows.append({"kind": "info", "key": key + "_hint",
+                                 "label": s("pol_degrade_selected", cfg), "value": hint})
+    return rows
+
 def _run_streaming(holder, argv, input_text=None, timeout=1800):
     """Run a helper subprocess streaming stdout lines into holder["lines"].
 
@@ -4881,10 +5258,11 @@ def _run_streaming(holder, argv, input_text=None, timeout=1800):
     holder["rc"] = p.returncode if p.returncode is not None else -1
     return holder["rc"]
 
-def _relogin_worker(holder, script, target_email=None):
+def _relogin_worker(holder, script, target_email=None, extra_args=None):
     try:
         argv = ([sys.executable, str(script), "--auto", "--account", str(target_email)]
                 if target_email else [sys.executable, str(script), "--auto", "--all"])
+        argv += list(extra_args or [])
         rc = _run_streaming(holder, argv)
         out = holder.get("lines") or []
         text = "\n".join(out)
@@ -4908,30 +5286,38 @@ def _degrade_check_worker(holder, target_pid=None, target_email=None):
     holder["switched_to"] = None
     _CHECK_STATE["running"] = True
     try:
-        cfg = load_config()
         if target_pid and target_pid != current_provider_id():
             holder["stage"] = f"切换至 {target_email or target_pid}…"
             r = run(["cc-switch", "-a", "codex", "provider", "switch", str(target_pid)], timeout=120)
             if r.returncode != 0:
                 raise _CheckUnavailable(f"切换到目标账号失败 (rc={r.returncode})")
             holder["switched_to"] = target_pid
-        # Focused set: newest flagship (or configured model) + luna control,
-        # all three layers. Far cheaper than checking every catalog model.
-        try:
-            catalog = _check_models()
-        except _CheckUnavailable:
-            catalog = None
-        models, flagship, luna = _degrade_models_for_check(cfg, catalog)
-        ev, path = run_degrade_check(
-            "full", models, "codex", int(cfg.get("degrade_check_runs", 2)), 250,
-            False, cfg=cfg, trigger="tui-manual",
-            progress=lambda msg: holder.__setitem__("stage", msg))
-        ev["auto_model"] = flagship
-        ev["control_model"] = luna
-        label = VERDICT_LABELS.get(ev["verdict"], ev["verdict"])
-        who = ev.get("account_email") or f"…{ev['account_suffix']}"
-        holder["result"] = ("ok", f"{label} · {who} · {Path(path).name if path else ''}")
-        holder["path"] = str(path) if path else None
+        script = _degrade_script_path()
+        if script is None:
+            raise _CheckUnavailable("未找到降智检测脚本 codex-auto-switch-degrade")
+        CHECKS_DIR.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        out_path = CHECKS_DIR / (f"check-{stamp}-tui-"
+                                 f"{int(time.time() * 1000) % 1000:03d}-{os.getpid()}.json")
+        # The standalone script owns probe/verdict logic; it prints progress
+        # lines (streamed by _run_streaming) and writes evidence to out_path.
+        argv = [sys.executable, str(script), "--plan", "--level", "full",
+                "--trigger", "tui-manual", "--config", str(CONFIG_FILE),
+                "--out", str(out_path), "--progress"]
+        rc = _run_streaming(holder, argv, timeout=1800)
+        if rc in (0, 1) and out_path.is_file():
+            ev = json.loads(out_path.read_text(encoding="utf-8"))
+            label = VERDICT_LABELS.get(ev.get("verdict"), ev.get("verdict"))
+            who = ev.get("account_email") or f"…{ev.get('account_suffix')}"
+            holder["result"] = ("ok", f"{label} · {who} · {out_path.name}")
+            holder["path"] = str(out_path)
+        else:
+            out = holder.get("lines") or []
+            fails = [ln for ln in out
+                     if ln.startswith("降智检测前置失败") or "错误" in ln or "Traceback" in ln]
+            msg = fails[-1] if fails else (out[-1] if out else f"rc={rc}")
+            msg = re.sub(r"^降智检测前置失败[:：]\s*", "", msg)
+            holder["result"] = ("err", msg[:180])
     except _CheckUnavailable as e:
         holder["result"] = ("err", str(e)[:160])
     except Exception as e:  # noqa: BLE001
@@ -5017,10 +5403,10 @@ def _short_stage(detail):
     s = s.split("，")[0].split(",")[0].strip()
     return s[:30]
 
-def _add_account_worker(holder, script, credential):
+def _add_account_worker(holder, script, credential, extra_args=None):
     try:
-        rc = _run_streaming(holder, [sys.executable, str(script), "--add", "-"],
-                            input_text=str(credential).strip() + "\n")
+        argv = [sys.executable, str(script), "--add", "-"] + list(extra_args or [])
+        rc = _run_streaming(holder, argv, input_text=str(credential).strip() + "\n")
         out = holder.get("lines") or []
         if rc == 0:
             good = [ln for ln in out if "✓" in ln]
@@ -5033,9 +5419,10 @@ def _add_account_worker(holder, script, credential):
     except Exception as e:  # noqa: BLE001
         holder["result"] = ("err", str(e)[:180])
 
-def _delete_account_worker(holder, script, selector):
+def _delete_account_worker(holder, script, selector, extra_args=None):
     try:
-        rc = _run_streaming(holder, [sys.executable, str(script), "--delete", str(selector)],
+        rc = _run_streaming(holder, [sys.executable, str(script), "--delete", str(selector)]
+                            + list(extra_args or []),
                             timeout=300)
         out = holder.get("lines") or []
         if rc == 0:
@@ -5518,7 +5905,9 @@ def run_tui():
                 opts.append((qq["id"], em))
             return opts
 
-        def _relogin_target_options(cfg_now):
+        def _account_ops_target_options(cfg_now):
+            """Merged account-maintenance target list: re-login all expired /
+            add a new account / re-login one account (expired first)."""
             expired = []
             others = []
             for qq in results:
@@ -5529,12 +5918,13 @@ def run_tui():
                     expired.append((em, "✕ " + em))
                 else:
                     others.append((em, em))
-            opts = [(None, s("target_all_expired", cfg_now).format(n=len(expired)))]
+            opts = [(None, s("target_all_expired", cfg_now).format(n=len(expired))),
+                    ("__add__", s("target_add_account", cfg_now))]
             opts.extend(expired)
             opts.extend(others)
             return opts
 
-        action_targets = {"degrade_check": None, "relogin": None}
+        action_targets = {"degrade_check": None, "account_ops": None}
         message = s("loaded" if _snap_fresh else "loading_hint", cfg)
         pending = None  # account dict awaiting switch confirmation
         pending_del = None  # account dict awaiting delete confirmation
@@ -5612,12 +6002,20 @@ def run_tui():
                 rows = [{"kind": "account", "q": q} for q in results]
                 # Persistent placeholders: one per credential ever entered whose
                 # account has not been created yet (running or paused-on-error).
-                _real_emails = {(q.get("email") or "").lower() for q in results}
+                _real_emails = set()
+                for _q in results:
+                    _qem = (_q.get("email") or account_email(_q.get("id", ""), _q.get("name", "")) or "").lower()
+                    if _qem:
+                        _real_emails.add(_qem)
                 _pend_all = _load_pending_adds()
+                _pend_stale = []
                 for _k in sorted(_pend_all):
                     _rec = _pend_all[_k]
                     _em = _rec.get("email") or _k
                     if _em.lower() in _real_emails:
+                        # The account now has a real card: drop the placeholder
+                        # (and its stored credential) instead of leaving it behind.
+                        _pend_stale.append(_k)
                         continue
                     _running = (add_worker["thread"] is not None
                                 and (add_worker.get("email") or "").lower() == _em.lower())
@@ -5627,15 +6025,20 @@ def run_tui():
                         "_stage": _rec.get("stage") or "",
                         "five": None, "seven": None, "plan": "",
                         "login_at": None, "providers": None, "queried_at": None}})
+                for _k in _pend_stale:
+                    try:
+                        _pending_add_remove(_k)
+                    except Exception:
+                        pass
                 return rows
             if t_key == "actions":
                 chk_sum = _latest_check_summary(cfg)
                 dg_opts = _degrade_target_options(cfg)
                 dg_val = action_targets.get("degrade_check")
                 dg_lbl = next((lbl for v, lbl in dg_opts if v == dg_val), dg_opts[0][1])
-                rl_opts = _relogin_target_options(cfg)
-                rl_val = action_targets.get("relogin")
-                rl_lbl = next((lbl for v, lbl in rl_opts if v == rl_val), rl_opts[0][1])
+                ops_opts = _account_ops_target_options(cfg)
+                ops_val = action_targets.get("account_ops")
+                ops_lbl = next((lbl for v, lbl in ops_opts if v == ops_val), ops_opts[0][1])
                 upd_val = (f"v{VERSION} · {s('checking_update', cfg)}" if update_worker["thread"] is not None
                            else (f"v{VERSION} · {sys_state['check']}" if sys_state["check"] else f"v{VERSION}"))
                 upd_attr = (theme.warn if update_worker["thread"] is not None
@@ -5647,11 +6050,18 @@ def run_tui():
                 rows.append({"kind": "action", "key": "degrade_result", "label": s("row_degrade_result", cfg),
                              "value": chk_sum["text"] if chk_sum else "",
                              "value_attr": chk_sum["attr"] if chk_sum else theme.muted})
-                rows.append({"kind": "action", "key": "relogin", "label": s("row_relogin", cfg),
-                             "target": rl_lbl, "has_target": True,
-                             "value": s("relogin_running", cfg) if relogin_worker["thread"] is not None else ""})
-                rows.append({"kind": "action", "key": "add_account", "label": s("row_add_account", cfg),
-                             "value": s("add_running", cfg) if add_worker["thread"] is not None else ""})
+                _ops_val_txt = ""
+                if relogin_worker["thread"] is not None:
+                    _ops_val_txt = s("relogin_running", cfg)
+                elif add_worker["thread"] is not None:
+                    _ops_val_txt = s("add_running", cfg)
+                rows.append({"kind": "action", "key": "account_ops", "label": s("row_account_ops", cfg),
+                             "target": ops_lbl, "has_target": True, "value": _ops_val_txt})
+                _ops_script = _relogin_script_path()
+                rows.append({"kind": "info", "key": "relogin_script",
+                             "label": s("info_relogin_script", cfg),
+                             "value": _ui_path_text(_ops_script, cfg)})
+                rows.extend(_schema_rows(_script_schema(_ops_script), cfg, _ui_lang_code(cfg)))
                 rows.append({"kind": "section", "key": "sec_sys_actions"})
                 rows.append({"kind": "action", "key": "service_toggle", "label": s("row_service_toggle", cfg),
                              "value": s("running", cfg) if sys_state["active"] else s("stopped", cfg)})
@@ -5659,10 +6069,14 @@ def run_tui():
                              "value": s("scheme_" + sys_state["autostart"], cfg)})
                 rows.append({"kind": "action", "key": "check_update", "label": s("row_check_update", cfg),
                              "value": upd_val, "value_attr": upd_attr})
+                rows.append({"kind": "info", "key": "config_path",
+                             "label": s("info_config_path", cfg),
+                             "value": _ui_path_text(CONFIG_FILE, cfg)})
                 return rows
             # settings tab: cleanly grouped into two logical subsections
             rows.append({"kind": "section", "key": "sec_settings_core"})
             for key, lkey in (("auto_switch", "pol_auto_switch"), ("auto_continue", "pol_auto_continue"),
+                              ("auto_switch_on_capacity", "pol_auto_switch_capacity"),
                               ("restart_daemon", "pol_restart_daemon"),
                               ("merge_sessions_on_switch", "pol_merge_sessions")):
                 rows.append({"kind": "bool", "key": key, "label": s(lkey, cfg)})
@@ -5670,29 +6084,22 @@ def run_tui():
                          "options": list(NOTIFY_MODES)})
             rows.append({"kind": "enum", "key": "selection", "label": s("pol_selection", cfg), "options": SELECTIONS})
             rows.append({"kind": "enum", "key": "resume_backend", "label": s("pol_resume_backend", cfg), "options": RESUME_BACKENDS})
+            rows.append({"kind": "enum", "key": "quota_refresh_mode", "label": s("pol_quota_refresh", cfg), "options": QUOTA_REFRESH_MODES})
             rows.append({"kind": "int", "key": "min_five_hour_remaining", "label": s("pol_five_floor", cfg)})
             rows.append({"kind": "int", "key": "min_weekly_remaining", "label": s("pol_weekly_floor", cfg)})
             rows.append({"kind": "text", "key": "continue_prompt", "label": s("pol_continue_prompt", cfg)})
             rows.append({"kind": "enum", "key": "language", "label": s("pol_language", cfg), "options": [None, "zh", "en"]})
             rows.append({"kind": "section", "key": "sec_settings_degrade"})
-            rows.append({"kind": "bool", "key": "degrade_check_on_switch", "label": s("pol_degrade_on_switch", cfg)})
-            rows.append({"kind": "enum", "key": "degrade_check_level", "label": s("pol_degrade_level", cfg), "options": DEGRADE_LEVELS})
-            rows.append({"kind": "enum", "key": "degrade_check_runs", "label": s("pol_degrade_runs", cfg), "options": [1, 2, 3]})
-            _cat_all = _catalog_models()
-            _cat = sorted([m for m in _cat_all if not m.endswith("-luna")],
-                          key=lambda m: (_model_version_tier(m) or (0, 0, "")), reverse=True)
-            _mod_opts = [None] + _cat
-            _cur_mod = _degrade_model_setting(cfg)
-            if _cur_mod and _cur_mod not in _mod_opts:
-                _mod_opts.append(_cur_mod)
-            _auto_flagship = _pick_flagship(_cat_all)
-            _auto_lbl = (s("degrade_model_auto_fmt", cfg).format(
-                model=_auto_flagship, luna=_pick_luna(_cat_all))
-                if _auto_flagship else s("degrade_model_auto_generic", cfg))
-            rows.append({"kind": "enum", "key": "degrade_check_model",
-                         "label": s("pol_degrade_model", cfg),
-                         "options": _mod_opts, "auto_label": _auto_lbl})
-            rows.append({"kind": "text", "key": "degrade_check_proxy", "label": s("pol_degrade_proxy", cfg)})
+            _dg_script = _degrade_script_path()
+            rows.append({"kind": "info", "key": "degrade_script",
+                         "label": s("info_degrade_script", cfg),
+                         "value": _ui_path_text(_dg_script, cfg)})
+            _dg_schema = _script_schema(_dg_script)
+            rows.extend(_schema_rows(
+                _dg_schema, cfg, _ui_lang_code(cfg),
+                catalog_fn=_catalog_models,
+                catalog_loading=(model_catalog["thread"] is not None
+                                 or model_catalog["models"] is None)))
             return rows
 
         def account_state(q, cfg_now, cand_ids, cur):
@@ -5741,7 +6148,7 @@ def run_tui():
                 if focused_row["q"].get("_pending"):
                     return s("keys_pending", cfg_now)
                 return s("keys_account", cfg_now)
-            if kind in ("bool", "enum", "int", "text", "autostart"):
+            if kind in ("bool", "enum", "int", "spin", "text", "check", "autostart"):
                 return s("keys_setting", cfg_now)
             if kind == "action":
                 return s("keys_action_target" if focused_row.get("has_target") else "keys_action", cfg_now)
@@ -5958,28 +6365,41 @@ def run_tui():
                 elif row["kind"] == "enum":
                     if row["key"] == "notify":
                         v = _notify_mode(cfg)
-                    elif row["key"] == "degrade_check_model":
-                        v = _degrade_model_setting(cfg)
                     else:
                         v = cfg.get(row["key"])
-                    if row["key"] == "degrade_check_model":
-                        disp = ((row.get("auto_label") or s("degrade_model_auto_generic", cfg))
-                                if v is None else str(v))
-                    elif row["key"] == "language":
+                    _labels = row.get("labels") or {}
+                    if row["key"] == "language":
                         disp = s("lang_auto", cfg) if v is None else str(v).upper()
+                    elif str(v) in _labels:
+                        disp = str(_labels[str(v)])
                     else:
                         disp = str(v)
                     cv.segs(y, 0, [rail, (label_col, lbl_attr), ("  ‹ ", theme.muted),
                                    (disp, theme.primary if is_sel else theme.text), (" ›", theme.muted)], right_pad=rpad)
+                elif row["kind"] == "check":
+                    _pk = row.get("param_key") or row.get("key") or "degrade_check_models"
+                    _on = row.get("model") in _cfg_str_list(cfg.get(_pk))
+                    _mark = "[x]" if _on else "[ ]"
+                    cv.segs(y, 0, [rail, (label_col, lbl_attr), ("  ", theme.text),
+                                   (_mark, theme.ok if _on else theme.muted),
+                                   (" " + s("on" if _on else "off", cfg), theme.text if _on else theme.muted)],
+                            right_pad=rpad)
                 elif row["kind"] == "int":
                     val_s = fmt_floor(cfg.get(row["key"]), cfg)
                     v_attr = theme.muted if cfg.get(row["key"]) is None else (theme.primary if is_sel else theme.text)
                     cv.segs(y, 0, [rail, (label_col, lbl_attr), ("  ‹ ", theme.muted),
                                    (val_s, v_attr), (" ›", theme.muted)], right_pad=rpad)
+                elif row["kind"] == "spin":
+                    _sv = cfg.get(row["key"])
+                    if _sv is None:
+                        _sv = row.get("default")
+                    val_s = f"{_sv}{row.get('suffix', '')}"
+                    v_attr = theme.muted if _sv is None else (theme.primary if is_sel else theme.text)
+                    cv.segs(y, 0, [rail, (label_col, lbl_attr), ("  ‹ ", theme.muted),
+                                   (val_s, v_attr), (" ›", theme.muted)], right_pad=rpad)
                 elif row["kind"] == "text":
                     _tv = cfg.get(row["key"])
-                    _disp = (s("lang_auto", cfg) if row["key"] == "degrade_check_model"
-                             else "—") if _tv is None else repr(_tv)
+                    _disp = "—" if _tv is None else repr(_tv)
                     v_attr = theme.muted if _tv is None else (theme.primary if is_sel else theme.text)
                     cv.segs(y, 0, [rail, (label_col, lbl_attr), ("  ", theme.text), (_disp, v_attr)], right_pad=rpad)
                 elif row["kind"] == "autostart":
@@ -6048,24 +6468,32 @@ def run_tui():
             i = max(0, min(len(vals) - 1, i + step))
             return vals[i]
 
+        def _result_style_attr(style):
+            return {
+                "ok": theme.ok, "ok_bold": theme.ok_bold,
+                "warn": theme.warn, "warn_bold": theme.warn_bold,
+                "err": theme.err, "err_bold": theme.err_bold,
+                "accent": theme.accent, "accent_bold": theme.accent_bold,
+                "muted": theme.muted, "primary": theme.primary,
+            }.get(style, theme.text)
+
         def _make_result_entry(ev, path, lang_now, expanded=False):
             ts = str(ev.get("ts") or "")
             when = f"{ts[4:6]}-{ts[6:8]} {ts[9:11]}:{ts[11:13]}" if len(ts) >= 13 and "-" in ts else ts[:14]
             v = ev.get("verdict")
             zh = lang_now != "en"
-            icon, attr = (("●", theme.ok_bold) if v == "normal"
-                          else (("▲", theme.warn_bold) if v == "suspicious"
-                                else (("✕", theme.err_bold) if v == "degraded" else ("·", theme.muted))))
-            short_v = ({"normal": "正常", "suspicious": "可疑", "degraded": "降智",
-                        "inconclusive": "未定", "error": "失败"} if zh
-                       else {"normal": "Normal", "suspicious": "Suspect", "degraded": "Degraded",
-                             "inconclusive": "Inconcl", "error": "Error"}).get(v, str(v or "?"))
+            vkey = "healthy" if v == "normal" else v
+            icon, short_v, vstyle = _verdict_ui(vkey, zh)
             who = ev.get("account_email") or (f"…{ev.get('account_suffix')}" if ev.get("account_suffix") else "?")
-            trig = str(ev.get("trigger") or ev.get("kind") or "")
+            trig = _trigger_label(ev.get("trigger") or ev.get("kind"), zh)
+            lines = format_check_evidence_rich(ev, lang_now)
+            if path:
+                lines.append(("", "muted"))
+                lines.append((f"  {('文件' if zh else 'File')}  {Path(path).name}", "muted"))
             return {
                 "path": path, "ev": ev, "when": when, "verdict": v,
-                "badge": f"{icon} {short_v}", "attr": attr, "email": who, "trigger": trig,
-                "lines": format_check_evidence_lines(ev, lang_now), "expanded": expanded,
+                "badge": f"{icon} {short_v}", "attr": _result_style_attr(vstyle),
+                "email": who, "trigger": trig, "lines": lines, "expanded": expanded,
             }
 
         def _result_flat_rows():
@@ -6073,8 +6501,9 @@ def run_tui():
             for ei, ent in enumerate(result_entries):
                 flat.append({"kind": "header", "ei": ei})
                 if ent["expanded"]:
-                    for line in ent["lines"]:
-                        flat.append({"kind": "detail", "ei": ei, "text": line})
+                    for text, style in ent["lines"]:
+                        flat.append({"kind": "detail", "ei": ei,
+                                     "text": text, "style": style})
             return flat
 
         def open_result_panel(ev=None):
@@ -6133,8 +6562,21 @@ def run_tui():
             result_scroll = max(0, min(result_scroll, max_scroll))
             cnt_txt = s("check_records_count", cfg_l).format(n=len(result_entries))
             pos = f"{result_cursor + 1}/{total}" if total else "0/0"
-            left_x = cv.segs(0, 0, [(s("degrade_panel_title", cfg_l), theme.accent_bold),
-                                    ("  " + cnt_txt, theme.muted)])
+            zh_l = ui_lang(cfg_l) != "en"
+            counts = {}
+            for ent in result_entries:
+                vk = "healthy" if ent["verdict"] == "normal" else ent["verdict"]
+                counts[vk] = counts.get(vk, 0) + 1
+            title_parts = [(s("degrade_panel_title", cfg_l), theme.accent_bold),
+                           ("  " + cnt_txt, theme.muted)]
+            for vk in ("degraded", "suspicious", "healthy", "inconclusive", "error"):
+                n = counts.get(vk)
+                if not n:
+                    continue
+                ic, lbl, st = _verdict_ui(vk, zh_l)
+                title_parts.extend([("   ", theme.text),
+                                    (f"{ic} {lbl} {n}", _result_style_attr(st))])
+            left_x = cv.segs(0, 0, title_parts)
             if left_x + 2 + _disp_width(pos) <= w:
                 safe(0, w - _disp_width(pos), pos, theme.muted)
             cv.hline(1, 0)
@@ -6153,7 +6595,7 @@ def run_tui():
                     cv.segs(ry, 0, [
                         rail, caret,
                         (pad_disp(ent["when"], 12) + " ", theme.muted),
-                        (pad_disp(ent["badge"], 9) + " ", ent["attr"]),
+                        (pad_disp(ent["badge"], 10) + " ", ent["attr"]),
                         (trunc_disp(ent["email"], em_w), theme.sel_pill if is_cur else theme.text),
                         ("  " + ent["trigger"] if ent["trigger"] else "", theme.muted),
                     ], right_pad=rpad)
@@ -6161,7 +6603,7 @@ def run_tui():
                     cv.segs(ry, 0, [
                         rail,
                         ("│ ", theme.muted),
-                        (item["text"], theme.result_line_attr(item["text"])),
+                        (item["text"], _result_style_attr(item.get("style"))),
                     ], right_pad=rpad)
             if total == 0:
                 safe(2, 0, s("degrade_panel_empty", cfg_l), theme.muted)
@@ -6908,8 +7350,9 @@ def run_tui():
                         import threading as _th
                         delete_worker["result"] = None
                         delete_worker["email"] = _email
+                        _dtel = _script_config_args(_script_schema(script), cfg)
                         t = _th.Thread(target=_delete_account_worker,
-                                       args=(delete_worker, script, _email), daemon=True)
+                                       args=(delete_worker, script, _email, _dtel), daemon=True)
                         delete_worker["thread"] = t
                         t.start()
                         message = s("delete_running", load_config()).format(email=_email)
@@ -7074,8 +7517,9 @@ def run_tui():
                                 add_worker["stage"] = ""
                                 add_worker["email"] = _em
                                 _pending_add_put(_em, _cred, status="running", stage="")
+                                _otel = _script_config_args(_script_schema(script), cfg)
                                 t = _th.Thread(target=_add_account_worker,
-                                               args=(add_worker, script, _cred), daemon=True)
+                                               args=(add_worker, script, _cred, _otel), daemon=True)
                                 add_worker["thread"] = t
                                 t.start()
                                 message = s("pend_resuming", cfg).format(email=_em)
@@ -7122,8 +7566,6 @@ def run_tui():
                     opts = row.get("options", SELECTIONS)
                     if row["key"] == "notify":
                         cur_val = _notify_mode(cfg)
-                    elif row["key"] == "degrade_check_model":
-                        cur_val = _degrade_model_setting(cfg)
                     else:
                         cur_val = cfg.get(row["key"])
                     i = opts.index(cur_val) if cur_val in opts else 0
@@ -7133,6 +7575,17 @@ def run_tui():
                     if row["key"] == "selection":
                         _sync_local_view()
                     message = s("updated", cfg).format(label=row['label'])
+            elif row["kind"] == "check":
+                if ch in (32, curses.KEY_ENTER, 10, 13):
+                    _pk = row.get("param_key") or row.get("key") or "degrade_check_models"
+                    _m = row.get("model")
+                    _sel_now = list(_cfg_str_list(cfg.get(_pk)))
+                    if _m in _sel_now:
+                        _sel_now = [x for x in _sel_now if x != _m]
+                    else:
+                        _sel_now.append(_m)
+                    save_top(_pk, _sel_now)
+                    message = s("updated", cfg).format(label=_m)
             elif row["kind"] == "int":
                 if ch in (curses.KEY_LEFT, ord("h"), curses.KEY_RIGHT, ord("l")):
                     step = -1 if ch in (curses.KEY_LEFT, ord("h")) else 1
@@ -7140,6 +7593,22 @@ def run_tui():
                     save_top(row["key"], newv)
                     _sync_local_view()
                     message = f"{row['label']} = {fmt_floor(newv, cfg)}"
+            elif row["kind"] == "spin":
+                if ch in (curses.KEY_LEFT, ord("h"), curses.KEY_RIGHT, ord("l")):
+                    step = int(row.get("step") or 1)
+                    sign = -1 if ch in (curses.KEY_LEFT, ord("h")) else 1
+                    cur_v = cfg.get(row["key"])
+                    if not isinstance(cur_v, int) or isinstance(cur_v, bool):
+                        cur_v = row.get("default")
+                    if not isinstance(cur_v, int) or isinstance(cur_v, bool):
+                        cur_v = next((x for x in (row.get("min"), 0) if isinstance(x, int)), 0)
+                    newv = cur_v + sign * step
+                    if isinstance(row.get("min"), int):
+                        newv = max(row["min"], newv)
+                    if isinstance(row.get("max"), int):
+                        newv = min(row["max"], newv)
+                    save_top(row["key"], newv)
+                    message = f"{row['label']} = {newv}{row.get('suffix', '')}"
             elif row["kind"] == "text":
                 if ch in (curses.KEY_ENTER, 10, 13, 32):
                     h, w = stdscr.getmaxyx()
@@ -7149,9 +7618,8 @@ def run_tui():
                     if new_text is None:
                         message = s("edit_cancelled", cfg)
                     else:
-                        # Nullable text settings: blank means None (auto/default),
-                        # e.g. degrade_check_model=None picks the newest flagship.
-                        if row["key"] in ("degrade_check_model", "degrade_check_proxy") \
+                        # Nullable text params: blank means None (helper default).
+                        if (row.get("nullable") or row["key"] in ("degrade_check_proxy",)) \
                                 and not new_text.strip():
                             save_top(row["key"], None)
                         else:
@@ -7187,57 +7655,54 @@ def run_tui():
                     ok, msg = toggle_service()
                     message = msg
                     refresh_sys_state()
-            elif row["kind"] == "action" and row.get("key") == "relogin":
+            elif row["kind"] == "action" and row.get("key") == "account_ops":
                 if ch in (curses.KEY_LEFT, ord("h"), curses.KEY_RIGHT, ord("l")):
-                    _opts = _relogin_target_options(cfg)
+                    _opts = _account_ops_target_options(cfg)
                     _vals = [v for v, _l in _opts]
-                    _cur = action_targets.get("relogin")
+                    _cur = action_targets.get("account_ops")
                     _idx = _vals.index(_cur) if _cur in _vals else 0
                     _step = -1 if ch in (curses.KEY_LEFT, ord("h")) else 1
-                    action_targets["relogin"] = _vals[(_idx + _step) % len(_vals)]
+                    action_targets["account_ops"] = _vals[(_idx + _step) % len(_vals)]
                 elif ch in (curses.KEY_ENTER, 10, 13, 32):
                     script = _relogin_script_path()
+                    _otel = _script_config_args(_script_schema(script), cfg)
+                    _otgt = action_targets.get("account_ops")
                     if script is None:
                         message = s("relogin_missing", cfg)
+                    elif _otgt == "__add__":
+                        if add_worker["thread"] is not None:
+                            message = s("add_running", cfg)
+                        else:
+                            hh, ww = stdscr.getmaxyx()
+                            cred = edit_text_line(hh - 2, s("add_prompt", cfg), "", mask="credential")
+                            if cred is None or not cred.strip():
+                                message = s("add_cancelled", cfg)
+                            else:
+                                import threading as _th
+                                add_worker["result"] = None
+                                add_worker["lines"] = []
+                                add_worker["stage"] = ""
+                                add_worker["email"] = (re.split(r"-{3,}", cred.strip(), maxsplit=1)[0].strip()
+                                                       or account_email("", ""))
+                                _pending_add_put(add_worker["email"], cred.strip(),
+                                                 status="running", stage="")
+                                t = _th.Thread(target=_add_account_worker,
+                                               args=(add_worker, script, cred.strip(), _otel), daemon=True)
+                                add_worker["thread"] = t
+                                t.start()
+                                active_tab = 0
+                                tab_sel[0] = len(results)  # jump to the pending placeholder row on Accounts tab
+                                message = s("add_running", cfg)
                     elif relogin_worker["thread"] is not None:
                         message = s("relogin_running", cfg)
                     else:
                         import threading as _th
                         relogin_worker["result"] = None
-                        _rtgt = action_targets.get("relogin")
                         t = _th.Thread(target=_relogin_worker,
-                                       args=(relogin_worker, script, _rtgt), daemon=True)
+                                       args=(relogin_worker, script, _otgt, _otel), daemon=True)
                         relogin_worker["thread"] = t
                         t.start()
                         message = s("relogin_running", cfg)
-            elif row["kind"] == "action" and row.get("key") == "add_account":
-                if ch in (curses.KEY_ENTER, 10, 13, 32):
-                    script = _relogin_script_path()
-                    if script is None:
-                        message = s("relogin_missing", cfg)
-                    elif add_worker["thread"] is not None:
-                        message = s("add_running", cfg)
-                    else:
-                        hh, ww = stdscr.getmaxyx()
-                        cred = edit_text_line(hh - 2, s("add_prompt", cfg), "", mask="credential")
-                        if cred is None or not cred.strip():
-                            message = s("add_cancelled", cfg)
-                        else:
-                            import threading as _th
-                            add_worker["result"] = None
-                            add_worker["lines"] = []
-                            add_worker["stage"] = ""
-                            add_worker["email"] = (re.split(r"-{3,}", cred.strip(), maxsplit=1)[0].strip()
-                                                   or account_email("", ""))
-                            _pending_add_put(add_worker["email"], cred.strip(),
-                                             status="running", stage="")
-                            t = _th.Thread(target=_add_account_worker,
-                                           args=(add_worker, script, cred.strip()), daemon=True)
-                            add_worker["thread"] = t
-                            t.start()
-                            active_tab = 0
-                            tab_sel[0] = len(results)  # jump to the pending placeholder row on Accounts tab
-                            message = s("add_running", cfg)
             elif row["kind"] == "action" and row.get("key") == "degrade_check":
                 if ch in (curses.KEY_LEFT, ord("h"), curses.KEY_RIGHT, ord("l")):
                     _opts = _degrade_target_options(cfg)
@@ -7300,6 +7765,10 @@ def cycle(st, cfg, from_start=False):
         log(f"EVENT account changed {str(st.get('_last_current_account'))[:8]} -> {_cur_now[:8]} (manual/external switch presumed)")
         st["switch_times"] = list(st.get("switch_times") or []) + [time.time()]
         st["_last_current_account"] = _cur_now
+        # An external switch means another client/UI may have used the
+        # pool since our ledger was written; drop it so the next decision
+        # rebuilds from a full live scan.
+        st.pop("quota_ledger", None)
         _waiting_ext = st.get("waiting") or {}
         if _waiting_ext:
             _panes_now_ext = {p["pane"] for p in panes}
@@ -7315,9 +7784,23 @@ def cycle(st, cfg, from_start=False):
         save_state(st)
     elif _cur_now:
         st["_last_current_account"] = _cur_now
-    hit_sessions = scan_rollouts(st, [p["session"] for p in registered], from_start=from_start)
+    # Degrade-check signal: a background check (after a switch) found the
+    # account degraded / flagged. Mark it and switch away on this cycle.
+    _sig = _FLAGGED_SIGNAL.pop("pending", None)
+    if isinstance(_sig, dict) and _sig.get("account"):
+        _sig_acct = _sig.get("account")
+        _mark_flagged(st, _sig_acct)
+        save_state(st)
+        if _sig_acct == current_provider_id():
+            log(f"EVENT degrade-check flagged current account={str(_sig_acct)[:8]} "
+                f"reasons={_sig.get('reasons')}")
+            handle_flagged(st, {}, cfg, reason="degrade-check")
+            save_state(st)
+    hit_sessions, cap_sessions = scan_rollouts(
+        st, [p["session"] for p in registered], from_start=from_start)
     affected = {}
     strong_keys = set()  # rollout usage-limit event evidence (vs pane-text markers)
+    flagged_affected = {}  # panes whose account got "Selected model is at capacity"
     now = time.time()
     cooldowns = st.setdefault("trigger_cooldown", {})
     cooldown_sec = cfg.get("trigger_cooldown_sec", TRIGGER_COOLDOWN_SEC)
@@ -7326,6 +7809,10 @@ def cycle(st, cfg, from_start=False):
         if p:
             affected[p["pane"]] = sid
             strong_keys.add(p["pane"])
+    for sid in cap_sessions:
+        p = by_session.get(sid)
+        if p:
+            flagged_affected[p["pane"]] = sid
     bound_sessions = set(by_session) | set(affected.values())
     for p in panes:
         if p["pane"] in affected:
@@ -7360,6 +7847,24 @@ def cycle(st, cfg, from_start=False):
             if _ti_m and _is_usage_limit_code(_last_completion_code(_ti_m[0])):
                 strong_keys.add(p["pane"])
                 log(f"EVENT pane marker promoted strong pane={p['pane']} session={sid[:8]} (last completion usage limit)")
+    # "Selected model is at capacity" banner: promoted to a flagged-account
+    # trigger only when the session's last completed turn really ended on a
+    # capacity error (an old banner on a normally finished pane is ignored).
+    for p in panes:
+        if p["pane"] in flagged_affected or p["pane"] in affected:
+            continue
+        ckey = f"cap:{p['pane']}"
+        if now - cooldowns.get(ckey, 0) < cooldown_sec:
+            continue
+        if p.get("status") not in ("idle", "done") or not pane_capacity_hit(p["pane"]):
+            continue
+        sid = p.get("session")
+        if not sid:
+            continue
+        _ti_c = thread_info(sid)
+        if _ti_c and _error_is_capacity(_last_completion_error(_ti_c[0])[1]):
+            flagged_affected[p["pane"]] = sid
+            log(f"EVENT pane capacity marker pane={p['pane']} session={sid[:8]} (last completion flagged)")
     if cfg.get("resume_backend", "auto") in ("auto", "exec"):
         # Pane-less detection (e.g. no Herdr): fresh limit events straight
         # from recently-updated threads' rollouts.
@@ -7371,6 +7876,15 @@ def cycle(st, cfg, from_start=False):
             log(f"EVENT db-scan fresh limit session={sid}")
             affected[key] = sid
             strong_keys.add(key)
+        already_cap = (set(flagged_affected.values()) | already
+                       | {s for s in affected.values() if s})
+        for sid in scan_recent_capacity_sessions(st, already_cap,
+                                                 cfg.get("exec_resume_window_sec", 600)):
+            key = f"sess:{sid}"
+            if now - cooldowns.get(f"cap:{key}", 0) < cooldown_sec:
+                continue
+            log(f"EVENT db-scan capacity-flagged session={sid}")
+            flagged_affected[key] = sid
     # Reconnect-failed sweep: idle TUIs orphaned by a daemon restart
     # recover once the daemon is healthy again: start/restart it if the
     # server is gone, clean only dead socket files, then send Ctrl+R
@@ -7401,6 +7915,22 @@ def cycle(st, cfg, from_start=False):
                 log(f"WARN reconnect send-keys pane={p['pane']}: {e}")
         cooldowns[rkey] = now
         save_state(st)
+    if flagged_affected:
+        for key in flagged_affected:
+            cooldowns[f"cap:{key}"] = now
+        if not cfg.get("auto_switch_on_capacity", True):
+            log(f"flag trigger ignored affected={flagged_affected} (auto_switch_on_capacity=false)")
+            save_state(st)
+        else:
+            for key in flagged_affected:
+                affected.pop(key, None)
+                strong_keys.discard(key)
+            save_state(st)
+            log(f"trigger capacity-flagged affected={flagged_affected} current={current_provider_id()}")
+            handle_flagged(st, flagged_affected, cfg, reason="capacity")
+            save_state(st)
+            if not affected:
+                return bool(panes)
     if affected:
         for pane in affected:
             cooldowns[pane] = now
@@ -7472,7 +8002,48 @@ def cycle(st, cfg, from_start=False):
         return bool(panes)
     waiting = st.get("waiting")
     if waiting:
-        if _waiting_due(st, cfg, now):
+        _due = None
+        if cfg.get("quota_refresh_mode", "smart") != "live":
+            _due = _waiting_due_accounts(st, cfg, now)
+        if _due:
+            st["last_wait_scan"] = now
+            save_state(st)
+            panes_now = {p["pane"] for p in panes}
+            aff = {pane: sess for pane, sess in waiting.get("sessions", {}).items()
+                   if pane in panes_now or pane.startswith("sess:")}
+            updates = []
+            for pid in _due:
+                q_up = cc_quota(pid, max_age=5)
+                updates.append(q_up)
+                log(f"WAITING reset query {pid[:8]}… ok={q_up.get('ok')} "
+                    f"five={q_up.get('five')} seven={q_up.get('seven')}")
+            _ledger_upsert_rows(st, updates)
+            cur_w = current_provider_id()
+            recovered = [q for q in updates
+                         if usable(q, cfg) and q.get("id") != cur_w
+                         and q.get("id") not in _flagged_active(st)]
+            _rows_w, _why_w = _ledger_rows(st, cfg)
+            if aff and recovered:
+                save_state(st)
+                handle_exhausted(st, aff, cfg)
+                save_state(st)
+            elif _rows_w is None:
+                # Config/account set changed underneath the plan: rescan
+                # and rebuild the waiting plan through the normal path.
+                if aff:
+                    save_state(st)
+                    handle_exhausted(st, aff, cfg)
+                    save_state(st)
+                else:
+                    _apply_waiting_plan(st, cfg, updates, floor_pids=set(_due))
+                    save_state(st)
+            else:
+                _res_w, _ = _quota_view(_rows_w, cfg)
+                _apply_waiting_plan(st, cfg, _res_w, floor_pids=set(_due))
+                save_state(st)
+        elif _due is not None:
+            pass  # reset plan exists; nothing due yet
+        elif _waiting_due(st, cfg, now):
             st["last_wait_scan"] = now
             save_state(st)
             panes_now = {p["pane"] for p in panes}
@@ -7513,7 +8084,13 @@ def cycle(st, cfg, from_start=False):
                 _switched = handle_exhausted(st, _aff, cfg)
                 save_state(st)
             else:
-                _results, _cands = scan_candidates(cfg, fresh=False)
+                if cfg.get("quota_refresh_mode", "smart") != "live":
+                    _results, _cands = _smart_select_candidates(
+                        st, cfg, exclude=_flagged_active(st))
+                    save_state(st)
+                else:
+                    _results, _cands = scan_candidates(cfg, fresh=False)
+                    _cands = _filter_flagged(_cands, st)
                 if _cands:
                     _prev_name = next((n for pid_, n in official_providers() if pid_ == cur), "")
                     _prev_email = account_email(cur, _prev_name) if cur else ""
@@ -7611,6 +8188,11 @@ def main():
         # re-querying all accounts every cycle.
         try:
             scan_candidates_cached(CFG, force=True)
+            # Seed the decision ledger from that same live scan so the first
+            # switch decision after a service start needs no extra full scan.
+            if _SCAN_CACHE.get("raw"):
+                _ledger_store_full(st, _SCAN_CACHE["raw"], CFG)
+                save_state(st)
         except Exception as e:
             log(f"WARN startup quota check: {type(e).__name__}: {e}")
     idle_since = None

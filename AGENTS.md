@@ -14,14 +14,41 @@ usage limit, restart the Codex app-server daemon, and resume Herdr panes.
   timer runs `--ensure` minutely, which starts the service only while a
   Codex client exists; the watcher exits when idle (`exit_when_idle`).
 - `install.sh` — installs everything (including
-  `~/.local/bin/codex-auto-switch-relogin`), enables the timer (not the
+  `~/.local/bin/codex-auto-switch-relogin` and
+  `~/.local/bin/codex-auto-switch-degrade`), enables the timer (not the
   service), and seeds `exit_when_idle: true` config if absent.
 - `tools/relogin-moltskin.py` — Moltskin helper: `--auto` re-login, `--add
   email---password---2FA` one-command profile creation + ChatGPT login +
   browser OAuth + atomic OAuth store commit + GUI restart + provider-card
   sync/`meta.providerType` repair; never uses device-code login. Clipboard
   mode consumes the CC Switch GUI authorize link. Exposed in TUI Actions as
-  Re-login expired / Add account.
+  the merged Account ops action (targets: all expired / one account / add);
+  its configurable params are published via `--describe` and rendered/passed
+  generically by the TUI.
+- `tools/degrade-check.py` — standalone degrade detector (installed as
+  `codex-auto-switch-degrade`): all probe/verdict/evidence logic (latency,
+  fingerprint, capability, persistent layers, luna control, model selection
+  from `degrade_check_models` (empty = auto newest flagship + luna control)).
+  The persistent layer probes astra >= 6.3 with both `reasoning.effort=disabled`
+  (GPT-6.3 Astra's persistent effort) and `high`; `unsupported_value` on
+  `disabled` proves routing to the luna pool, and capacity overload at either
+  effort proves the account is flagged -> degraded. `server_is_overloaded`
+  ("Selected model is at capacity") also means the account is flagged:
+  the detector marks it degraded, and the watcher reacts to capacity events
+  in rollout `task_complete` errors / pane markers / a degraded after-switch
+  check (`_FLAGGED_SIGNAL`) by flagging the account in state
+  (`flagged_accounts`, 6h TTL via `FLAGGED_ACCOUNT_TTL_SEC`), excluding it
+  from candidate selection, switching to the best unflagged account and
+  resuming affected sessions (`handle_flagged`); resume gates accept both
+  usage-limit and capacity/flag completion errors (`_error_is_resumable`).
+  `save_state` unions on-disk `flagged_accounts` with the in-memory copy so a
+  stale watcher process cannot clear a fresh flag. Stdlib-only, CLI +
+  `--json`/`--plan`/`--describe`. The main script only
+  persists config, invokes it via `_invoke_degrade_plan`, notifies, and
+  renders results (`format_check_evidence_rich`, `_verdict_ui`); TUI
+  settings rows come from the helper's `--describe` schema. Edit detection
+  methods/params here without touching the watcher/TUI; override the path
+  with `CODEX_AUTO_SWITCH_DEGRADE`.
 - `packaging/macos/*.plist`, `packaging/windows/install.ps1` — macOS
   launchd and Windows Task Scheduler equivalents of the on-demand setup.
   Platform differences (locking, client-process detection, notifications,
@@ -33,14 +60,32 @@ usage limit, restart the Codex app-server daemon, and resume Herdr panes.
 - CC Switch is the single source of truth for accounts and quotas. Drive it
   through its CLI (`provider quota/switch`); read its DB read-only only in
   the watcher/status paths. Never write OAuth tokens or the CC Switch DB from
-  the watcher; the explicit relogin helper (`--auto`/`--add`) may atomically
-  update the OAuth store under `quota.lock` + `state-mutation.lock` with a
-  backup + GUI restart, and repair a new card's missing `meta.providerType`
-  via SQLite while the GUI is stopped.
+  the watcher; the explicit relogin helper (`--auto`/`--add`/`--ensure-cards`)
+  may atomically update the OAuth store under `quota.lock` +
+  `state-mutation.lock` with a backup + GUI restart, and create/repair the
+  bound official provider card in SQLite while the GUI is stopped (CC Switch
+  4.0.56 no longer auto-creates cards from OAuth-store writes; `--add` reuses
+  an existing same-email OAuth account when its card is missing).
+- Helper scripts are the source of truth for their own parameters:
+  `--describe` prints a JSON param schema (bool/enum/int/text/multi),
+  `_script_schema()` caches it by path+mtime, `_schema_rows()` renders it
+  as TUI rows (both Settings → Degrade Check and Actions → Account ops),
+  and `_script_config_args()` turns `flag`-annotated values into CLI args.
+  Add/rename a parameter in the script only.
 - Live quota scans are serialized with `quota.lock` because every
-  `cc-switch provider quota` call may rotate the account's refresh token;
-  decision scans reuse the last live scan within `quota_rescan_min_sec`,
-  and the watch service forces exactly one live check on startup.
+  `cc-switch provider quota` call may rotate the account's refresh token.
+  Decision path defaults to `quota_refresh_mode=smart`: rank candidates from
+  the cached `quota_ledger` in `state.json`, live-verify only the chosen
+  account (`cc_quota(max_age=10)`) before switching, wake per-account at
+  the reset of the window that actually blocks it (5h vs weekly/floor),
+  and fall back to a full live scan when the ledger is missing/invalid/
+  older than `quota_decision_ttl_sec` or all cached candidates fail
+  verification. `quota_refresh_mode=live` restores full scans per decision
+  (with `quota_rescan_min_sec` burst reuse). The watch service forces
+  exactly one live check on startup and seeds the ledger from it. The
+  display snapshot (`quota-cache.json`) is invalidated on every successful
+  account switch (`_invalidate_quota_snapshot`) so `status` never keeps the
+  old account's `current` marker until the reset-anchored TTL expires.
 - No account-specific IDs, emails, tokens, or local paths in the repo.
   Provider IDs are discovered from the CC Switch DB at runtime.
 - Detection is event-first: rollout `task_complete` errors with

@@ -57,6 +57,15 @@ bunx --bun lmfpd@latest --input /tmp/opencode/dubias-input-<model>.json -m <mode
 `--source pi` 为本 Skill 的 pi 原路径；pi 与 CC Switch 当前 provider 不是同一
 账号时必须以实际所探账号为准并在报告中注明。手动深挖仍可按下面步骤用探针脚本。
 
+集成版还在 `full` 中附带持久化模式层：对 GPT-6.3 Astra（astra ≥ 6.3）分别发送
+`reasoning.effort="disabled"`（该模型新增 persistent 思考强度的线上取值）与
+`"high"`。正常号会正常应答；被降智账号被路由到不支持 `disabled` 的 gpt-5.6-luna
+池，返回 `unsupported_value`（`Unsupported value: 'disabled' is not supported ...`），
+persistent 无法使用即直接判降智。被标记账号会在其中一个或两个强度上返回
+`server_is_overloaded` / `Selected model is at capacity`，同样直接判降智——高思考
+强度探针可捕获 `disabled` 恢复时的瞬时标记。其他过载/网络异常仅记无法确认，
+不计入判定。
+
 ## 结论写法
 
 三段证据合并定性，缺一不可省略其一冒充结论：连接层（全模型耗时分布 + 有无过载体）、指纹层（每模型 prediction 与 luna 排名/分数表）、能力层（luna 与旗舰的得分差）。证据文件存 `/tmp/opencode/`（`codex_latency.json`、`codex_fingerprint.json`、`codex_capability.json`、`dubias-out-<model>.json`）。报告须注明：样本数、判定完整性（partial/置信分）、以及“单次快照、测不出间歇替换”的边界。不要打印任何令牌。

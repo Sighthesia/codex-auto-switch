@@ -2,7 +2,13 @@
 
 按 `skills/codex-account-check/SKILL.md` 三层判据做工具：连接层（延迟/过载）、
 指纹层（Dubias 数值指纹，官方 `lmfpd` CLI 判定，不自造统计口径）、能力层
-（luna 与旗舰同题差分）。手动可查；自动在每次成功切号后检测一次。
+（luna 与旗舰同题差分），并新增持久化模式层：对 astra ≥ 6.3（默认
+`gpt-6.3-astra`）分别发送 `reasoning.effort=disabled`（GPT-6.3 Astra 新增
+persistent 思考强度的线上取值）与 `high`；被降智账号会被路由到不支持 disabled 的
+luna 池并返回 `unsupported_value`，persistent 无法使用即判降智；被标记的账号
+则在其中一个或两个强度上返回 `server_is_overloaded` / Selected model is at
+capacity，直接判降智（高思考强度探针可捕获 disabled 探测恢复时的瞬时标记）。
+手动可查；自动在每次成功切号后检测一次（full 层级包含该层）。
 
 ## 硬约束
 
@@ -12,9 +18,10 @@
   实测 pi 账号是 CC Switch 默认账号、与当前 Codex provider 不是同一账号，
   故默认不用 pi。结果按 account_id 尾缀标记并尽量映射回 CC Switch 邮箱。
 - 串行：同一时刻只发一个请求（检测期间 in-flight = 1），禁止并发探针。
-- 自动检测只在切号成功后触发一次，单个模型（`degrade_check_model`，缺省自动
-  挑最新代旗舰），守护进程内后台单飞执行，不阻塞切号/续跑；手动 CLI 切号
-  在终端同步跑完（默认 latency 级别数秒）。
+- 自动检测只在切号成功后触发一次，模型来自 `degrade_check_models`：
+  非空时用勾选的一个或多个模型（均配 luna 对照），空时自动挑最新代旗舰；
+  守护进程内后台单飞执行，不阻塞切号/续跑；手动 CLI 切号在终端同步跑完
+  （默认 latency 级别数秒）。
 - 自动处置仅通知+存证：判降智/可疑才 `notify()`，证据落
   `STATE_DIR/checks/check-<时间>-<账号尾缀>.json`；绝不切号、绝不改候选池。
   手动 `check` 从不切号、不发通知，只打印报告+存证。
@@ -28,18 +35,34 @@
 |---|---|---|
 | `degrade_check_on_switch` | `true` | 每次成功切号后自动检测一次 |
 | `degrade_check_level` | `"latency"` | `latency`/`fingerprint`/`full`（仍只测一个模型） |
-| `degrade_check_model` | `null` | 自动检测模型；null = 最新代旗舰（自动挑选） |
+| `degrade_check_models` | `[]` | 检测模型列表（可多选，均配 luna 对照；空=自动最新旗舰） |
+| `degrade_check_model` | `null` | 旧单模型键（仍兼容，加载时迁移进 models） |
 | `degrade_check_runs` | `2` | 指纹采样条数 1–3（3 才有置信分） |
+
+## 架构解耦
+
+- 探针与判定全部在独立脚本 `tools/degrade-check.py`（安装为
+  `codex-auto-switch-degrade`，仅用标准库）。主脚本只负责配置、调用
+  （`--plan --json`，路径可用 `CODEX_AUTO_SWITCH_DEGRADE` 覆盖）、通知与结果
+  展示；脚本通过 `--describe` 输出参数 schema，TUI 据此渲染设置行。
+  修改检测方法或参数只需改这个脚本。
+- 账号维护（重登录/新增/删除）走 `tools/relogin-moltskin.py`，同样通过
+  `--describe` 暴露参数；TUI 合并为「账号维护」一个动作，目标选择所有失效账号、
+  单个账号或新增账号，配置参数自动转成脚本参数（`_script_config_args`）。
+- 结果面板按记录手风琴展示：判定徽标（●/▲/✕/? 分色）+ 展开后的分层面板，
+  每行带 ✓/✕/▲/• 图标与颜色，判定依据编号显示。
 
 ## 手动命令
 
 ```bash
-codex-auto-switch check                 # 全量三层（串行）
+codex-auto-switch check                 # 全量四层（串行）
 codex-auto-switch check latency [模型...]
 codex-auto-switch check fingerprint <模型...> [--runs N] [--no-control]
 codex-auto-switch check capability [模型...]
+codex-auto-switch check persistent      # 仅持久化模式层（astra ≥ 6.3, effort=disabled + high）
 codex-auto-switch check full [模型...] [--runs N]
-# 通用: --source codex|pi  --json  --out FILE
+codex-auto-switch-degrade --plan --level full --trigger tui-manual --json
+# 通用: --source codex|pi  --json  --out FILE  --no-save  --progress
 ```
 
 退出码：0 健康/证据不足但无降智证据，1 判降智，2 前置错误（无令牌等）。
@@ -76,3 +99,19 @@ codex-auto-switch check full [模型...] [--runs N]
       简化经用户反馈撤回（revert commit）。保留的优化：操作区空闲时不显示按键
       说明文字（“按 Enter …”类冗余提示清空），仅保留运行/服务状态；pty 冒烟
       验证各操作行只剩标签与状态。
+- [x] AC-12 持久化模式层：对 astra ≥ 6.3 依次发送 `reasoning.effort=disabled`
+      与 `high`；正常号返回 200 且给出回复 → 强度可用（记 ✓ 依据）；被路由到
+      luna 池的降智号返回 400 `unsupported_value` → disabled 不可用，直接判降智；
+      任一强度返回 `server_is_overloaded` / Selected model is at capacity →
+      账号已被标记，判降智；其他过载/网络异常记为无法确认、不改变结论。
+      仅对支持该强度的 astra ≥ 6.3 模型执行，避免旧模型误报；`full` 默认包含，
+      `persistent` 可单独跑；CLI 报告与 TUI 证据面板按 effort 分行展示
+      （✓ 可用 / ✕ 不可用或已标记判降智 / ▲ 无法确认）。
+- [x] AC-13 "Selected model is at capacity" = 账号已被标记：
+      检测脚本将其（server_is_overloaded）判为 `capacity` → degraded（连接层同样
+      记为过载体判降智）；看门狗在 rollout `task_complete` 错误、pane 文案、
+      degrade-check 信号中检测到后，把当前账号写入 `state.flagged_accounts`
+      （6h TTL，`FLAGGED_ACCOUNT_TTL_SEC`），候选选择（smart 账本与 live 扫描、
+      异常切号/等待恢复/periodic）跳过已标记账号，`handle_flagged` 切到最佳未标记
+      可用账号并续跑受影响会话（pane/exec 续跑门禁同时接受限额与 capacity 错误）；
+      无可用账号只通知并节流；`auto_switch_on_capacity=false` 时只记录不切号。

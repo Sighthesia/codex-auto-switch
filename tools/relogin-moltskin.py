@@ -717,19 +717,21 @@ class Moltskin:
                 return item.get("id"), item.get("name")
         return None, None
 
-    def create_or_update_profile(self, name, email, password, totp_secret, email_profile_id=None):
+    def create_or_update_profile(self, name, email, password, totp_secret, email_profile_id=None,
+                                 store_credentials=True):
         body = {
             "name": name,
             # Moltskin 所属模块：ai_web（界面显示“AI 网页”）
             "module": "ai_web",
             "startup_page": "custom",
             "startup_urls": ["https://chatgpt.com/"],
-            "account_username": email,
-            "account_password": password,
-            "totp_secret": totp_secret,
         }
-        if email_profile_id:
-            body["email_profile_id"] = email_profile_id
+        if store_credentials:
+            body["account_username"] = email
+            body["account_password"] = password
+            body["totp_secret"] = totp_secret
+            if email_profile_id:
+                body["email_profile_id"] = email_profile_id
         pid, existing_name = self.find_profile_optional(name)
         if pid:
             self.call(f"/profiles/{pid}", "PATCH", body, timeout=30)
@@ -740,6 +742,53 @@ class Moltskin:
         if not pid:
             raise ReloginError(f"Moltskin 创建配置失败: {d}")
         return pid, name, True
+
+    def get_profile(self, pid):
+        d = self.call(f"/profiles/{pid}", timeout=20)
+        return d.get("data") or {}
+
+    def clear_profile_autofill(self, pid):
+        """Temporarily blank Moltskin auto-autofill credentials on the profile.
+
+        Moltskin's launcher watcher auto-fills the profile's stored username /
+        password / TOTP (and bound Email/SMS OTP) into whatever auth page is
+        open. On OpenAI's add-phone / phone-verification steps that scribbles
+        the email (as a stray digit) or the 2FA code into the phone/SMS box,
+        so the automated flow must run without those stored fields.
+        """
+        self.call(f"/profiles/{pid}", "PATCH", {
+            "account_username": "", "account_password": "", "totp_secret": "",
+            "email_profile_id": None, "sms_phone": "",
+        }, timeout=30)
+
+    def clear_profile_partial_autofill(self, pid):
+        """Like clear_profile_autofill but keeps the stored password/TOTP
+        (used on re-login, where those values are not available in plaintext
+        to restore afterwards); only blanks the username and OTP bindings."""
+        self.call(f"/profiles/{pid}", "PATCH", {
+            "account_username": "", "email_profile_id": None, "sms_phone": "",
+        }, timeout=30)
+
+    def restore_profile_partial_autofill(self, pid, username, email_profile_id="", sms_phone=""):
+        self.call(f"/profiles/{pid}", "PATCH", {
+            "account_username": username or "",
+            "email_profile_id": (email_profile_id or None),
+            "sms_phone": sms_phone or "",
+        }, timeout=30)
+
+    def restore_profile_autofill(self, pid, username, password, totp_secret,
+                                 email_profile_id="", sms_phone=""):
+        body = {
+            "account_username": username or "",
+            "account_password": password or "",
+            "totp_secret": totp_secret or "",
+            "email_profile_id": (email_profile_id or None),
+            "sms_phone": sms_phone or "",
+        }
+        self.call(f"/profiles/{pid}", "PATCH", body, timeout=30)
+
+    def set_email_binding(self, pid, email_profile_id):
+        self.call(f"/profiles/{pid}", "PATCH", {"email_profile_id": email_profile_id or None}, timeout=30)
 
     def stop_profile(self, pid):
         try:
@@ -851,28 +900,30 @@ def _select_workspace_and_continue(mk, pid, tid, expected_ws, plan_type):
                  "return (r.closest('label')?.innerText||'').replace(/\\s+/g,' ').trim().slice(0,100);})()")
     picked = mk.js(pid, tid, pick_expr)
     time.sleep(0.25)
-    click_expr = ("(()=>{const bs=[...document.querySelectorAll('button[type=submit],button')];"
-                  "const b=bs.find(x=>/continue|继续|allow|授权|authorize/i.test(x.innerText||'')&&!x.disabled);"
-                  "if(b){b.click();return b.innerText.trim();}return 'none';})()")
-    clicked = mk.js(pid, tid, click_expr)
+    clicked = _click_continue(mk, pid, tid, "continue|继续|allow|授权|authorize")
     return {"value": val, "label": chosen.get("label") or "", "picked": picked, "clicked": clicked}
 
 
-def drive_browser_login(mk, pid, url, email, expected_ws, plan_type, timeout=90, manual_timeout=600):
+CODE_INPUT_SEL = ("input[autocomplete='one-time-code'], input[name='code'], "
+                  "input[maxlength='6'], input[placeholder='Code'], input[placeholder='验证码']")
+
+
+def drive_browser_login(mk, pid, url, email, expected_ws, plan_type, timeout=90,
+                        manual_timeout=600, totp_secret=""):
     tid = mk.new_page(pid, url)
     deadline = time.time() + timeout
-    last_sig = ""
     last_action_at = 0.0
     last_action_url = ""
     choose_misses = 0
-    phone_deadline = None
+    manual_key = None
+    manual_deadline = None
     phone_clicked_val = ""
+    phone_tel_seen = ""
+    phone_tel_since = 0.0
+    totp_cache = {}
     while time.time() < deadline:
         u, text = _page_state(mk, pid, tid)
         low = text.lower()
-        sig = f"{u}\n{text[:300]}"
-        if sig != last_sig:
-            last_sig = sig
         # Do not repeat a click while the SPA is still navigating to the next step.
         def _act_throttled():
             return (u == last_action_url and time.time() - last_action_at < 2.0)
@@ -889,6 +940,100 @@ def drive_browser_login(mk, pid, url, email, expected_ws, plan_type, timeout=90,
             raise ReloginError("OpenAI 返回地区不支持（unsupported_country_region_territory）；请检查 Moltskin/Clash 代理。")
         if "automatic" in low and "error" in low and "json" in low:
             raise ReloginError(f"登录页返回错误: {text[:300]}")
+        is_add_phone = ("add-phone" in u) or ("add your phone number" in low) or ("phone number required" in low)
+        is_phone_otp = (("phone-verification" in u) or ("check your phone" in low)
+                        or ("verification code we just sent" in low) or ("sent to +" in low))
+        if is_add_phone or is_phone_otp:
+            # Phone-number / SMS step: only the user can supply these in
+            # the visible window. Never fill anything ourselves; scrub any
+            # stray Moltskin autofill (email digit / 2FA code) and then
+            # auto-click Continue once a valid number/code is present.
+            step = "add-phone" if is_add_phone else "phone-otp"
+            if manual_key != step or manual_deadline is None:
+                manual_key = step
+                manual_deadline = time.time() + manual_timeout
+                deadline = max(deadline, manual_deadline)
+                phone_clicked_val = ""
+                phone_tel_seen = ""
+                phone_tel_since = 0.0
+                if step == "add-phone":
+                    log(f"  ⚠ 需要你在 Moltskin 浏览器窗口填写手机号并点 Continue（脚本不会代填）；"
+                        f"完成后脚本会自动继续（最多等待 {manual_timeout}s，页面会保留）。")
+                else:
+                    log(f"  ⚠ 需要你在 Moltskin 浏览器窗口输入短信验证码并点 Continue（脚本不会填 2FA 码）；"
+                        f"完成后脚本会自动继续（最多等待 {manual_timeout}s，页面会保留）。")
+            if time.time() > manual_deadline:
+                raise ManualVerificationRequired(
+                    f"等待人工完成手机验证超时（{manual_timeout}s），已在 Moltskin 窗口中保留页面。"
+                    "完成后重新运行同一命令即可继续。")
+            try:
+                _raw = mk.js(pid, tid, """(()=>{
+                  const vis=(e)=>{if(!e)return false;try{const st=getComputedStyle(e);
+                    if(!st||st.display==='none'||st.visibility==='hidden')return false;
+                    const r=e.getBoundingClientRect();return r.width>0&&r.height>0;}catch(_){return false;}};
+                  const telEl=[...document.querySelectorAll('input[type=tel]')].find(vis);
+                  const codeEl=[...document.querySelectorAll('input')].filter(vis).find(e=>{
+                    const ac=(e.getAttribute('autocomplete')||'').toLowerCase();
+                    return ac==='one-time-code' || e.maxLength===6 ||
+                      /^(code|验证码)$/i.test((e.getAttribute('placeholder')||'').trim());
+                  });
+                  return JSON.stringify({tel:telEl?String(telEl.value||''):'',
+                                         code:codeEl?String(codeEl.value||''):''});
+                })()""")
+                _vals = json.loads(_raw or "{}")
+            except Exception:
+                _vals = {}
+            _tel = str(_vals.get("tel") or "").strip()
+            _code = str(_vals.get("code") or "").strip()
+            if step == "add-phone":
+                _junk = _digits_only(email)
+                if _tel and _junk and _tel == _junk:
+                    log("  WARN 检测到手机号输入框被自动写入邮箱数字（Moltskin 自动填充），已清空，请手动填写手机号")
+                    try:
+                        _fill_input(mk, pid, tid, "input[type=tel]", "")
+                    except Exception:
+                        pass
+                    phone_tel_seen = ""
+                    phone_tel_since = 0.0
+                else:
+                    if _tel != phone_tel_seen:
+                        phone_tel_seen = _tel
+                        phone_tel_since = time.time()
+                    if (len(_digits_only(_tel)) >= 7 and _tel != phone_clicked_val
+                            and time.time() - phone_tel_since >= 1.2):
+                        phone_clicked_val = _tel
+                        try:
+                            _clicked = _click_continue(mk, pid, tid)
+                            if _clicked != "none":
+                                log(f"  检测到手机号已输入，自动点击继续: {_clicked!r}")
+                            else:
+                                phone_clicked_val = ""
+                        except Exception as e:
+                            log(f"  WARN 自动点击继续失败（下一轮重试）: {e}")
+                            phone_clicked_val = ""
+            else:
+                if len(_code) >= 6 and _is_totp_like(mk, pid, totp_secret, _code, totp_cache):
+                    log("  WARN 检测到短信验证码框被自动填入 2FA 动态码（Moltskin 自动填充），已清空，请手动输入短信验证码")
+                    try:
+                        _fill_input(mk, pid, tid, CODE_INPUT_SEL, "")
+                    except Exception:
+                        pass
+                    phone_clicked_val = ""
+                elif len(_code) >= 6 and _code != phone_clicked_val:
+                    phone_clicked_val = _code
+                    try:
+                        _clicked = _click_continue(mk, pid, tid)
+                        if _clicked != "none":
+                            log(f"  检测到短信验证码已输入，自动点击继续: {_clicked!r}")
+                        else:
+                            phone_clicked_val = ""
+                    except Exception as e:
+                        log(f"  WARN 自动点击继续失败（下一轮重试）: {e}")
+                        phone_clicked_val = ""
+            time.sleep(0.8)
+            continue
+        manual_key = None
+        manual_deadline = None
         if "choose-an-account" in u or "choose an account" in low or "选择账户" in text:
             if not _act_throttled():
                 r = _click_account(mk, pid, tid, email)
@@ -902,36 +1047,6 @@ def drive_browser_login(mk, pid, url, email, expected_ws, plan_type, timeout=90,
                         raise ReloginError(f"点击账号 {email} 失败（授权页未找到可点击的账号元素）")
             time.sleep(0.8)
             continue
-        if "add-phone" in u or "phone-verification" in u or "add your phone number" in low:
-            # Phone-number / SMS step: only the user can supply these in
-            # the visible window. Wait here (keeping the OAuth callback
-            # listener alive) and auto-click Continue once a number/code
-            # has been entered; the flow resumes by itself afterwards.
-            if phone_deadline is None:
-                phone_deadline = time.time() + manual_timeout
-                deadline = max(deadline, phone_deadline)
-                log(f"  ⚠ 需要你在 Moltskin 浏览器窗口完成手机验证（填手机号并输入短信验证码）。"
-                    f"完成后脚本会自动继续（最多等待 {manual_timeout}s，页面会保留）。")
-            if time.time() > phone_deadline:
-                raise ManualVerificationRequired(
-                    f"等待人工完成手机验证超时（{manual_timeout}s），已在 Moltskin 窗口中保留页面。完成后重新运行同一命令即可继续。")
-            try:
-                _raw = mk.js(pid, tid, "JSON.stringify({tel:(document.querySelector('input[type=tel]')?.value||''),code:([...document.querySelectorAll('input')].find(e=>e.maxLength===6)?.value||'')})")
-                _vals = json.loads(_raw or "{}")
-            except Exception:
-                _vals = {}
-            _tel, _code = _vals.get("tel") or "", _vals.get("code") or ""
-            _entered = _code if len(_code) >= 6 else (_tel if len(_tel) >= 7 else "")
-            if _entered and _entered != phone_clicked_val:
-                phone_clicked_val = _entered
-                try:
-                    _clicked = _click_continue(mk, pid, tid)
-                    log(f"  检测到手机验证信息已输入，自动点击继续: {_clicked!r}")
-                except Exception as e:
-                    log(f"  WARN 自动点击继续失败（下一轮重试）: {e}")
-                    phone_clicked_val = ""
-            time.sleep(1.0)
-            continue
         if "log-in" in u or "log-in-or-create-account" in u or "type=\"password\"" in text:
             raise ReloginError(f"Moltskin 配置 {email} 的 ChatGPT 登录已失效，需要先手动登录该浏览器配置一次")
         if "/consent" in u or "select a workspace" in low or "选择工作区" in text:
@@ -941,18 +1056,24 @@ def drive_browser_login(mk, pid, url, email, expected_ws, plan_type, timeout=90,
                     _mark_action()
                 else:
                     # Maybe a plain consent page with an Allow/Continue button.
-                    clicked = mk.js(pid, tid, "(()=>{const bs=[...document.querySelectorAll('button[type=submit],button')];const b=bs.find(x=>/continue|继续|allow|授权|authorize/i.test(x.innerText||'')&&!x.disabled);if(b){b.click();return b.innerText.trim();}return 'none';})()")
+                    clicked = _click_continue(mk, pid, tid, "continue|继续|allow|授权|authorize")
                     if clicked != "none":
                         _mark_action()
             time.sleep(0.8)
             continue
         # Generic consent/authorize page
         if "sign-in-with-chatgpt" in u or "authorize" in low or "授权" in text:
-            clicked = mk.js(pid, tid, "(()=>{const bs=[...document.querySelectorAll('button[type=submit],button')];const b=bs.find(x=>/continue|继续|allow|授权|authorize/i.test(x.innerText||'')&&!x.disabled);if(b){b.click();return b.innerText.trim();}return 'none';})()")
+            clicked = _click_continue(mk, pid, tid, "continue|继续|allow|授权|authorize")
             if clicked != "none":
                 time.sleep(0.8)
                 continue
         time.sleep(0.4)
+    if manual_key == "add-phone":
+        raise ManualVerificationRequired(
+            f"等待人工填写手机号超时（{manual_timeout}s），已在 Moltskin 窗口中保留页面。完成后重新运行同一命令即可继续。")
+    if manual_key == "phone-otp":
+        raise ManualVerificationRequired(
+            f"等待人工输入短信验证码超时（{manual_timeout}s），已在 Moltskin 窗口中保留页面。完成后重新运行同一命令即可继续。")
     u, text = _page_state(mk, pid, tid)
     raise ReloginError(f"浏览器登录超时（{u or '无 URL'}）: {text[:300]}")
 
@@ -999,20 +1120,54 @@ def _fresh_totp(secret):
     return totp_code(secret)
 
 
+_VIS_JS = ("const isVis=(e)=>{if(!e)return false;try{const st=getComputedStyle(e);"
+           "if(!st||st.display==='none'||st.visibility==='hidden'||st.display==='hidden')return false;"
+           "const r=e.getBoundingClientRect();return r.width>0&&r.height>0;}catch(_){return false;}};")
+
+
 def _wait_js_state(mk, pid, tid, timeout=25, poll=0.5, exc_out=None):
-    """Wait until the page has a stable DOM; returns (url, text, state)."""
+    """Wait until the page has a readable DOM; returns (url, text, state)."""
     deadline = time.time() + timeout
     url, text = "", ""
+    expr = r"""(()=>{
+      const isVis=(e)=>{if(!e)return false;try{const st=getComputedStyle(e);
+        if(!st||st.display==='none'||st.visibility==='hidden'||st.display==='hidden')return false;
+        const r=e.getBoundingClientRect();return r.width>0&&r.height>0;}catch(_){return false;}};
+      const norm=(s)=>(s||'').replace(/\s+/g,' ').trim();
+      const codeEl=[...document.querySelectorAll('input')].filter(isVis).find(e=>{
+        const ac=(e.getAttribute('autocomplete')||'').toLowerCase();
+        const ph=(e.getAttribute('placeholder')||'').trim();
+        const aria=(e.getAttribute('aria-label')||'').trim();
+        return ac==='one-time-code' || e.maxLength===6 ||
+          /^(code|verification code|验证码)$/i.test(ph) ||
+          /(verification code|one-time code|验证码)/i.test(aria);
+      })||null;
+      const telEl=[...document.querySelectorAll('input[type=tel]')].find(isVis)||null;
+      const btns=[...document.querySelectorAll('button,a,[role=button]')].filter(isVis);
+      const loggedIn=(()=>{
+        if(location.hostname!=='chatgpt.com') return false;
+        const p=location.pathname||'';
+        if(p.indexOf('/auth')===0 || p.indexOf('/auth/')>=0) return false;
+        const newchat=btns.some(b=>/^(new chat|新聊天|新建聊天|new thread)$/i.test(norm(b.innerText)));
+        const prof=btns.some(b=>b.getAttribute('data-testid')==='accounts-profile-button' ||
+          /profile|account menu|个人|账户|账号菜单/i.test(b.getAttribute('aria-label')||''));
+        return newchat || prof;
+      })();
+      return JSON.stringify({
+        url:location.href, path:location.pathname, title:document.title,
+        text:(document.body?document.body.innerText:'').slice(0,12000),
+        login_btn:btns.some(b=>/^(log in|sign in|登录)$/i.test(norm(b.innerText))),
+        email:!![...document.querySelectorAll('input[type=email]')].find(isVis),
+        password:!![...document.querySelectorAll('input[type=password]')].find(isVis),
+        code_input:!!codeEl,
+        code_val:codeEl ? String(codeEl.value||'') : '',
+        tel_val:telEl ? String(telEl.value||'') : '',
+        logged_in:loggedIn
+      });
+    })()"""
     while time.time() < deadline:
         try:
-            raw = mk.js(pid, tid, """JSON.stringify({url:location.href,
-              text:(document.body?document.body.innerText:'').slice(0,12000),
-              login_btn:[...document.querySelectorAll('button,a')].some(b=>b.offsetParent!==null && /^Log in$|^登录$/i.test((b.innerText||'').trim())),
-              email:!![...document.querySelectorAll('input[type=email]')].find(e=>e.offsetParent!==null),
-              password:!![...document.querySelectorAll('input[type=password]')].find(e=>e.offsetParent!==null),
-              code_input:!![...document.querySelectorAll('input')].find(e=>(e.offsetParent!==null)&&(e.maxLength===6||/code|验证码/i.test((e.placeholder||'')+(e.getAttribute('aria-label')||'')))),
-              code_val:([...document.querySelectorAll('input')].find(e=>(e.offsetParent!==null)&&(e.maxLength===6||/code|验证码/i.test((e.placeholder||'')+(e.getAttribute('aria-label')||''))))?.value||'')
-            })""")
+            raw = mk.js(pid, tid, expr)
             st = json.loads(raw or "{}")
             url, text = st.get("url") or "", st.get("text") or ""
             if url:
@@ -1025,40 +1180,150 @@ def _wait_js_state(mk, pid, tid, timeout=25, poll=0.5, exc_out=None):
 
 
 def _fill_input(mk, pid, tid, selector, value):
-    expr = """(()=>{const el=document.querySelector(%s); if(!el) return 'no-input';
+    """Fill a visible input via Moltskin's trusted CDP fill (real input events
+    so React enables the Continue button), falling back to a native setter."""
+    value = str(value)
+    tag_expr = ("""(()=>{""" + _VIS_JS + """
+      const sel=%s;
+      document.querySelectorAll('[data-cas-fill]').forEach(e=>e.removeAttribute('data-cas-fill'));
+      const el=[...document.querySelectorAll(sel)].find(isVis);
+      if(!el) return 'no-input';
+      el.setAttribute('data-cas-fill','1');
+      try{el.focus({preventScroll:true});}catch(_){try{el.focus();}catch(__){}}
+      return 'ok';})()""") % json.dumps(selector)
+    tagged = False
+    try:
+        tagged = mk.js(pid, tid, tag_expr) == "ok"
+    except Exception:
+        tagged = False
+    if tagged:
+        try:
+            mk.call(f"/profiles/{pid}/pages/fill", "POST", {
+                "selector": "[data-cas-fill]", "value": value, "clear": True,
+                "submit": False, "target_id": tid, "input_mode": "fast",
+            }, timeout=30)
+            return "ok"
+        except Exception:
+            pass
+    expr = ("""(()=>{""" + _VIS_JS + """
+      const sel=%s;
+      const el=[...document.querySelectorAll(sel)].find(isVis)||document.querySelector(sel);
+      if(!el) return 'no-input';
       const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
       Object.getOwnPropertyDescriptor(proto,'value').set.call(el,%s);
-      el.dispatchEvent(new Event('input',{bubbles:true}));
+      el.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertText',data:%s}));
       el.dispatchEvent(new Event('change',{bubbles:true}));
-      el.focus(); return 'ok';})()""" % (json.dumps(selector), json.dumps(value))
+      try{el.focus({preventScroll:true});}catch(_){try{el.focus();}catch(__){}}
+      return 'ok';})()""") % (json.dumps(selector), json.dumps(value), json.dumps(value))
     return mk.js(pid, tid, expr)
 
 
 def _click_continue(mk, pid, tid, patterns="^Continue$|^继续$|^Verify$|^验证$"):
-    # NOTE: the default must NOT include ^Log in$: on the chatgpt.com home
-    # page the header Log in buttons precede the login modal in DOM order,
-    # so a combined pattern clicks the wrong button after the email fill.
-    expr = """(()=>{const re = new RegExp(%s);
-      const bs=[...document.querySelectorAll('button,[role=button],input[type=submit]')].filter(b=>b.offsetParent!==null && !b.disabled);
-      const b=bs.find(x=>re.test((x.innerText||x.value||'').trim()));
-      if(b){b.click();return (b.innerText||b.value||'').trim();} return 'none';})()""" % json.dumps(patterns)
+    # Visibility uses computed style + rect: offsetParent is null for buttons
+    # inside fixed/sticky bottom bars, which used to make Continue unfindable.
+    expr = ("""(()=>{""" + _VIS_JS + """
+      const re = new RegExp(%s);
+      const norm=s=>(s||'').replace(/\\s+/g,' ').trim();
+      const bs=[...document.querySelectorAll('button,[role=button],input[type=submit]')]
+        .filter(b=>isVis(b) && !b.disabled && b.getAttribute('aria-disabled')!=='true');
+      const main = bs.filter(b=>!b.closest('header,nav'));
+      const pool = main.length ? main : bs;
+      const b = pool.find(x=>re.test(norm(x.innerText||x.value||'')));
+      if(b){b.click();return norm(b.innerText||b.value||'');}
+      return 'none';})()""") % json.dumps(patterns)
     return mk.js(pid, tid, expr)
 
 
+def _press_enter(mk, pid, tid):
+    try:
+        mk.call(f"/profiles/{pid}/pages/press", "POST",
+                {"key": "Enter", "target_id": tid, "input_mode": "fast"}, timeout=15)
+        return True
+    except Exception:
+        return False
+
+
+def _recent_totp_codes(secret, now=None):
+    codes = set()
+    if not secret:
+        return codes
+    now = time.time() if now is None else now
+    for off in (-30, 0, 30):
+        try:
+            codes.add(totp_code(secret, now + off))
+        except Exception:
+            pass
+    return codes
+
+
+def _moltskin_totp_code(mk, pid, cache):
+    now = time.time()
+    if cache.get("pid") == pid and now - float(cache.get("at") or 0) < 2.5:
+        return cache.get("code") or ""
+    code = ""
+    try:
+        d = mk.call(f"/profiles/{pid}/totp", timeout=10)
+        code = str(((d.get("data") or {}) or {}).get("code") or "")
+    except Exception:
+        code = ""
+    cache.update(pid=pid, code=code, at=now)
+    return code
+
+
+def _is_totp_like(mk, pid, secret, value, cache):
+    """True when `value` is (likely) the profile's 2FA TOTP code rather than a
+    user-typed SMS code — used to scrub Moltskin's automatic TOTP fill on
+    OpenAI phone-verification pages."""
+    v = str(value or "").strip()
+    if len(v) < 6 or not v.isdigit():
+        return False
+    if secret:
+        return v in _recent_totp_codes(secret)
+    code = _moltskin_totp_code(mk, pid, cache)
+    return bool(code and v == code)
+
+
+def _digits_only(value):
+    return "".join(ch for ch in str(value or "") if ch.isdigit())
+
+
+def _autofill_email_otp(mk, pid, tid, email_profile_id):
+    """Temporarily bind the email profile for Moltskin's email-OTP API
+    (bindings are cleared during automated login to stop its autofill watcher
+    from scribbling OTPs into phone/SMS pages), then unbind again."""
+    if not email_profile_id:
+        return False
+    bound = False
+    try:
+        mk.set_email_binding(pid, email_profile_id)
+        bound = True
+        mk.call(f"/profiles/{pid}/autofill-email-otp", "POST",
+                {"target_id": tid, "submit": True, "timeout_sec": 15}, timeout=25)
+        return True
+    except Exception as e:
+        log(f"  WARN 邮箱验证码自动填充失败: {e}")
+        return False
+    finally:
+        if bound:
+            try:
+                mk.set_email_binding(pid, None)
+            except Exception:
+                pass
+
+
 def login_chatgpt_web(mk, pid, email, password, totp_secret, manual_timeout=600, email_profile_id=None):
-    """Drive chatgpt.com email -> password -> TOTP login. CAPTCHA/SMS/email
-    verification pauses for the user in the visible Moltskin window and resumes
-    automatically when the page moves on. Raises ManualVerificationRequired on
-    timeout while leaving the page open."""
+    """Drive chatgpt.com email -> password -> TOTP login. Phone number,
+    phone-SMS code, CAPTCHA and email-code steps wait for the user in the
+    visible Moltskin window and resume automatically afterwards. Raises
+    ManualVerificationRequired on timeout while leaving the page open."""
     # Reuse an existing ChatGPT page on resume instead of piling up a new
     # tab every attempt (pause-on-error keeps the previous page open).
     tid = None
     _pages = mk.list_pages(pid)
     # Prefer an in-progress LOGIN-step auth page (password/MFA) over a
     # home page: resuming mid-flow beats restarting from the home screen.
-    # OAuth-stage pages (add-phone, oauth/authorize) are NOT login pages:
-    # reusing one here traps the login loop in the wrong flow, so skip
-    # them entirely and let the drive stage create its own OAuth page.
+    # OAuth-stage pages (add-phone, phone-verification, oauth/authorize) are
+    # NOT login pages: reusing one traps the login loop in the wrong flow.
     def _reuse_rank(p):
         _u = str(p.get("url") or "")
         if "auth.openai.com" in _u and ("mfa-challenge" in _u or "log-in" in _u):
@@ -1083,26 +1348,37 @@ def login_chatgpt_web(mk, pid, email, password, totp_secret, manual_timeout=600,
     if not tid:
         tid = mk.new_page(pid, "https://chatgpt.com/", background=False)
     deadline = time.time() + 180
-    manual_prompted = False
+    manual_key = None
     manual_deadline = None
     last_action = 0.0
     last_url = ""
     _exc = {}
-    _CODE_SEL = ("input[autocomplete='one-time-code'], input[maxlength='6'], "
-                 "input[placeholder='Code'], input[type='tel'], input[type='text']")
+    _EMAIL_SEL = "input[type=email][name=login_hint], input[type=email]"
+    _PASS_SEL = "input[type=password]"
+    _EMAIL_BTN = "^Continue$|^继续$|^Next$|^下一步$|^Log in$|^登录$"
+    _PASS_BTN = "^Continue$|^继续$|^Log in$|^登录$|^Sign in$|^Next$|^下一步$"
+    _CODE_BTN = "^Continue$|^继续$|^Verify$|^验证$|^Submit$|^提交$|^Log in$|^登录$"
     invalid_attempts = 0
     last_manual_clicked = ""
     last_submitted_code = ""
     last_submit_ts = 0.0
+    totp_cache = {}
 
-    def _click_submit_poll():
+    def _click_submit_poll(patterns, tries=14):
         # The submit button often enables only after React processes the
-        # filled value; poll briefly instead of clicking once too early.
-        for _ in range(6):
-            if _click_continue(mk, pid, tid) != "none":
+        # filled value; poll, then fall back to a real Enter key press.
+        for i in range(tries):
+            try:
+                r = _click_continue(mk, pid, tid, patterns)
+            except Exception:
+                r = "none"
+            if r != "none":
                 return True
-            time.sleep(0.5)
+            if i == 6 and _press_enter(mk, pid, tid):
+                return True
+            time.sleep(0.4)
         return False
+
     while time.time() < deadline:
         url, text, st = _wait_js_state(mk, pid, tid, timeout=15, exc_out=_exc)
         low = text.lower()
@@ -1124,88 +1400,112 @@ def login_chatgpt_web(mk, pid, email, password, totp_secret, manual_timeout=600,
                 pass
             time.sleep(2.0)
             continue
-        # Already logged in: on chatgpt.com, no login/email/password prompt.
-        if (url.startswith("https://chatgpt.com") and not st.get("login_btn")
-                and not st.get("email") and not st.get("password") and not st.get("code_input")
-                and time.time() - last_action > 1.5):
-            # Wait a moment to ensure the SPA is not still booting.
+        path = str(st.get("path") or "")
+        # Positive logged-in marker + stable double-check: the login SPA
+        # briefly renders no inputs while navigating email -> password, which
+        # previously looked like "already logged in" and abandoned login.
+        if (st.get("logged_in") and not st.get("email") and not st.get("password")
+                and not st.get("code_input") and time.time() - last_action > 1.0):
             time.sleep(1.0)
-            url2, text2, st2 = _wait_js_state(mk, pid, tid, timeout=10)
-            if (url2.startswith("https://chatgpt.com") and not st2.get("login_btn")
-                    and not st2.get("email") and not st2.get("password")):
+            _url2, _text2, st2 = _wait_js_state(mk, pid, tid, timeout=10, exc_out=_exc)
+            if (st2.get("logged_in") and not st2.get("email")
+                    and not st2.get("password") and not st2.get("code_input")):
                 log(f"  ChatGPT 已登录: {email}")
                 return tid
-        # Manual verification / CAPTCHA states: keep page open and wait.
+            continue
+        # Page classification. Authenticator MFA pages also say "6-digit
+        # code" — phone checks must be explicit before any TOTP logic.
+        is_add_phone = (("/add-phone" in url) or ("add your phone number" in low)
+                        or ("phone number required" in low))
+        is_phone_otp = (("/phone-verification" in url) or ("check your phone" in low)
+                        or ("verification code we just sent" in low) or ("sent to +" in low))
+        is_mfa = (("mfa-challenge" in url) or ("authenticator" in low)
+                  or ("authentication app" in low)
+                  or ("two-factor" in low and "code" in low))
         need_manual = False
         reason = ""
-        # NOTE: authenticator (TOTP) pages also say "6-digit code" — they
-        # are NOT manual phone steps; the MFA branch below fills/submits
-        # them automatically. Exclude them from phone detection.
-        if ("authenticator" not in low and "mfa-challenge" not in url) and (
-                "phone-verification" in url or any(x in low for x in (
-                    "check your phone", "verification code we just sent", "verify your phone",
-                    "whatsapp", "sent to +", "6-digit code", "enter the code we sent"))):
-            if "email" not in low or "phone" in low or "whatsapp" in low or "check your phone" in low:
-                need_manual = True
-                m = re.search(r"sent to ([+0-9() -]{6,})", text, re.I)
-                reason = f"手机验证码验证（{m.group(1).strip() if m else '手机/WhatsApp/短信'}）"
-        if not need_manual and any(x in low for x in (
+        mkey = ""
+        if is_add_phone:
+            need_manual = True
+            reason = "手机号验证（填写手机号）"
+            mkey = "add-phone:" + path
+        elif is_phone_otp:
+            need_manual = True
+            m = re.search(r"sent to ([+0-9() -]{6,})", text, re.I)
+            reason = f"手机短信验证码（{m.group(1).strip() if m else '短信/WhatsApp'}）"
+            mkey = "phone-otp:" + path
+        elif not is_mfa and st.get("code_input"):
+            # Email OTP page (not authenticator, not phone): use the bound
+            # mailbox helper when configured, otherwise wait for the user.
+            if email_profile_id and _autofill_email_otp(mk, pid, tid, email_profile_id):
+                time.sleep(2.0)
+                continue
+            need_manual = True
+            reason = "邮箱验证码"
+            mkey = "code:" + path
+        elif not is_mfa and any(x in low for x in (
                 "verify you are human", "confirm you are human", "captcha", "cloudflare",
                 "verify your identity", "security verification")):
             need_manual = True
             reason = "人机/安全验证"
-        if not need_manual and st.get("code_input") and not ("authenticator" in low or "mfa-challenge" in url):
-            # Email OTP page.
-            if email_profile_id:
-                try:
-                    mk.call(f"/profiles/{pid}/autofill-email-otp", "POST",
-                            {"target_id": tid, "submit": True, "timeout_sec": 15}, timeout=25)
-                    time.sleep(2)
-                    continue
-                except Exception as e:
-                    log(f"  WARN 邮箱验证码自动填充失败: {e}")
-            need_manual = True
-            reason = "邮箱验证码"
+            mkey = "captcha:" + path
         if need_manual:
-            if not manual_prompted:
-                log(f"  ⚠ 需要你在 Moltskin 浏览器窗口完成：{reason}。完成后脚本会自动继续（最多等待 {manual_timeout}s）。")
-                manual_prompted = True
+            if manual_key != mkey or manual_deadline is None:
+                manual_key = mkey
                 manual_deadline = time.time() + manual_timeout
                 deadline = max(deadline, manual_deadline)
-            if manual_deadline is not None and time.time() > manual_deadline:
+                log(f"  ⚠ 需要你在 Moltskin 浏览器窗口完成：{reason}。"
+                    f"完成后脚本会自动继续（最多等待 {manual_timeout}s）。")
+            if time.time() > manual_deadline:
                 raise ManualVerificationRequired(
-                    f"等待人工完成「{reason}」超时（{manual_timeout}s），已在 Moltskin 窗口中保留页面。完成后重新运行同一命令即可继续。")
-            _cv = st.get("code_val") or ""
-            if len(_cv) >= 6 and _cv != last_manual_clicked:
-                # User typed the code manually: click Continue/Verify for
-                # them instead of waiting for a submit that never comes.
-                last_manual_clicked = _cv
-                try:
-                    _clicked = _click_continue(mk, pid, tid)
-                    log(f"  检测到验证码已输入，自动点击继续: {_clicked!r}")
-                except Exception as e:
-                    log(f"  WARN 自动点击继续失败（下一轮重试）: {e}")
+                    f"等待人工完成「{reason}」超时（{manual_timeout}s），已在 Moltskin 窗口中保留页面。"
+                    "完成后重新运行同一命令即可继续。")
+            if mkey.startswith("add-phone"):
+                _tel = str(st.get("tel_val") or "").strip()
+                _junk = _digits_only(email)
+                if _tel and _junk and _tel == _junk:
+                    log("  WARN 检测到手机号输入框被自动写入邮箱数字（Moltskin 自动填充），"
+                        "已清空，请手动填写手机号")
+                    try:
+                        _fill_input(mk, pid, tid, "input[type=tel]", "")
+                    except Exception:
+                        pass
+            elif mkey.startswith("phone-otp"):
+                _cv = str(st.get("code_val") or "").strip()
+                if len(_cv) >= 6 and _is_totp_like(mk, pid, totp_secret, _cv, totp_cache):
+                    log("  WARN 检测到短信验证码框被自动填入 2FA 动态码（Moltskin 自动填充），"
+                        "已清空，请手动输入短信验证码")
+                    try:
+                        _fill_input(mk, pid, tid, CODE_INPUT_SEL, "")
+                    except Exception:
+                        pass
                     last_manual_clicked = ""
-            time.sleep(1.0)
+                elif len(_cv) >= 6 and _cv != last_manual_clicked:
+                    # User typed the SMS code: click Continue/Verify for them.
+                    last_manual_clicked = _cv
+                    try:
+                        _clicked = _click_continue(mk, pid, tid)
+                        log(f"  检测到短信验证码已输入，自动点击继续: {_clicked!r}")
+                    except Exception as e:
+                        log(f"  WARN 自动点击继续失败（下一轮重试）: {e}")
+                        last_manual_clicked = ""
+            time.sleep(0.8)
             continue
-        manual_prompted = False
+        manual_key = None
         manual_deadline = None
-        # State transitions; throttle repeat clicks on the same URL.
-        if time.time() - last_action < 1.2 and url == last_url:
+        # Throttle repeat clicks on the same URL while SPA navigates/verifies.
+        if time.time() - last_action < 2.0 and url == last_url:
             time.sleep(0.4)
             continue
         acted = False
         try:
-            # Visible email/password/code steps take precedence over the
-            # home-page Log in button (which stays in the DOM behind the
-            # login modal): otherwise we'd re-click Log in forever and
-            # never fill the modal. _wait_js_state now reports only
-            # *visible* inputs.
-            if "wrong password" in low or "密码错误" in text:
+            if ("wrong password" in low or "密码错误" in text
+                    or ("incorrect" in low and st.get("password"))):
                 raise ReloginError(f"ChatGPT 登录失败（密码错误）: {text[:200]}")
-            elif any(x in low for x in ("invalid code", "incorrect", "wrong code",
-                                        "code expired", "expired code",
-                                        "verification failed", "invalid verification")):
+            elif is_mfa and any(x in low for x in (
+                    "invalid code", "incorrect", "wrong code",
+                    "code expired", "expired code",
+                    "verification failed", "invalid verification")):
                 # A rejected TOTP is often just a 30s-window boundary
                 # miss: clear, refill with the fresh code, resubmit.
                 # Only give up after repeated rejections. The error banner
@@ -1220,41 +1520,51 @@ def login_chatgpt_web(mk, pid, email, password, totp_secret, manual_timeout=600,
                     if invalid_attempts > 3:
                         raise ReloginError(f"ChatGPT 登录失败（验证码错误，已重试3次）: {text[:200]}")
                     log(f"  WARN 验证码被拒绝（第{invalid_attempts}次），重新获取并输入新验证码后再次提交")
-                    _fill_input(mk, pid, tid, _CODE_SEL, "")
+                    _fill_input(mk, pid, tid, CODE_INPUT_SEL, "")
                     time.sleep(0.25)
                     _nc = _fresh_totp(totp_secret)
-                    _fill_input(mk, pid, tid, _CODE_SEL, _nc)
+                    _fill_input(mk, pid, tid, CODE_INPUT_SEL, _nc)
                     time.sleep(0.25)
-                    _click_submit_poll()
+                    _click_submit_poll(_CODE_BTN)
                     last_submitted_code = _nc
                     last_submit_ts = time.time()
                     acted = True
+            elif st.get("password"):
+                _fill_input(mk, pid, tid, _PASS_SEL, password)
+                time.sleep(0.3)
+                _click_submit_poll(_PASS_BTN)
+                acted = True
             elif st.get("email"):
-                _fill_input(mk, pid, tid, "input[type=email][name=login_hint], input[type=email]", email)
-                time.sleep(0.25)
-                _click_submit_poll()
+                _fill_input(mk, pid, tid, _EMAIL_SEL, email)
+                time.sleep(0.3)
+                _click_submit_poll(_EMAIL_BTN)
                 acted = True
-            elif st.get("password") or "/log-in/password" in url:
-                _fill_input(mk, pid, tid, "input[type=password]", password)
-                time.sleep(0.25)
-                _click_submit_poll()
-                acted = True
-            elif "mfa-challenge" in url or "authenticator" in low or st.get("code_input"):
-                _code_now = st.get("code_val") or ""
-                if not _code_now:
-                    _code_now = _fresh_totp(totp_secret)
-                    _fill_input(mk, pid, tid, _CODE_SEL, _code_now)
-                    time.sleep(0.25)
-                _click_submit_poll()
-                last_submitted_code = _code_now
-                last_submit_ts = time.time()
-                acted = True
+            elif is_mfa:
+                if st.get("code_input"):
+                    _code_now = str(st.get("code_val") or "").strip()
+                    if not _code_now or _code_now not in _recent_totp_codes(totp_secret):
+                        _code_now = _fresh_totp(totp_secret)
+                        _fill_input(mk, pid, tid, CODE_INPUT_SEL, _code_now)
+                        time.sleep(0.3)
+                    _click_submit_poll(_CODE_BTN)
+                    last_submitted_code = _code_now
+                    last_submit_ts = time.time()
+                    acted = True
+                else:
+                    time.sleep(0.4)
+                    continue
             elif st.get("login_btn"):
-                _click_continue(mk, pid, tid, "^Log in$|^登录$")
-                acted = True
+                clicked = _click_continue(mk, pid, tid, "^Log in$|^登录$|^Sign in$")
+                if clicked != "none":
+                    acted = True
+                else:
+                    time.sleep(0.4)
             else:
                 # Try a "use password" link if shown, otherwise wait for SPA navigation.
-                clicked = mk.js(pid, tid, """(()=>{const bs=[...document.querySelectorAll('a,button')].filter(b=>b.offsetParent!==null);const b=bs.find(x=>/password|密码/i.test((x.innerText||'').trim()));if(b){b.click();return 'ok';}return 'none';})()""")
+                clicked = mk.js(pid, tid, ("""(()=>{""" + _VIS_JS + """
+                  const bs=[...document.querySelectorAll('a,button')].filter(isVis);
+                  const b=bs.find(x=>/password|密码/i.test((x.innerText||'').trim()));
+                  if(b){b.click();return 'ok';}return 'none';})()"""))
                 if clicked == "ok":
                     acted = True
         except ReloginError as e:
@@ -1348,8 +1658,143 @@ def _fix_card_provider_type(card_id):
         con.close()
 
 
+def _provider_card_id(account_id):
+    return "codex-official-acct-" + hashlib.sha256(str(account_id).encode("utf-8")).hexdigest()[:16]
+
+
+def _backup_cc_db(cc_db, backup_dir, ts, label="add-card"):
+    """Consistent SQLite backup of the CC Switch DB before schema-row edits."""
+    cc_db = Path(cc_db)
+    if not cc_db.is_file():
+        return None
+    backup_dir = Path(backup_dir)
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    dest = backup_dir / f"cc-switch.pre-{label}-{ts}.db"
+    src = sqlite3.connect(f"file:{cc_db}?mode=ro", uri=True)
+    dst = sqlite3.connect(str(dest))
+    try:
+        src.backup(dst)
+    finally:
+        dst.close()
+        src.close()
+    return dest
+
+
+def _insert_provider_card(cc_db, account_id, email):
+    """Create (or repair) the official provider card bound to an OAuth account.
+
+    CC Switch 4.0.56 no longer auto-creates the managed-account card when the
+    account is written straight into codex_oauth_auth.json, so the card must
+    exist in the providers table for the card to show up in CC Switch / quota
+    tools.  Uses the same id/meta shape as CC Switch's own managed cards
+    (sha256(account_id)[:16]); repairs a missing meta.providerType on an
+    existing card.  Caller must stop the GUI and hold the mutation locks.
+    Returns (card_id, created, fixed_card_ids).
+    """
+    cc_db = Path(cc_db)
+    if not cc_db.is_file():
+        return None, False, []
+    con = sqlite3.connect(str(cc_db), timeout=15)
+    fixed = []
+    try:
+        rows = con.execute(
+            "SELECT id, meta FROM providers WHERE app_type='codex' AND category='official'").fetchall()
+        for cid, meta_raw in rows:
+            try:
+                meta = json.loads(meta_raw or "{}")
+            except Exception:
+                continue
+            if (meta.get("authBinding") or {}).get("accountId") != account_id:
+                continue
+            if meta.get("providerType") != "codex_oauth":
+                meta["providerType"] = "codex_oauth"
+                meta.setdefault("endpointAutoSelect", True)
+                meta.setdefault("commonConfigEnabled", True)
+                con.execute(
+                    "UPDATE providers SET meta=? WHERE id=? AND app_type='codex'",
+                    (json.dumps(meta, ensure_ascii=False, separators=(",", ":")), cid))
+                con.commit()
+                fixed.append(cid)
+            return cid, False, fixed
+        cid = _provider_card_id(account_id)
+        if con.execute("SELECT 1 FROM providers WHERE id=? AND app_type='codex'",
+                       (cid,)).fetchone():
+            cid = f"{cid}-{uuid.uuid4().hex[:6]}"
+        max_sort = con.execute(
+            "SELECT MAX(sort_index) FROM providers WHERE app_type='codex'").fetchone()[0]
+        sort_index = (int(max_sort) + 1) if max_sort is not None else 0
+        meta = {
+            "commonConfigEnabled": True,
+            "authBinding": {
+                "source": "managed_account", "authProvider": "codex_oauth",
+                "accountId": account_id,
+            },
+            "providerType": "codex_oauth",
+            "endpointAutoSelect": True,
+        }
+        con.execute(
+            "INSERT INTO providers (id, app_type, name, settings_config, website_url, category, "
+            "created_at, sort_index, notes, icon, icon_color, meta, is_current, in_failover_queue, "
+            "cost_multiplier, limit_daily_usd, limit_monthly_usd, provider_type) "
+            "VALUES (?, 'codex', ?, ?, 'https://chatgpt.com/codex', 'official', ?, ?, NULL, "
+            "'openai', '#00A67E', ?, 0, 0, '1.0', NULL, NULL, NULL)",
+            (cid, f"OpenAI Official ({email})", '{"auth":{},"config":""}',
+             int(time.time() * 1000), sort_index,
+             json.dumps(meta, ensure_ascii=False, separators=(",", ":"))))
+        con.commit()
+        return cid, True, fixed
+    finally:
+        con.close()
+
+
+def ensure_provider_cards(args, only_emails=None):
+    """Create missing official provider cards for orphan OAuth accounts."""
+    oauth_path = Path(args.oauth_store)
+    cc_db = Path(args.cc_db)
+    accounts = load_oauth_store(oauth_path)
+    missing = []
+    for aid, acct in accounts.items():
+        email = account_meta(acct)["email"].strip()
+        if not email:
+            continue
+        if only_emails is not None and email.lower() not in only_emails:
+            continue
+        if not _provider_cards_for_account(cc_db, aid):
+            missing.append((aid, email))
+    if not missing:
+        log("所有 OAuth 账号均已有官方卡片。")
+        return 0
+    log(f"发现 {len(missing)} 个缺少官方卡片的 OAuth 账号：")
+    for aid, email in missing:
+        log(f"  - {email} ({aid})")
+    if not cc_db.is_file():
+        raise ReloginError(f"找不到 CC Switch 数据库: {cc_db}")
+    is_real = oauth_path.resolve() == DEFAULT_OAUTH.resolve()
+    gui_was = _stop_gui_for_write() if is_real else False
+    quota_lock = (Path.home() / ".local/state/codex-auto-switch/quota.lock"
+                  if is_real else oauth_path.with_suffix(".quota.lock"))
+    state_lock = oauth_path.parent / "state-mutation.lock"
+    results = []
+    try:
+        with FileLock(quota_lock), FileLock(state_lock):
+            if is_real and _gui_pids():
+                raise ReloginError("CC Switch GUI 未能关闭，已取消写入")
+            ts = time.strftime("%Y%m%d-%H%M%S")
+            _backup_cc_db(cc_db, oauth_path.parent / "backups", ts, "ensure-cards")
+            for aid, email in missing:
+                cid, created, _fixed = _insert_provider_card(cc_db, aid, email)
+                results.append((aid, email, cid, created))
+    finally:
+        if is_real and (gui_was or _gui_pids()):
+            _start_gui()
+    for aid, email, cid, created in results:
+        log(f"  ✓ {'已补建' if created else '已有'}官方卡片: {email} ({cid})")
+    return 0
+
+
 def commit_new_account(args, email, tokens):
     oauth_path = Path(args.oauth_store)
+    cc_db = Path(args.cc_db)
     claims = _claims(tokens["id_token"])
     auth = claims.get("https://api.openai.com/auth") or {}
     got_email = (claims.get("email") or "").strip()
@@ -1359,37 +1804,63 @@ def commit_new_account(args, email, tokens):
         raise ReloginError(f"登录账号 {got_email or '?'} 与目标邮箱 {email} 不一致")
     accounts = load_oauth_store(oauth_path)
     sub = claims.get("sub")
+    existing_id = None
     for aid, a in accounts.items():
         c = _claims(a.get("id_token") or "")
         if (a.get("email") or c.get("email") or "").strip().lower() == email.lower():
-            raise ReloginError(f"账号已存在: {aid}（如需修复请用 --account 重新登录）")
+            existing_id = aid
+            break
         if sub and c.get("sub") == sub:
             raise ReloginError(f"同一 ChatGPT 用户已绑定到账号 {aid}")
-    new_id = str(uuid.uuid4())
+    is_real = oauth_path.resolve() == DEFAULT_OAUTH.resolve()
+    if existing_id:
+        cards = _provider_cards_for_account(cc_db, existing_id) if cc_db.is_file() else []
+        if cards:
+            raise ReloginError(f"账号已存在: {existing_id}（如需修复请用 --account 重新登录）")
+        log(f"  OAuth 存储已有账号 {existing_id} 但缺少官方卡片，复用该账号并补建卡片")
+    new_id = existing_id or str(uuid.uuid4())
     now_s, now_ms = int(time.time()), int(time.time() * 1000)
     rec = {
         "account_id": new_id, "chatgpt_account_id": ws, "email": got_email,
         "refresh_token": tokens["refresh_token"], "authenticated_at": now_s,
         "id_token": tokens["id_token"], "token_updated_at_ms": now_ms,
     }
-    is_real = oauth_path.resolve() == DEFAULT_OAUTH.resolve()
     gui_was = _stop_gui_for_write() if is_real else False
     quota_lock = (Path.home() / ".local/state/codex-auto-switch/quota.lock"
                   if is_real else oauth_path.with_suffix(".quota.lock"))
     state_lock = oauth_path.parent / "state-mutation.lock"
+    card_result = None
     try:
         with FileLock(quota_lock), FileLock(state_lock):
+            if is_real and _gui_pids():
+                raise ReloginError("CC Switch GUI 未能关闭，已取消写入")
             store = json.loads(oauth_path.read_text(encoding="utf-8"))
+            store_accounts = store.setdefault("accounts", {})
+            if existing_id:
+                base = store_accounts.get(existing_id)
+                if isinstance(base, dict):
+                    merged = dict(base)
+                    merged.update(rec)
+                    rec = merged
+            else:
+                for aid2, a2 in store_accounts.items():
+                    c2 = _claims(a2.get("id_token") or "")
+                    if (a2.get("email") or c2.get("email") or "").strip().lower() == email.lower():
+                        raise ReloginError(f"账号已存在: {aid2}（如需修复请用 --account 重新登录）")
+                    if sub and c2.get("sub") == sub:
+                        raise ReloginError(f"同一 ChatGPT 用户已绑定到账号 {aid2}")
             backup_dir = oauth_path.parent / "backups"
             backup_dir.mkdir(parents=True, exist_ok=True)
-            backup = backup_dir / f"codex_oauth_auth.pre-add-{time.strftime('%Y%m%d-%H%M%S')}.json"
+            ts = time.strftime("%Y%m%d-%H%M%S")
+            backup = backup_dir / f"codex_oauth_auth.pre-add-{ts}.json"
             backup.write_text(oauth_path.read_text(encoding="utf-8"), encoding="utf-8")
             try:
                 os.chmod(backup, 0o600)
             except OSError:
                 pass
-            store.setdefault("accounts", {})[new_id] = rec
+            store_accounts[new_id] = rec
             store["version"] = store.get("version") or 2
+            store["accounts"] = store_accounts
             tmp = oauth_path.with_suffix(".json.add.tmp")
             tmp.write_text(json.dumps(store, ensure_ascii=False, indent=2), encoding="utf-8")
             try:
@@ -1397,26 +1868,24 @@ def commit_new_account(args, email, tokens):
             except OSError:
                 pass
             os.replace(tmp, oauth_path)
+            if cc_db.is_file():
+                cards = _provider_cards_for_account(cc_db, new_id)
+                if not cards:
+                    _backup_cc_db(cc_db, backup_dir, ts, "add-card")
+                cid, card_created, fixed_cards = _insert_provider_card(cc_db, new_id, got_email)
+                card_result = (cid, card_created, fixed_cards)
     finally:
         if is_real and (gui_was or _gui_pids()):
             _start_gui()
     log(f"  已写入 CC Switch OAuth 存储: {new_id} ({got_email}, {plan or '-'}, workspace={ws[:8]})")
-    if is_real:
-        card = _wait_provider_card(new_id, timeout=40)
-        if card:
-            cid, name, meta = card
-            if meta.get("providerType") != "codex_oauth":
-                log("  补齐新官方卡的 meta.providerType（CC Switch 4.0.54 自动建卡缺少该字段）…")
-                _stop_gui_for_write()
-                try:
-                    fixed = _fix_card_provider_type(cid)
-                finally:
-                    _start_gui()
-                if fixed:
-                    log(f"  已修正卡片 {cid} 的 providerType=codex_oauth")
-            log(f"  ✓ 已创建官方卡片: {name} ({cid})")
+    if card_result:
+        cid, card_created, fixed_cards = card_result
+        if card_created:
+            log(f"  ✓ 已创建官方卡片: OpenAI Official ({got_email}) ({cid})")
         else:
-            log("  WARN 等待自动创建官方卡片超时；重启 CC Switch 或刷新供应商页后会补齐")
+            log(f"  官方卡片已存在: {cid}")
+        for fcid in fixed_cards:
+            log(f"  已修正卡片 {fcid} 的 providerType=codex_oauth")
     return new_id, ws, plan
 
 
@@ -1543,6 +2012,43 @@ def _pending_credential(email):
         return ""
 
 
+def _autofill_backup_path():
+    state_dir = Path(os.environ.get(
+        "CODEX_AUTO_SWITCH_STATE_DIR", Path.home() / ".local/state/codex-auto-switch"))
+    return state_dir / "autofill-backup.json"
+
+
+def _load_autofill_backup():
+    try:
+        d = json.loads(_autofill_backup_path().read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_autofill_backup(data):
+    p = _autofill_backup_path()
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, p)
+    except Exception as e:
+        log(f"  WARN 写入自动填充备份失败: {e}")
+
+
+def _set_autofill_backup(pid, entry):
+    d = _load_autofill_backup()
+    d[str(pid)] = entry
+    _save_autofill_backup(d)
+
+
+def _drop_autofill_backup(pid):
+    d = _load_autofill_backup()
+    if d.pop(str(pid), None) is not None:
+        _save_autofill_backup(d)
+
+
 def add_account_flow(args, raw):
     # Separator is a run of 3+ dashes: accepting 4+ prevents a stray '-'
     # from being glued onto the front of the password (and the TOTP field).
@@ -1571,12 +2077,39 @@ def add_account_flow(args, raw):
             if not email_profile_id:
                 raise ReloginError(f"未找到接码邮箱配置: {ep}")
     pid, name, created = mk.create_or_update_profile(
-        email, email, password, totp_secret, email_profile_id=email_profile_id)
-    log(f"  Moltskin 配置{'已创建' if created else '已存在，已更新凭据'}: {name} ({pid})")
-    started = mk.ensure_profile(pid, background=False)
+        email, email, password, totp_secret, email_profile_id=None,
+        store_credentials=False)
+    try:
+        _prof = mk.get_profile(pid)
+    except Exception:
+        _prof = {}
+    _bk = _load_autofill_backup().get(str(pid)) or {}
+    saved_email_pid = str((_prof or {}).get("email_profile_id") or _bk.get("email_profile_id") or "")
+    saved_sms_phone = str((_prof or {}).get("sms_phone") or _bk.get("sms_phone") or "")
+    restore_email_pid = email_profile_id or saved_email_pid
+    # Persist the original bindings so a paused attempt (--add-resume) can
+    # still restore them after the profile fields were cleared below.
+    _set_autofill_backup(str(pid), {
+        "email": email,
+        "account_username": email,
+        "email_profile_id": restore_email_pid,
+        "sms_phone": saved_sms_phone,
+    })
+    # Moltskin's launcher auto-fill watcher would otherwise type the profile's
+    # saved username/password/TOTP (or Email/SMS OTP) into whatever auth page
+    # is open — including the phone number / SMS code steps, where it scribbles
+    # the email's digit or the 2FA code into the wrong box. Clear them for the
+    # duration of the automated flow and restore once login succeeds.
+    mk.clear_profile_autofill(pid)
+    log(f"  Moltskin 配置{'已创建' if created else '已存在'}，登录成功后写入凭据: {name} ({pid})")
+    log("  运行期间临时关闭 Moltskin 自动填充（清空已存凭据/接码绑定），避免误填手机号或验证码框。")
+    started = False
+    profile_running = False
     login_tid = None
     succeeded = False
     try:
+        started = mk.ensure_profile(pid, background=False)
+        profile_running = True
         login_tid = login_chatgpt_web(mk, pid, email, password, totp_secret,
                                       manual_timeout=args.manual_timeout,
                                       email_profile_id=email_profile_id)
@@ -1590,7 +2123,8 @@ def add_account_flow(args, raw):
         oauth_done = False
         try:
             oauth_tid, _ = drive_browser_login(mk, pid, url, email, "", "", timeout=90,
-                                               manual_timeout=args.manual_timeout)
+                                               manual_timeout=args.manual_timeout,
+                                               totp_secret=totp_secret)
             code = cb.wait(15)
             tokens = exchange_code(code, verifier)
             oauth_done = True
@@ -1605,14 +2139,44 @@ def add_account_flow(args, raw):
         if succeeded:
             if login_tid:
                 mk.close_page(pid, login_tid)
+            # Close any stale auth/SMS tabs from earlier paused attempts so
+            # restoring the profile credentials cannot trigger auto-fill there.
+            try:
+                for _pg in mk.list_pages(pid):
+                    _u = str(_pg.get("url") or "")
+                    _tid = _pg.get("target_id") or ""
+                    if _tid and ("auth.openai.com" in _u or
+                                 _u.startswith(f"http://localhost:{CALLBACK_PORT}/")):
+                        mk.close_page(pid, _tid)
+            except Exception:
+                pass
             if started and not args.keep_profile:
                 mk.stop_profile(pid)
-        elif started:
+                profile_running = False
+            try:
+                mk.restore_profile_autofill(pid, email, password, totp_secret,
+                                            restore_email_pid, saved_sms_phone)
+                _drop_autofill_backup(pid)
+                log("  已恢复 Moltskin 配置凭据与自动填充。")
+            except Exception as e:
+                log(f"  WARN 恢复 Moltskin 配置凭据失败: {e}")
+        elif profile_running:
             # Pause, don't close: leave the browser window and page open
             # for inspection (phone/CAPTCHA verification, wrong step...).
-            # The TUI placeholder (or --add-resume) continues from here.
+            # Credentials stay cleared while it runs so Moltskin's watcher
+            # cannot scribble them into the phone/SMS page. The TUI
+            # placeholder (or --add-resume) continues and restores them.
             log("  ⏸ 已暂停：保留 Moltskin 浏览器窗口与页面供检查（未关闭）。"
                 "在 TUI 账号列表选中该占位账号回车，或运行 --add-resume <邮箱> 继续。")
+            log("  说明：配置凭据在暂停期间保持清空以避免自动填充误写；续跑成功后会恢复。")
+        else:
+            # Launch failed before any browser page existed: restore safely.
+            try:
+                mk.restore_profile_autofill(pid, email, password, totp_secret,
+                                            restore_email_pid, saved_sms_phone)
+                _drop_autofill_backup(pid)
+            except Exception:
+                pass
 
 
 def relogin_one(args, meta):
@@ -1640,8 +2204,32 @@ def relogin_one(args, meta):
             raise ReloginError("CC Switch 浏览器登录回调未监听 localhost:1455；请确认 CC Switch 仍停留在该账号的“等待授权”状态（登录链接已被替换或流程已取消时需重新点击重新登录）。")
         cb = None
         url = link
+    try:
+        _prof = mk.get_profile(pid)
+    except Exception:
+        _prof = {}
+    _bk = _load_autofill_backup().get(str(pid)) or {}
+    orig_username = str((_prof or {}).get("account_username") or _bk.get("account_username") or "")
+    orig_email_pid = str((_prof or {}).get("email_profile_id") or _bk.get("email_profile_id") or "")
+    orig_sms_phone = str((_prof or {}).get("sms_phone") or _bk.get("sms_phone") or "")
+    _set_autofill_backup(str(pid), {
+        "email": email,
+        "account_username": orig_username,
+        "email_profile_id": orig_email_pid,
+        "sms_phone": orig_sms_phone,
+    })
+    mk.clear_profile_partial_autofill(pid)
+    log("  运行期间临时关闭 Moltskin 的账号名/接码自动填充（保留已存密码/2FA 密钥），避免误填手机号或短信验证码框。")
     log("  启动 Moltskin 浏览器并完成授权…")
-    started = mk.ensure_profile(pid)
+    try:
+        started = mk.ensure_profile(pid)
+    except Exception:
+        try:
+            mk.restore_profile_partial_autofill(pid, orig_username, orig_email_pid, orig_sms_phone)
+            _drop_autofill_backup(pid)
+        except Exception:
+            pass
+        raise
     before_id = meta.get("id_token") or ""
     before_ms = meta.get("token_updated_at_ms") or 0
     tid = None
@@ -1676,14 +2264,51 @@ def relogin_one(args, meta):
         if succeeded:
             if tid:
                 mk.close_page(pid, tid)
+            try:
+                for _pg in mk.list_pages(pid):
+                    _u = str(_pg.get("url") or "")
+                    _tid = _pg.get("target_id") or ""
+                    if _tid and ("auth.openai.com" in _u or
+                                 _u.startswith(f"http://localhost:{CALLBACK_PORT}/")):
+                        mk.close_page(pid, _tid)
+            except Exception:
+                pass
             if started and not args.keep_profile:
                 mk.stop_profile(pid)
+            try:
+                mk.restore_profile_partial_autofill(pid, orig_username, orig_email_pid, orig_sms_phone)
+                _drop_autofill_backup(pid)
+                log("  已恢复 Moltskin 配置的账号名/接码绑定。")
+            except Exception as e:
+                log(f"  WARN 恢复 Moltskin 配置自动填充字段失败: {e}")
         elif started:
             log("  ⏸ 已暂停：保留 Moltskin 浏览器窗口与页面供检查（未关闭）。")
+            log("  说明：账号名/接码绑定在暂停期间保持清空以避免自动填充误写；续跑成功后会恢复。")
+
+
+def describe():
+    """Machine-readable parameter schema rendered by the TUI (`--describe`)."""
+    return {
+        "name": "relogin-moltskin",
+        "title": {"zh": "账号维护", "en": "Account ops"},
+        "params": [
+            {"key": "relogin_manual_timeout", "type": "int", "min": 30, "max": 3600,
+             "step": 30, "default": 600, "flag": "--manual-timeout", "suffix": "s",
+             "label": {"zh": "人工验证等待", "en": "Manual verify wait"}},
+            {"key": "relogin_email_profile", "type": "text", "nullable": True,
+             "default": None, "flag": "--email-profile",
+             "label": {"zh": "接码邮箱配置", "en": "Email OTP profile"}},
+            {"key": "relogin_no_restart_gui", "type": "bool", "default": False,
+             "flag": "--no-restart-gui",
+             "label": {"zh": "写入时不重启 GUI", "en": "Refuse GUI restart"}},
+        ],
+    }
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description="用 CC Switch 浏览器登录链接 + Moltskin 配置重新登录失效 Codex 账号")
+    ap.add_argument("--describe", action="store_true",
+                    help="输出参数描述 JSON（供 TUI 渲染设置）并退出")
     ap.add_argument("--account", help="账号邮箱 / 本地 account_id / workspace id")
     ap.add_argument("--all", action="store_true", help="依次处理所有 token 失效账号")
     ap.add_argument("--list", action="store_true", help="仅列出疑似 token 失效的账号")
@@ -1696,6 +2321,8 @@ def main(argv=None):
                     help="用 TUI 占位记录中保存的凭据继续新增该账号（出错暂停后手动续跑）")
     ap.add_argument("--delete", metavar="EMAIL_OR_ACCOUNT_ID",
                     help="删除该 CC Switch OAuth 账号及其绑定官方卡片（需备份+临时重启 GUI；Moltskin 配置保留；当前在用账号拒绝删除）")
+    ap.add_argument("--ensure-cards", nargs="?", const="", metavar="EMAIL[,EMAIL]",
+                    help="为 OAuth 存储中缺少官方卡片的账号补建 CC Switch 官方卡片（可指定邮箱，逗号分隔；省略则检查全部）")
     ap.add_argument("--email-profile", help="Moltskin 接码邮箱配置 id/名称（自动填充邮箱验证码）")
     ap.add_argument("--manual-timeout", type=int, default=600, help="—add 遇到手机/邮箱/人机验证时等待人工完成的秒数")
     ap.add_argument("--timeout", type=int, default=180, help="等待剪贴板登录链接的秒数")
@@ -1706,6 +2333,9 @@ def main(argv=None):
     ap.add_argument("--cc-db", default=str(DEFAULT_CC_DB))
     ap.add_argument("--quota-cache", default=str(DEFAULT_QUOTA_CACHE))
     args = ap.parse_args(argv)
+    if args.describe:
+        print(json.dumps(describe(), ensure_ascii=False, indent=1))
+        return 0
     args.seen_links = set()
 
     if args.add_resume is not None:
@@ -1725,6 +2355,13 @@ def main(argv=None):
     if args.delete is not None:
         delete_account_flow(args, args.delete)
         return 0
+
+    if args.ensure_cards is not None:
+        raw_only = (args.ensure_cards or "").strip()
+        only = None
+        if raw_only:
+            only = {e.strip().lower() for e in re.split(r"[,，]", raw_only) if e.strip()}
+        return ensure_provider_cards(args, only)
 
     if args.list or (not args.account and not args.all):
         dead = dead_accounts(args.oauth_store, args.cc_db, args.quota_cache)

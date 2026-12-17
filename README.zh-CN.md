@@ -29,13 +29,24 @@
   每次成功切换（自动或手动）都会发桌面通知，显示新账号及其额度（受 `notify` 开关控制）。
 - **无可用账号时等待** — 所有账号额度耗尽时只通知一次，并每 2 分钟复查；
   任一账号恢复额度后自动切换并续跑。
-- **降智检测** — `codex-auto-switch check` 按三层判据查当前账号是否降智/坏号：
+- **降智检测** — `codex-auto-switch check`（转发给独立脚本
+  `codex-auto-switch-degrade`）按四层判据查当前账号是否降智/坏号：
   连接层（逐模型延迟与过载体）、指纹层（Dubias 数值采样 + 官方 `lmfpd` 判定，
-  含 luna 对照组）、能力层（luna 与旗舰同题差分）。手动可跑全量或单层，全部
-  探针串行执行；每次成功切号后还自动对最新 astra/sol 旗舰模型与 luna 对照组
-  做检测（默认 full 三层全量），只通知 +
-  存证（`~/.local/state/codex-auto-switch/checks/`），绝不切号。探针令牌只读：
-  默认当前 Codex 账号，`--source pi` 走 pi 的 openai-codex 令牌。
+  含 luna 对照组）、能力层（luna 与旗舰同题差分）、持久化模式层（向 GPT-6.3
+  Astra 分别发送 `reasoning.effort=disabled`（persistent 线上取值）与 `high`；
+  被降智路由到 luna 池的账号会被 `unsupported_value` 拒绝，被标记的账号会在
+  其中一个或两个强度上返回 `server_is_overloaded`，均判降智）。
+  出现 "Selected model is at capacity"（Codex 对 `server_is_overloaded` 的措辞）
+  说明账号已被标记：检测层判降智；看门狗在 rollout/pane 检测到该错误（或切号后
+  检测判降智）时会把当前账号记为已标记（6 小时内不参与自动选择），切换到最佳
+  未标记可用账号并续跑受影响会话。手动可跑全量或单层，全部
+  探针串行执行；每次成功切号后按配置方案（`auto` 为最新 astra/sol 旗舰，`manual`
+  为勾选的一个或多个模型）与 luna 对照组做检测（默认 full 四层全量），只通知 +
+  存证（`~/.local/state/codex-auto-switch/checks/`）；判降智时看门狗会把该账号
+  记为已标记并切走（见上）。探针令牌只读：
+  默认当前 Codex 账号，`--source pi` 走 pi 的 openai-codex 令牌。探针与判定逻辑
+  独立在仅用标准库的脚本 `tools/degrade-check.py`（安装为
+  `codex-auto-switch-degrade`）中，可直接单独修改检测方法，不必改动看门狗/TUI。
 - **续跑通知** — 切号通知会列出正在续跑的 session（标题 + 短 ID）；Herdr pane
   只有在本次续跑对应的 rollout 中出现新的 `task_complete` 事件后才发完成通知，
   无头 `codex exec resume` 则按进程退出确认；再次撞限额、明显未启动或超时会分别
@@ -49,18 +60,23 @@
 - **额度总览** — `codex-auto-switch status` 打印每个官方账号的 5 小时与 7 天用量及重置时间
   （本地时区 + 倒计时）。`--watch` 原地刷新，`--json` 输出机读格式。
   （CC Switch CLI 只能逐个查询单个 provider 的额度，这里补齐了全量视图。）
-- **自动重新登录** — TUI 的「重登录失效账号」动作或
+- **自动重新登录** — TUI 的「账号维护」动作或
   `tools/relogin-moltskin.py --auto --all` 会驱动与账号邮箱同名的 Moltskin
   浏览器配置，走与 CC Switch 相同的浏览器 OAuth 流程（不使用设备码，支持 Team
   工作区），校验身份后带备份/CAS 原子更新 CC Switch OAuth 存储，并临时重启 CC
   Switch GUI 避免旧内存 token 覆盖新登录。也支持剪贴板模式，消费 CC Switch GUI
   复制的登录链接。`--add 邮箱---密码---2FA密钥` 一键创建 Moltskin 配置、完成 ChatGPT
   登录（手机/邮箱/人机验证会在可见窗口等待人工完成）并把账号与官方卡加入 CC Switch；
-  TUI 操作区同时提供「重登录失效账号」和「新增账号」。
+  CC Switch 4.0.56 起不再因 OAuth 存储变化自动建卡，`--add` 会在停 GUI + 持锁 + 备份下
+  直接建卡，遇到只有 OAuth 记录、没有卡片的同邮箱账号则复用并补建；`--ensure-cards`
+  可随时批量补齐缺失卡片。TUI 把重登录与新增合并为一个「账号维护」动作（目标可选：所有失效账号 /
+  单个账号 / 新增账号），账号脚本通过 `--describe` 公布可配置参数，由 TUI 直接渲染。
 - **同源额度与 token 安全** — 额度只来自 `cc-switch provider quota`；实时查询用
-  跨进程 `quota.lock` 串行化，短时间内的重复触发在 `quota_rescan_min_sec` 内复用
-  上次扫描，服务每次启动强制实时检查一次；支持 business 工作区仅返回 `30_day`
-  档位的额度解析。
+  跨进程 `quota.lock` 串行化，服务每次启动强制实时检查一次并把结果写入决策账本。
+  默认 `smart` 刷新模式从缓存账本里选候选，只在切换前对选中的账号做一次实时核验
+  （一次查询代替全量查询）；额度耗尽的账号按真正卡住它的窗口（5h、周额度或配置门槛）
+  计算恢复时刻，到点只单查该账号。`live` 模式恢复每次决策全量实时扫描 +
+  `quota_rescan_min_sec` 突发复用。支持 business 工作区仅返回 `30_day` 档位的额度解析。
 - **daemon 生命周期** — 切号后的 daemon 重启用 `daemon version` 校验（必要时回退
   stop + start）；绝不删除仍在使用的 daemon/updater socket；systemd 单元使用
   `KillMode=process`，watcher 停止/重启不会连带杀掉 Codex daemon；卡在重连失败
@@ -156,7 +172,9 @@ powershell -ExecutionPolicy Bypass -File packaging\windows\install.ps1
 codex-auto-switch status            # 全部官方账号：5h/7d 剩余 + 重置时间
 codex-auto-switch status --watch    # 每 30 秒原地刷新
 codex-auto-switch status --json     # 机读输出
-codex-auto-switch check             # 降智检测全量三层（串行，手动）
+codex-auto-switch check             # 降智检测全量四层（串行，手动）
+codex-auto-switch-degrade --plan --level full --json   # 直接调用检测脚本（机读输出）
+codex-auto-switch-degrade full gpt-6.2-sol gpt-6.3-astra  # 显式指定模型，不按配置方案
 codex-auto-switch check latency [模型...]     # 只测连接层（延迟/过载）
 codex-auto-switch check fingerprint <模型>    # 数值指纹 + Dubias 官方判定
 codex-auto-switch check capability [模型...]  # 能力差分题（luna 对照）
@@ -243,6 +261,7 @@ Codex 给每个新会话打上创建者账号标签，原生续聊列表只显�
 | 键 | 默认值 | 说明 |
 |---|---|---|
 | `auto_switch` | `true` | 总开关。关 = 只检测 + 通知，永不切换。 |
+| `auto_switch_on_capacity` | `true` | 账号被标记（Selected model is at capacity）时自动切走；已标记账号 6 小时内不参与自动选择。 |
 | `auto_continue` | `true` | 切换后向恢复的 pane 发送续跑提示词。 |
 | `continue_prompt` | `"continue"` | 切换后发送的提示词。占位符：`{account}`、`{previous_account}`、`{pane}`。空字符串 = 不发送。 |
 | `restart_daemon` | `true` | 切换后重启 `codex app-server daemon`。 |
@@ -250,7 +269,9 @@ Codex 给每个新会话打上创建者账号标签，原生续聊列表只显�
 | `resume_backend` | `"auto"` | 恢复会话的续跑方式：`auto`（Herdr pane 原地续跑；无 pane 会话无头续跑）、`herdr`（仅原地）、`exec`（终结该会话的 TUI 后台 `codex exec resume`，在 daemon 释放 writer 锁期间自动重试；用 `codex resume <id>` 重开查看）、`none`（仅切号）。 |
 | `exec_resume_window_sec` | `600` | DB 扫描检测无 pane 会话的时效窗口（仅认该窗口内更新的 thread 中的新鲜撞额事件）。 |
 | `quota_cache_ttl_sec` | `120` | `status`/TUI 显示用的落盘额度快照的回退 TTL：快照实际有效至下一次额度重置（查询时刻起最近的 5h/7d 重置时间）；仅当没有可用的未来重置时间时才用此回退值。边界前重开零查询（不旋转 token）；watcher 每次服务启动都会强制实时检查一次并更新快照，WAITING 复查改为在重置时刻触发而非轮询。`0` = 禁用快照（始终实时查询）。 |
-| `quota_rescan_min_sec` | `60` | 切换决策在该时间窗口内复用上次实时扫描结果，把连续多次限额弹窗触发合并为一次查询。`0` = 每次决策都重查全部卡。 |
+| `quota_rescan_min_sec` | `60` | `live` 模式下切换决策在该时间窗口内复用上次实时扫描结果（突发事件合并），把连续多次限额弹窗触发合并为一次查询。`0` = 每次决策都重查全部卡。 |
+| `quota_refresh_mode` | `"smart"` | `smart`：从落盘决策账本（由启动全量扫描初始化，每次实时查询都会更新该账号行）里排序候选，切换前只对选中账号做一次实时核验；WAITING 时在阻塞窗口的重置时刻只单查到期账号。`live`：每次决策全量实时扫描全部卡片（旧行为）。 |
+| `quota_decision_ttl_sec` | `1800` | `smart` 模式下决策账本最后一次全量扫描的最大有效期：超过它且所有缓存候选实时核验都不可用时，回退一次全量实时扫描（账本缺失/失效时同样回退）。单账号更新不刷新此计时；配置/账号集合变化或手动/外部切号会立即作废账本。 |
 | `notify` | `true` | 桌面通知：`"all"`（全部）、`"important"`（仅需人工介入：全池耗尽、切号失败、降智判定）、`"off"`（关闭）；兼容旧布尔值（`true` → `all`，`false` → `off`）。正文最多 2 行紧凑显示；Linux 按类别原地替换，非紧急通知 5 秒超时。 |
 | `selection` | `"lowest_five_hour"` | 候选排序：`lowest_five_hour`、`lowest_weekly`、`earliest_reset`、`combined`（0.7·5h+0.3·7d）、`pool_order`（每账号 `priority`，越小越优先）。 |
 | `language` | `null`（自动） | `status`/TUI 的界面语言：`"zh"`、`"en"` 或 `null` = 按 locale 自动（`en_*` → 英文，其余中文）。TUI 语言行可切换。日志与桌面通知保持中文。 |
@@ -262,10 +283,13 @@ Codex 给每个新会话打上创建者账号标签，原生续聊列表只显�
 | `exit_when_idle` | 代码默认 `false`，已安装配置默认 `true` | 无 Codex 客户端时退出看门狗循环（与 timer 配合实现按需启动）。 |
 | `idle_grace_sec` | `300` | 最后一个 Codex 客户端消失后继续存活的宽限期。 |
 | `degrade_check_on_switch` | `true` | 每次成功切号后自动做一次降智检测（后台串行执行，不阻塞切号/续跑；检测进行中再次切号则跳过）。 |
-| `degrade_check_level` | `"full"` | 自动检测层级：`latency`/`fingerprint`/`full`（默认 full 三层全量）。 |
-| `degrade_check_model` | `null` | 自动检测的模型；`null`/`"auto"` = 自动选最新 astra/sol 旗舰并对比 luna 对照。TUI 设置页可循环选择具体模型，并显示自动解析出的模型对照。 |
+| `degrade_check_level` | `"full"` | 自动检测层级：`latency`/`fingerprint`/`full`（默认 full 四层全量）。 |
+| `degrade_check_models` | `[]` | 要检测的模型列表（TUI 可多选，均与 luna 对照比较）。空列表 = 检测脚本自动选最新 astra/sol 旗舰；`degrade_check_model` 保留为旧单模型键，加载时自动迁移。 |
 | `degrade_check_runs` | `2` | 指纹采样条数 1–3（3 才有置信分，2 为 partial 判定）。 |
 | `degrade_check_proxy` | `null` | 探针请求代理，如 `"http://127.0.0.1:10808"`（systemd 服务通常无环境代理，自动检测需靠它）；环境已设 `https_proxy` 时以环境为准，`null` 且无环境变量则直连。 |
+| `relogin_manual_timeout` | `600` | `--add` 遇到手机/邮箱/人机验证时等待人工完成的秒数（TUI：人工验证等待）。 |
+| `relogin_email_profile` | `null` | Moltskin 接码邮箱配置 id/名称，用于自动填邮箱验证码（TUI：接码邮箱配置）。 |
+| `relogin_no_restart_gui` | `false` | 写入时若 CC Switch GUI 在运行则拒绝写入，不临时关闭/重启 GUI（TUI：写入时不重启 GUI）。 |
 | `accounts.<id或邮箱>` | — | 每账号覆盖：`enabled`（false = 永不作为自动切换候选；手动 `switch` 仍可）、`priority`、`min_five_hour_remaining`、`min_weekly_remaining`（显式 `null` = 该账号无下限，覆盖全局）。 |
 
 示例：
@@ -298,26 +322,24 @@ Codex 给每个新会话打上创建者账号标签，原生续聊列表只显�
 |---|---|
 | `↑`/`↓` 或 `j`/`k` | 选择账号或设置项 |
 | `空格` | 账号：启用/停用 · 布尔设置：切换 |
-| `Enter` | 账号：手动切换（需确认）· 布尔：切换 · 枚举/整数：循环/步进 · 文本：编辑（留空 = 自动/无）· 动作行（检查更新 / 服务启停 / **重登录失效账号** / **新增账号** / **降智检测**）执行 |
+| `Enter` | 账号：手动切换（需确认）· 布尔：切换 · 枚举/整数/步进参数：循环/步进 · 文本：编辑（留空 = 自动/无）· 动作行（检查更新 / 服务启停 / **账号维护** / **降智检测**）执行 |
 | `r` | 查询选中账号（选中非账号行时查询当前账号）；对应行显示加载动画 |
 | `R` | 查询全部账号（所有账号行显示加载动画） |
 | `p` | 置顶/取消置顶选中账号 |
 | `←`/`→` 或 `h`/`l` | 调整优先级（账号）· 循环策略 · 步进门槛（含"关"档） |
 | `S` | 打开跨账号会话列表（回车在此终端续聊；`/` 按标题/账号/ID 实时过滤，Esc 先清空过滤再退出） |
-| `d` | 立即对当前账号做降智检测（旗舰 + luna 对照三层，后台串行；完成后自动打开结果面板） |
+| `d` | 立即对当前账号做降智检测（旗舰 + luna 对照四层，后台串行；完成后自动打开结果面板） |
 | `v` | 打开最近一次降智检测结果详情面板（↑↓/PgUp/PgDn/Home/End/滚轮滚动，Esc 返回） |
 | `L` | 打开事件回看浮层（最近 30 条切号/续跑/降智/告警日志，可折叠手风琴，Esc 返回） |
 | `q` | 退出 |
 
 账号行模仿 CC Switch 布局分三行紧凑显示：首字母头像 + 邮箱、订阅名称 · 登录日期、
 供应商数量（附状态/优先级）；右侧对应 5 小时/每周剩余进度条、剩余百分比、5 小时/每周重置倒计时和
-相对更新时间（如“3 分钟前”）。账号区下方按 **操作**（检查更新、服务启停、重登录失效
-账号、新增账号、降智检测）、**信息**（版本、自启动方案）、**设置**（策略开关与参数，含降智检测设置：切号后自动检测、自动检测层级、指纹采样数、自动检测模型、检测代理）分区。操作区的「降智检测」（或快捷键 `d`）对当前账号跑最新旗舰 + luna 对照的三层检测（串行，底部消息行实时显示阶段），完成后自动弹出可滚动的结果详情面板（结论、原因、连接层逐模型耗时、指纹层 prediction/top3/luna 排名/样本统计、能力层逐题对错与错答），随时可用 `v` 或「检测结果」动作行重看最近一次；与切号后自动检测共享单飞标志，不会重叠运行。额度异步加载，
+相对更新时间（如“3 分钟前”）。账号区下方按 **操作**（检查更新、服务启停、账号维护、降智检测）、**信息**（版本、自启动方案）、**设置**（策略开关与参数，含降智检测设置：切号后自动检测、自动检测层级、指纹采样数、检测模型（空则自动选最新旗舰）、检测代理；参数由检测脚本的 `--describe` 渲染）分区。操作区的「降智检测」（或快捷键 `d`）对当前账号跑配置选出的模型（未勾选时为最新旗舰）+ luna 对照的四层检测（串行，底部消息行实时显示阶段），完成后自动弹出可滚动的结果详情面板（结论、原因、连接层逐模型耗时、指纹层 prediction/top3/luna 排名/样本统计、能力层逐题对错与错答、持久化模式层 disabled/high 双探测结果），随时可用 `v` 或「检测结果」动作行重看最近一次；与切号后自动检测共享单飞标志，不会重叠运行。结果列表为手风琴式：每条记录先显示判定徽标（● 绿=正常，▲ 黄=可疑，✕ 红=判降智/失败，? 灰=证据不足），展开后为分色带图标的详情——结论/账号头部、编号判定依据（✓ 支持、✕ 降智证据、▲ 缺失/不可用），以及连接层/指纹层/能力层分区，每个模型/样本/题目占一行（✓ 通过、✕ 失败或判为 luna、▲ 过载或不符、• 对照基线）。额度异步加载，
 查询中的账号行显示旋转加载图标，`r` 只查询选中账号，`R` 查询全部账号，都不冻结输入。
 所有修改即时写入配置文件（看门狗热加载）；TUI 内的手动切换走 `cc-switch provider switch`
-加配置的 daemon 重启。「重登录失效账号」动作会在后台线程执行
-`codex-auto-switch-relogin --auto --all`，界面保持响应，完成后在底部显示成功/失败摘要。「新增账号」动作弹出半脱敏输入行（`---` 前邮箱明文，密码与 2FA 显示 `*`；`Ctrl+U` 清空、`Ctrl+A`/`Ctrl+E` 跳首尾），粘贴 `邮箱---密码---2FA密钥` 后后台执行 `--add`，遇到人工验证时在浏览器窗口完成后自动继续。新增/重登录在底部消息行流式显示最新阶段日志与已耗时，新增期间账号区末尾还有一张占位卡（邮箱+当前阶段），完成后列表自动刷新出新卡。`PgUp`/`PgDn`/`Home`/`End` 与鼠标滚轮可翻页移动选择，内容超出视高时右侧显示滚动条。账号行按 `x` 删除账号（需确认；删除 CC Switch 卡片与 OAuth 登录记录并备份，Moltskin 配置保留，当前正在使用的账号拒绝删除）。
-界面为中英双语（见 `language` 配置）。
+加配置的 daemon 重启。「账号维护」动作用 `←`/`→` 选择目标：所有失效账号（后台执行 `codex-auto-switch-relogin --auto --all`）、单个账号（`--auto --account`）或「新增账号」；重登录在后台线程运行，界面保持响应，完成后在底部显示成功/失败摘要。选「新增账号」时弹出半脱敏输入行（`---` 前邮箱明文，密码与 2FA 显示 `*`；`Ctrl+U` 清空、`Ctrl+A`/`Ctrl+E` 跳首尾），粘贴 `邮箱---密码---2FA密钥` 后后台执行 `--add`，遇到人工验证时在浏览器窗口完成后自动继续。脚本参数（`--manual-timeout`、`--email-profile`、`--no-restart-gui`）每次调用都会按配置自动传入。新增/重登录在底部消息行流式显示最新阶段日志与已耗时，新增期间账号区末尾还有一张占位卡（邮箱+当前阶段），完成后列表自动刷新出新卡。`PgUp`/`PgDn`/`Home`/`End` 与鼠标滚轮可翻页移动选择，内容超出视高时右侧显示滚动条。账号行按 `x` 删除账号（需确认；删除 CC Switch 卡片与 OAuth 登录记录并备份，Moltskin 配置保留，当前正在使用的账号拒绝删除）。
+TUI 同时显示解析后的实际路径（主目录折叠为 `~`）：设置页的「降智检测」分区有「检测脚本」行及其后由脚本 `--describe` 渲染的参数，操作页的「账号操作」分区有「账号维护」动作、「账号脚本」路径及其参数，「系统与服务」分区显示「配置路径」；选中路径行按 Enter 可在底部消息行查看完整路径。所有脚本参数直接读写配置，修改脚本的 `--describe` 即可让 TUI 显示/调整新参数。界面为中英双语（见 `language` 配置）。
 
 ### 一键新增账号
 
@@ -330,9 +352,19 @@ codex-auto-switch-relogin --add < credentials.txt
 脚本解析 `邮箱---密码---2FA密钥`，创建（或更新）以邮箱命名的 Moltskin 配置
 （所属模块设为 AI 网页）并加密保存凭据，
 自动完成 ChatGPT 邮箱 -> 密码 -> TOTP 登录；遇到手机/邮箱/人机验证会在可见窗口等待人工完成，
-完成后自动继续 OAuth、备份并原子写入 CC Switch 账号存储、重启 GUI、等待自动生成官方卡，
-并在 CC Switch 4.0.54 漏写 `meta.providerType` 时自动补上 `codex_oauth`。
+完成后自动继续 OAuth、备份并原子写入 CC Switch 账号存储、重启 GUI，并在停 GUI + 持锁 + 备份下
+直接创建官方卡（同时补齐 `meta.providerType=codex_oauth`）。CC Switch 4.0.56 起不再自动建卡，
+若同邮箱 OAuth 记录已存在但没有官方卡，`--add` 会复用该账号并更新 token、补建卡片。
 `--email-profile <配置>` 可绑定接码邮箱配置自动填充邮箱验证码，`--manual-timeout` 设置人工验证等待时间。
+
+补建缺失的官方卡片（例如 OAuth 存储里有账号但 CC Switch / 本工具看不到）：
+
+```bash
+codex-auto-switch-relogin --ensure-cards
+codex-auto-switch-relogin --ensure-cards 'email@example.com'
+```
+
+会列出没有绑定官方卡的 OAuth 账号，在备份 CC Switch 数据库并临时关闭 GUI 后补建卡片，再重启 GUI；重复执行安全。
 
 删除已有账号（Moltskin 配置保留）：
 
@@ -386,13 +418,15 @@ Moltskin 配置中完成账号与工作区选择，监听 `localhost:1455` 收�
   refresh token、不直接请求 `backend-api/wham/usage`、也不写 CC Switch OAuth 存储——
   token 轮换、加锁与落盘由 CC Switch 负责；唯一例外是显式执行的
   `relogin-moltskin.py --auto/--add`，它在持有 `quota.lock` + `state-mutation.lock`、保留备份
-  且临时关闭/重启 GUI 的前提下原子更新 OAuth 存储（`--add` 还会补齐新卡缺失的
-  `meta.providerType=codex_oauth`）。普通看门狗遇到缺 `meta.providerType` 的卡仍走不可用
+  且临时关闭/重启 GUI 的前提下原子更新 OAuth 存储（`--add` 会在同一次停 GUI 的写入里创建官方卡并
+  补齐缺失的 `meta.providerType=codex_oauth`；`--ensure-cards` 可补建历史遗留的孤儿账号卡片）。普通看门狗遇到缺 `meta.providerType` 的卡仍走不可用
   路径，需在 CC Switch 里修正卡元数据。若 refresh token 已过期，该账号会显示不可用，需重新登录。
 - 每次调用 `cc-switch provider quota` 都可能兑换并轮换该账号的 refresh token；并发或
   高频查询会触发 OpenAI 的 refresh token 复用检测，把整条登录链顶失效。现在实时查询
-  通过 `quota.lock` 跨进程串行化，突发触发在 `quota_rescan_min_sec` 内复用上次实时扫描，
-  服务每次启动只强制实时检查一次，之后显示快照与决策缓存避免重复查询。账号标签始终按
+  通过 `quota.lock` 跨进程串行化，`live` 模式下突发触发在 `quota_rescan_min_sec`
+  内复用上次实时扫描；服务每次启动只强制实时检查一次，之后显示快照与决策账本
+  （`quota_refresh_mode=smart`）避免重复全量查询：切换前仅对选中账号做实时核验，
+  WAITING 在阻塞窗口重置时只单查该账号。账号标签始终按
   卡绑定的 OAuth 账号解析，从不采信卡面名称。每次视图都标注数据来源与查询时间
   （`数据来源 … 更新于 HH:MM:SS`），GUI 与工具不一致时可据此判断是哪侧缓存。
 - 单机、自己的账号。切换自己的多个 ChatGPT 账号由你自行承担合规责任。
