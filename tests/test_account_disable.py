@@ -45,7 +45,8 @@ def merged_acfg(pid="acct-1", name="one"):
 
 
 def reset():
-    for p in (cas.STATE_FILE, cas.CONFIG_FILE, cas.QUOTA_CACHE_FILE):
+    for p in (cas.STATE_FILE, cas.CONFIG_FILE, cas.QUOTA_CACHE_FILE,
+              cas.DEGRADE_LAST_FILE):
         try:
             p.unlink()
         except FileNotFoundError:
@@ -181,7 +182,7 @@ with open(fake_script, "w", encoding="utf-8") as f:
     f.write("#!/usr/bin/env python3\n")
 cas._degrade_script_path = lambda: fake_script
 
-def _fake_stream(holder, argv, timeout=None):
+def _fake_stream(holder, argv, timeout=None, env=None, pass_fds=()):
     out_path = argv[argv.index("--out") + 1]
     with open(out_path, "w", encoding="utf-8") as f:
         json.dump({"verdict": "degraded", "account_email": "one@example.com",

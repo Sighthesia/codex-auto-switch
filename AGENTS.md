@@ -35,7 +35,8 @@ usage limit, restart the Codex app-server daemon, and resume Herdr panes.
   effort proves the account is flagged -> degraded. `server_is_overloaded`
   ("Selected model is at capacity") also means the account is flagged:
   the detector marks it degraded, and the watcher reacts to capacity events
-  in rollout `task_complete` errors / pane markers / a degraded after-switch
+  in rollout `task_complete` errors / pane markers (including the explicit
+  capacity retry banner on a working pane) / a degraded after-switch
   check (`_FLAGGED_SIGNAL`) by flagging the account in state
   (`flagged_accounts`, 6h TTL via `FLAGGED_ACCOUNT_TTL_SEC`), annotating and
   auto-disabling it in config (`enabled:false`, `disabled_reason`
@@ -54,7 +55,12 @@ usage limit, restart the Codex app-server daemon, and resume Herdr panes.
   renders results (`format_check_evidence_rich`, `_verdict_ui`); TUI
   settings rows come from the helper's `--describe` schema. Edit detection
   methods/params here without touching the watcher/TUI; override the path
-  with `CODEX_AUTO_SWITCH_DEGRADE`.
+  with `CODEX_AUTO_SWITCH_DEGRADE`. Checks share a cross-process lock
+  (`degrade-check.lock`) and `degrade-check-last.json` rate limit
+  (`degrade_check_min_interval_sec`, default 900 s), both enforced by the
+  main gate and by the helper when run directly; probes are serial with
+  `degrade_check_request_interval_sec` (default 2 s) between requests, and
+  skipped checks make no requests (helper exit code 3).
 - `packaging/macos/*.plist`, `packaging/windows/install.ps1` — macOS
   launchd and Windows Task Scheduler equivalents of the on-demand setup.
   Platform differences (locking, client-process detection, notifications,

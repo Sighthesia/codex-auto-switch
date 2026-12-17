@@ -106,6 +106,8 @@ DEFAULT_CONFIG = {
     "degrade_check_model": None,  # legacy single-model key (migrated into degrade_check_models)
     "degrade_check_runs": 2,  # fingerprint samples 1-3 (3 needed for confidence)
     "degrade_check_proxy": None,  # optional http(s) proxy for probe requests; None = environment proxy vars
+    "degrade_check_min_interval_sec": 900,  # cross-process minimum interval between check starts
+    "degrade_check_request_interval_sec": 2,  # spacing between serial probe requests
     "relogin_manual_timeout": 600,  # seconds to wait for manual verification during --add
     "relogin_email_profile": None,  # Moltskin mail-profile id/name for email OTP autofill
     "relogin_no_restart_gui": False,  # refuse to temporarily restart a running CC Switch GUI
@@ -130,6 +132,8 @@ INT_RANGES = {
     "quota_rescan_min_sec": (0, 3600),
     "quota_decision_ttl_sec": (60, 86400),
     "degrade_check_runs": (1, 3),
+    "degrade_check_min_interval_sec": (0, 86400),
+    "degrade_check_request_interval_sec": (0, 60),
     "relogin_manual_timeout": (30, 3600),
 }
 STR_KEYS = ("continue_prompt", "pinned_account", "relogin_email_profile")
@@ -519,6 +523,7 @@ _STR = {
         "degrade_result_none": "暂无检测结果",
         "degrade_running": "正在降智检测…",
         "degrade_busy": "检测进行中，请稍候",
+        "degrade_skipped": "已跳过降智检测：{reason}",
         "degrade_done": "降智检测完成：{summary}",
         "degrade_failed": "降智检测失败: {err}",
         "degrade_auto_disabled": "已自动标注并停用",
@@ -678,6 +683,7 @@ _STR = {
         "degrade_result_none": "No check result yet",
         "degrade_running": "Running degrade check…",
         "degrade_busy": "A check is already running",
+        "degrade_skipped": "Degrade check skipped: {reason}",
         "degrade_done": "Degrade check finished: {summary}",
         "degrade_failed": "Degrade check failed: {err}",
         "degrade_auto_disabled": "auto-marked and disabled",
@@ -4539,6 +4545,9 @@ def cmd_switch(args):
 # and shipped independently from the watcher/TUI. This file owns config,
 # invocation, notifications and result presentation.
 CHECKS_DIR = STATE_DIR / "checks"
+DEGRADE_LOCK_FILE = STATE_DIR / "degrade-check.lock"
+DEGRADE_LAST_FILE = STATE_DIR / "degrade-check-last.json"
+DEGRADE_ENV_LOCKED = "CODEX_AUTO_SWITCH_DEGRADE_LOCKED"
 
 CAPABILITY_QUESTION_ORDER = [
     "arith_347x289", "tank", "logic", "arith_expr", "ten_words", "bat_ball",
@@ -4561,6 +4570,10 @@ VERDICT_LABELS_EN = {"healthy": "healthy", "normal": "healthy", "degraded": "deg
 
 class _CheckUnavailable(Exception):
     """Prerequisite missing (helper script, token source, model catalog); CLI exits 2."""
+
+
+class _CheckSkipped(Exception):
+    """A check was skipped to avoid concurrent or overly frequent probes."""
 
 
 def _check_models():
@@ -4618,19 +4631,100 @@ def _degrade_script_path():
     return None
 
 
+def _degrade_min_interval(cfg):
+    try:
+        return max(0, min(86400, int(cfg.get(
+            "degrade_check_min_interval_sec",
+            DEFAULT_CONFIG["degrade_check_min_interval_sec"]))))
+    except (TypeError, ValueError):
+        return int(DEFAULT_CONFIG["degrade_check_min_interval_sec"])
+
+
+def _degrade_last_started_at():
+    try:
+        d = json.loads(DEGRADE_LAST_FILE.read_text(encoding="utf-8"))
+        return float(d.get("started_at") or 0)
+    except Exception:
+        return 0.0
+
+
+def _degrade_gate_acquire(cfg, trigger):
+    """Cross-process single-flight lock + minimum interval between checks.
+
+    Returns (lock_file_or_None, skip_reason_or_None). The lock is held for
+    the whole helper subprocess and its fd is inherited (POSIX) so a dead
+    parent cannot drop the lock while probes are still running."""
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        lf = open(DEGRADE_LOCK_FILE, "a+")
+    except OSError as e:
+        return None, f"无法创建检测锁: {e}"
+    if not acquire_singleton_lock(lf):
+        lf.close()
+        return None, "已有降智检测正在进行，已跳过本次请求"
+    interval = _degrade_min_interval(cfg)
+    last = _degrade_last_started_at()
+    now = time.time()
+    if interval > 0 and last and now - last < interval:
+        remain = int(interval - (now - last) + 0.999)
+        lf.close()
+        return None, (f"距上次降智检测过近，还需等待 {remain}s"
+                      f"（最小间隔 {interval}s），已跳过本次请求")
+    try:
+        tmp = DEGRADE_LAST_FILE.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps({"started_at": now, "trigger": trigger},
+                                  ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, DEGRADE_LAST_FILE)
+    except Exception as e:
+        log(f"WARN degrade-check gate timestamp: {type(e).__name__}: {e}")
+    return lf, None
+
+
+def _degrade_gate_release(lf):
+    if lf is not None:
+        try:
+            lf.close()
+        except OSError:
+            pass
+
+
+def _degrade_child_env():
+    env = os.environ.copy()
+    env[DEGRADE_ENV_LOCKED] = "1"
+    return env
+
+
+def _degrade_pass_fds(lf):
+    if lf is not None and os.name == "posix":
+        try:
+            return (lf.fileno(),)
+        except Exception:
+            return ()
+    return ()
+
+
 def _invoke_degrade_plan(cfg, kind, trigger, timeout=1800):
     """Run the standalone detector using the script's configured models."""
     script = _degrade_script_path()
     if script is None:
         raise _CheckUnavailable("未找到降智检测脚本 codex-auto-switch-degrade（请运行 install.sh）")
+    gate, skip = _degrade_gate_acquire(cfg, trigger)
+    if skip:
+        raise _CheckSkipped(skip)
     argv = [sys.executable, str(script), "--plan", "--level", kind,
             "--trigger", trigger, "--config", str(CONFIG_FILE), "--json"]
     try:
-        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
+                           env=_degrade_child_env(), pass_fds=_degrade_pass_fds(gate))
     except subprocess.TimeoutExpired:
         raise _CheckUnavailable(f"降智检测超时（{timeout}s）")
     except Exception as e:
         raise _CheckUnavailable(f"启动降智检测脚本失败: {e}")
+    finally:
+        _degrade_gate_release(gate)
+    if r.returncode in (3, 4):
+        lines = [ln.strip() for ln in (r.stderr or "").splitlines() if ln.strip()]
+        raise _CheckSkipped(lines[-1] if lines else "降智检测已跳过")
     if r.returncode not in (0, 1):
         lines = [ln.strip() for ln in (r.stderr or "").splitlines() if ln.strip()]
         raise _CheckUnavailable(lines[-1] if lines else f"降智检测脚本失败 rc={r.returncode}")
@@ -4959,10 +5053,18 @@ def cmd_check(args):
     source_pi = any(a == "--source=pi" or (a == "--source" and i + 1 < len(args)
                                            and args[i + 1] == "pi")
                     for i, a in enumerate(args))
+    cfg = load_config()
+    gate, skip = _degrade_gate_acquire(cfg, "manual")
+    if skip:
+        print(s("degrade_skipped", cfg).format(reason=skip), file=sys.stderr)
+        return 3
     try:
-        r = subprocess.run([sys.executable, str(script)] + list(args))
+        r = subprocess.run([sys.executable, str(script)] + list(args),
+                           env=_degrade_child_env(), pass_fds=_degrade_pass_fds(gate))
     except KeyboardInterrupt:
         return 130
+    finally:
+        _degrade_gate_release(gate)
     if r.returncode == 1 and checked_pid and not source_pi and not DRY_RUN:
         try:
             _record_account_flag(checked_pid, "degraded", cfg=load_config())
@@ -5041,6 +5143,8 @@ def _schedule_degrade_check(cfg, apply_direct=False):
     def worker():
         try:
             _auto_degrade_check(load_config(), apply_direct=apply_direct)
+        except _CheckSkipped as e:
+            log(f"degrade-check(auto): skipped: {e}")
         except Exception as e:
             log(f"WARN degrade-check(auto): {type(e).__name__}: {e}")
         finally:
@@ -5055,6 +5159,8 @@ def _run_degrade_check_sync(cfg):
         return
     try:
         _auto_degrade_check(cfg, trigger="manual-switch", apply_direct=True)
+    except _CheckSkipped as e:
+        print(f"切号后降智检测跳过: {e}")
     except _CheckUnavailable as e:
         print(f"切号后降智检测跳过: {e}")
     except Exception as e:
@@ -5579,7 +5685,7 @@ def _schema_rows(schema, cfg, lang="zh", catalog_fn=None, catalog_loading=False)
                                  "label": s("pol_degrade_selected", cfg), "value": hint})
     return rows
 
-def _run_streaming(holder, argv, input_text=None, timeout=1800):
+def _run_streaming(holder, argv, input_text=None, timeout=1800, env=None, pass_fds=()):
     """Run a helper subprocess streaming stdout lines into holder["lines"].
 
     holder["stage"] always holds the latest non-empty line so the TUI can
@@ -5592,7 +5698,8 @@ def _run_streaming(holder, argv, input_text=None, timeout=1800):
     holder["started_at"] = time.time()
     try:
         p = subprocess.Popen(argv, stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
-                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
+                             env=env, pass_fds=tuple(pass_fds or ()))
     except Exception as e:  # noqa: BLE001
         holder["rc"] = -1
         holder["lines"] = [str(e)]
@@ -5674,7 +5781,13 @@ def _degrade_check_worker(holder, target_pid=None, target_email=None):
     holder["flagged"] = False
     checked_pid = target_pid or current_provider_id()
     _CHECK_STATE["running"] = True
+    gate = None
     try:
+        cfg_gate = load_config()
+        gate, skip = _degrade_gate_acquire(cfg_gate, "tui-manual")
+        if skip:
+            holder["result"] = ("skip", s("degrade_skipped", cfg_gate).format(reason=skip))
+            return
         if target_pid and target_pid != current_provider_id():
             holder["stage"] = f"切换至 {target_email or target_pid}…"
             r = run(["cc-switch", "-a", "codex", "provider", "switch", str(target_pid)], timeout=120)
@@ -5693,8 +5806,12 @@ def _degrade_check_worker(holder, target_pid=None, target_email=None):
         argv = [sys.executable, str(script), "--plan", "--level", "full",
                 "--trigger", "tui-manual", "--config", str(CONFIG_FILE),
                 "--out", str(out_path), "--progress"]
-        rc = _run_streaming(holder, argv, timeout=1800)
-        if rc in (0, 1) and out_path.is_file():
+        rc = _run_streaming(holder, argv, timeout=1800,
+                            env=_degrade_child_env(), pass_fds=_degrade_pass_fds(gate))
+        if rc in (3, 4):
+            out = holder.get("lines") or []
+            holder["result"] = ("skip", out[-1] if out else "降智检测已跳过")
+        elif rc in (0, 1) and out_path.is_file():
             ev = json.loads(out_path.read_text(encoding="utf-8"))
             label = VERDICT_LABELS.get(ev.get("verdict"), ev.get("verdict"))
             who = ev.get("account_email") or f"…{ev.get('account_suffix')}"
@@ -5721,6 +5838,7 @@ def _degrade_check_worker(holder, target_pid=None, target_email=None):
     except Exception as e:  # noqa: BLE001
         holder["result"] = ("err", f"{type(e).__name__}: {e}"[:160])
     finally:
+        _degrade_gate_release(gate)
         _CHECK_STATE["running"] = False
 
 
@@ -7327,6 +7445,8 @@ def run_tui():
                             _ev = None
                         if _ev:
                             open_result_panel(_ev)
+                elif status == "skip":
+                    message = detail
                 else:
                     message = s("degrade_failed", cfg_now).format(err=detail)
             if relogin_worker["thread"] is not None and not relogin_worker["thread"].is_alive():
@@ -8286,18 +8406,33 @@ def cycle(st, cfg, from_start=False):
             if _ti_m and _is_usage_limit_code(_last_completion_code(_ti_m[0])):
                 strong_keys.add(p["pane"])
                 log(f"EVENT pane marker promoted strong pane={p['pane']} session={sid[:8]} (last completion usage limit)")
-    # "Selected model is at capacity" banner: promoted to a flagged-account
-    # trigger only when the session's last completed turn really ended on a
-    # capacity error (an old banner on a normally finished pane is ignored).
+    # "Selected model is at capacity": a working pane showing the explicit
+    # retry banner is an active flag (the turn is retrying and never reaches
+    # task_complete); an idle/done pane still requires the last completed
+    # turn to have really ended on a capacity error (stale banners ignored).
     for p in panes:
         if p["pane"] in flagged_affected or p["pane"] in affected:
             continue
         ckey = f"cap:{p['pane']}"
         if now - cooldowns.get(ckey, 0) < cooldown_sec:
             continue
-        if p.get("status") not in ("idle", "done") or not pane_capacity_hit(p["pane"]):
+        status = p.get("status")
+        if status not in ("working", "idle", "done"):
+            continue
+        if not pane_capacity_hit(p["pane"]):
             continue
         sid = p.get("session")
+        if not sid:
+            sid = resolve_unregistered_session(
+                p.get("cwd"), bound_sessions | set(flagged_affected.values())) or ""
+            if sid:
+                bound_sessions.add(sid)
+                report_agent_session(p["pane"], sid)
+        if status == "working":
+            flagged_affected[p["pane"]] = sid or ""
+            log(f"EVENT pane capacity marker (active retry) pane={p['pane']} "
+                f"session={(sid or 'none')[:8]}")
+            continue
         if not sid:
             continue
         _ti_c = thread_info(sid)

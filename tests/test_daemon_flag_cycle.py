@@ -143,4 +143,29 @@ assert acct["enabled"] is False and acct["disabled_reason"] == "capacity"
 cas.cycle(st_cycle, cfg_cycle)
 assert switched == ["next"], switched
 
+# ---- 3. active capacity retry banner on a working pane triggers flag+switch ----
+reset()
+write_config({})
+switched.clear()
+dispatch_calls = []
+cas._resume_dispatch = lambda affected, cfg_: dispatch_calls.append(dict(affected)) or ([], [])
+cas.codex_panes = lambda: [{"pane": "p1", "session": None, "status": "working",
+                            "cwd": "/tmp/proj"}]
+cas._pane_screen_text = lambda pane: (
+    "• Reconnecting... 2/5\n"
+    "  └ Selected model is at capacity. Please try a different model.\n")
+cas.pane_marker_hit = lambda pane: False
+cas.pane_capacity_hit = lambda pane: True
+cas.resolve_unregistered_session = lambda cwd, exclude: "sid1"
+reported = []
+cas.report_agent_session = lambda pane, sid: reported.append((pane, sid)) or True
+st_cap = {}
+cas.cycle(st_cap, cfg_cycle)
+assert dispatch_calls and dispatch_calls[0] == {"p1": "sid1"}, dispatch_calls
+assert switched == ["next"], switched
+assert reported == [("p1", "sid1")], reported
+acct = cas.account_cfg_for({"id": "cur", "name": "Current"}, cas.load_config())
+assert acct["enabled"] is False and acct["disabled_reason"] == "capacity"
+assert "cur" in cas._flagged_active(st_cap)
+
 print("ALL DAEMON/RECONCILE TESTS PASSED")

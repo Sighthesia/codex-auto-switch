@@ -18,6 +18,13 @@ capacity，直接判降智（高思考强度探针可捕获 disabled 探测恢�
   实测 pi 账号是 CC Switch 默认账号、与当前 Codex provider 不是同一账号，
   故默认不用 pi。结果按 account_id 尾缀标记并尽量映射回 CC Switch 邮箱。
 - 串行：同一时刻只发一个请求（检测期间 in-flight = 1），禁止并发探针。
+  相邻探针请求间隔 `degrade_check_request_interval_sec`（默认 2s）。
+- 跨进程单飞与限频：主工具与独立脚本共用 `STATE_DIR/degrade-check.lock`
+  非阻塞文件锁和 `degrade-check-last.json` 启动时间戳；任何入口
+  （看门狗/TUI/CLI/直接调用脚本）在已有检测进行中或距上次启动不足
+  `degrade_check_min_interval_sec`（默认 900s）时直接跳过（脚本退出码 3），
+  不产生任何网络请求。父进程持锁并通过 `pass_fds` 传给子进程，父进程异常退出
+  时锁仍由子进程持有至结束。
 - 自动检测只在切号成功后触发一次，模型来自 `degrade_check_models`：
   非空时用勾选的一个或多个模型（均配 luna 对照），空时自动挑最新代旗舰；
   守护进程内后台单飞执行，不阻塞切号/续跑；手动 CLI 切号在终端同步跑完
@@ -38,6 +45,8 @@ capacity，直接判降智（高思考强度探针可捕获 disabled 探测恢�
 | `degrade_check_models` | `[]` | 检测模型列表（可多选，均配 luna 对照；空=自动最新旗舰） |
 | `degrade_check_model` | `null` | 旧单模型键（仍兼容，加载时迁移进 models） |
 | `degrade_check_runs` | `2` | 指纹采样条数 1–3（3 才有置信分） |
+| `degrade_check_min_interval_sec` | `900` | 跨进程检测启动最小间隔（0 关闭） |
+| `degrade_check_request_interval_sec` | `2` | 相邻探针请求最小间隔秒数（0 关闭） |
 
 ## 架构解耦
 
@@ -65,7 +74,8 @@ codex-auto-switch-degrade --plan --level full --trigger tui-manual --json
 # 通用: --source codex|pi  --json  --out FILE  --no-save  --progress
 ```
 
-退出码：0 健康/证据不足但无降智证据，1 判降智，2 前置错误（无令牌等）。
+退出码：0 健康/证据不足但无降智证据，1 判降智，2 前置错误（无令牌等），
+3 跳过（已有检测进行中或未到最小间隔，不发起请求）。
 
 ## 验收标准
 
@@ -120,3 +130,8 @@ codex-auto-switch-degrade --plan --level full --trigger tui-manual --json
       「已停用·容量标记」）；手动 check/TUI 检测判降智同样标注并自动停用；手动
       重新启用（`pool enable` / TUI 空格）清除标注与标记（`flagged_cleared` 墓碑
       防止旧看门狗写回）。
+- [x] AC-14 活跃重试容量横幅：working 状态的 pane 出现显式
+      `Reconnecting...` / `Selected model is at capacity` 横幅时立即视为当前账号
+      被标记（不等 `task_complete`），自动标注、停用并切号；无 session 绑定的 pane
+      先按 cwd 自愈解析并回绑。检测入口跨进程单飞 + 最小间隔，探针串行并设请求
+      间隔；被跳过时不发任何请求。

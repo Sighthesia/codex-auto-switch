@@ -58,10 +58,16 @@ supporting feature so you can see why a switch happened (and to whom).
   the pool config (`enabled:false` with `disabled_reason`/`disabled_at`,
   displayed as e.g. `Disabled·degraded` / `已停用·降智` in status, TUI and
   pool), switches to the best unflagged usable account and resumes the
-  affected sessions. Manual `check` / TUI checks apply the same annotation
-  and auto-disable on a degraded verdict; re-enabling the account (`pool
-  enable` or TUI Space) clears the annotation. Run the full
-  check or a single layer manually; every probe is serial. After each
+  affected sessions. A working pane showing the explicit capacity retry
+  banner ("Reconnecting... · Selected model is at capacity") triggers the
+  same flag immediately without waiting for `task_complete`. Manual `check`
+  / TUI checks apply the same annotation and auto-disable on a degraded
+  verdict; re-enabling the account (`pool enable` or TUI Space) clears the
+  annotation. Run the full check or a single layer manually; every probe is
+  serial, checks are single-flight across watcher/TUI/CLI (lock file +
+  `degrade_check_min_interval_sec`, default 900 s between check starts),
+  and consecutive probes are spaced by `degrade_check_request_interval_sec`
+  (default 2 s); a skipped check sends no requests. After each
   successful switch the configured plan (`auto` = newest astra/sol flagship,
   `manual` = ticked models) is auto-checked against the luna control (full
   four-layer check by default) in the background — notify + evidence under
@@ -366,6 +372,8 @@ prefix), account email, or provider name.
 | `degrade_check_level` | `"full"` | Auto-check depth: `latency` / `fingerprint` / `full` (default full). |
 | `degrade_check_models` | `[]` | Target models to check (multi-select in the TUI, all compared against luna). Empty = the script picks the newest astra/sol flagship automatically. `degrade_check_model` remains as the legacy single-model key and is migrated on load. |
 | `degrade_check_runs` | `2` | Fingerprint samples 1–3 (3 for confidence scores; 2 is a partial verdict). |
+| `degrade_check_min_interval_sec` | `900` | Cross-process minimum interval between check starts (shared by watcher, TUI and CLI; `0` disables the frequency guard). Skipped checks send no requests. |
+| `degrade_check_request_interval_sec` | `2` | Minimum gap between serial probe requests in the detector (`0` disables). |
 | `degrade_check_proxy` | `null` | Proxy for probe requests, e.g. `"http://127.0.0.1:10808"` (the systemd service usually has no proxy env, so auto checks rely on it); an `https_proxy` env var wins; `null` with no env = direct. |
 | `relogin_manual_timeout` | `600` | Seconds to wait for manual SMS/email/CAPTCHA verification during `--add` (TUI: Manual verify wait). |
 | `relogin_email_profile` | `null` | Moltskin mail-profile id/name for email-OTP autofill (TUI: Email OTP profile). |

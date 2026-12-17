@@ -41,9 +41,13 @@
   检测判降智）时会把当前账号记为已标记（6 小时内不参与自动选择），并在配置中
   自动停用并标注（`enabled:false` + `disabled_reason`/`disabled_at`，
   status/TUI/pool 显示「已停用·降智」「已停用·容量标记」等），切换到最佳未标记
-  可用账号并续跑受影响会话。手动 `check` / TUI 检测判降智时同样会标注并自动
-  停用；重新启用账号（`pool enable` 或 TUI 空格）会清除标注。手动可跑全量或单层，全部
-  探针串行执行；每次成功切号后按配置方案（`auto` 为最新 astra/sol 旗舰，`manual`
+  可用账号并续跑受影响会话。正在重试（working）的 pane 出现显式容量重试横幅
+  （`Reconnecting... · Selected model is at capacity`）时立即按同样流程标注、停用
+  并切号，不等 `task_complete`。手动 `check` / TUI 检测判降智时同样会标注并自动
+  停用；重新启用账号（`pool enable` 或 TUI 空格）会清除标注。手动可跑全量或单层，
+  探针串行且带请求间隔（`degrade_check_request_interval_sec`，默认 2s）；所有入口
+  （看门狗/TUI/CLI）共享检测锁与启动最小间隔（`degrade_check_min_interval_sec`，
+  默认 900s），进行中或过近时直接跳过且不发任何请求。每次成功切号后按配置方案（`auto` 为最新 astra/sol 旗舰，`manual`
   为勾选的一个或多个模型）与 luna 对照组做检测（默认 full 四层全量），只通知 +
   存证（`~/.local/state/codex-auto-switch/checks/`）；判降智时看门狗会把该账号
   记为已标记并切走（见上）。探针令牌只读：
@@ -293,6 +297,8 @@ Codex 给每个新会话打上创建者账号标签，原生续聊列表只显�
 | `degrade_check_level` | `"full"` | 自动检测层级：`latency`/`fingerprint`/`full`（默认 full 四层全量）。 |
 | `degrade_check_models` | `[]` | 要检测的模型列表（TUI 可多选，均与 luna 对照比较）。空列表 = 检测脚本自动选最新 astra/sol 旗舰；`degrade_check_model` 保留为旧单模型键，加载时自动迁移。 |
 | `degrade_check_runs` | `2` | 指纹采样条数 1–3（3 才有置信分，2 为 partial 判定）。 |
+| `degrade_check_min_interval_sec` | `900` | 跨进程检测启动最小间隔（看门狗/TUI/CLI 共用；`0` 关闭频率保护）。跳过时不发任何请求。 |
+| `degrade_check_request_interval_sec` | `2` | 检测脚本相邻探针请求的最小间隔秒数（`0` 关闭）。 |
 | `degrade_check_proxy` | `null` | 探针请求代理，如 `"http://127.0.0.1:10808"`（systemd 服务通常无环境代理，自动检测需靠它）；环境已设 `https_proxy` 时以环境为准，`null` 且无环境变量则直连。 |
 | `relogin_manual_timeout` | `600` | `--add` 遇到手机/邮箱/人机验证时等待人工完成的秒数（TUI：人工验证等待）。 |
 | `relogin_email_profile` | `null` | Moltskin 接码邮箱配置 id/名称，用于自动填邮箱验证码（TUI：接码邮箱配置）。 |

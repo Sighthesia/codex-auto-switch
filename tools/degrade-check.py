@@ -16,7 +16,8 @@ Usage:
 
 Common flags: --source codex|pi  --runs N  --count N  --no-control
               --json  --out FILE  --no-save  --progress  --config FILE
-Exit codes: 0 healthy/inconclusive, 1 degraded verdict, 2 prerequisite error.
+Exit codes: 0 healthy/inconclusive, 1 degraded verdict, 2 prerequisite error,
+            3 skipped (another check running or within minimum interval).
 """
 from __future__ import annotations
 
@@ -33,6 +34,10 @@ import urllib.error
 import urllib.request
 from datetime import datetime
 from pathlib import Path
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
 
 
 def _default_state_dir():
@@ -63,8 +68,13 @@ DEGRADE_DEFAULTS = {
     "degrade_check_model": None,
     "degrade_check_runs": 2,
     "degrade_check_proxy": None,
+    "degrade_check_min_interval_sec": 900,
+    "degrade_check_request_interval_sec": 2,
 }
 DEGRADE_LEVELS = ("latency", "fingerprint", "full")
+DEGRADE_LOCK_FILE = STATE_DIR / "degrade-check.lock"
+DEGRADE_LAST_FILE = STATE_DIR / "degrade-check-last.json"
+DEGRADE_ENV_LOCKED = "CODEX_AUTO_SWITCH_DEGRADE_LOCKED"
 
 
 def describe():
@@ -83,6 +93,12 @@ def describe():
              "label": {"zh": "自动检测层级", "en": "Auto-check level"}},
             {"key": "degrade_check_runs", "type": "int", "min": 1, "max": 3, "step": 1,
              "default": 2, "label": {"zh": "指纹采样数", "en": "Fingerprint samples"}},
+            {"key": "degrade_check_min_interval_sec", "type": "int", "min": 0, "max": 86400,
+             "step": 60, "default": 900,
+             "label": {"zh": "检测最小间隔(s)", "en": "Min check interval (s)"}},
+            {"key": "degrade_check_request_interval_sec", "type": "int", "min": 0, "max": 60,
+             "step": 1, "default": 2,
+             "label": {"zh": "探针请求间隔(s)", "en": "Probe request spacing (s)"}},
             {"key": "degrade_check_models", "type": "multi", "source": "catalog",
              "default": [], "label": {"zh": "检测模型", "en": "Check models"},
              "empty_hint": {"zh": "未勾选：自动选最新 astra/sol 旗舰 + luna 对照",
@@ -128,6 +144,11 @@ def _load_config(path=None):
     proxy = raw.get("degrade_check_proxy")
     if isinstance(proxy, str) and proxy.strip():
         cfg["degrade_check_proxy"] = proxy.strip()
+    for key, lo, hi in (("degrade_check_min_interval_sec", 0, 86400),
+                        ("degrade_check_request_interval_sec", 0, 60)):
+        v = raw.get(key)
+        if isinstance(v, int) and not isinstance(v, bool) and lo <= v <= hi:
+            cfg[key] = v
 
     legacy = raw.get("degrade_check_model")
     legacy_val = None
@@ -144,6 +165,81 @@ def _load_config(path=None):
     elif legacy_val:
         cfg["degrade_check_models"] = [legacy_val]
     return cfg
+
+
+def _acquire_file_lock(fh):
+    try:
+        if fcntl is not None:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        import msvcrt
+        if os.fstat(fh.fileno()).st_size == 0:
+            fh.write("x")
+            fh.flush()
+        fh.seek(0)
+        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        return True
+    except (OSError, IOError):
+        return False
+
+
+def _last_check_started_at():
+    try:
+        d = json.loads(DEGRADE_LAST_FILE.read_text(encoding="utf-8"))
+        return float(d.get("started_at") or 0)
+    except Exception:
+        return 0.0
+
+
+def _write_check_started(trigger):
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = DEGRADE_LAST_FILE.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps({"started_at": time.time(), "trigger": trigger},
+                                  ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, DEGRADE_LAST_FILE)
+    except Exception:
+        pass
+
+
+def _check_gate_acquire(cfg, trigger):
+    """Cross-process single-flight lock + minimum interval between checks.
+
+    Returns (lock_fh, None) or (None, skip_reason). When the parent tool
+    already holds the lock and reserved the start timestamp it passes
+    DEGRADE_ENV_LOCKED so the child inherits that decision."""
+    if os.environ.get(DEGRADE_ENV_LOCKED) == "1":
+        return None, None
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        fh = open(DEGRADE_LOCK_FILE, "a+")
+    except OSError as e:
+        return None, f"无法创建检测锁: {e}"
+    if not _acquire_file_lock(fh):
+        fh.close()
+        return None, "已有降智检测正在进行，已跳过本次请求"
+    try:
+        min_interval = int(cfg.get("degrade_check_min_interval_sec",
+                                   DEGRADE_DEFAULTS["degrade_check_min_interval_sec"]))
+    except (TypeError, ValueError):
+        min_interval = DEGRADE_DEFAULTS["degrade_check_min_interval_sec"]
+    last = _last_check_started_at()
+    now = time.time()
+    if min_interval > 0 and last and now - last < min_interval:
+        remain = int(min_interval - (now - last) + 0.999)
+        fh.close()
+        return None, (f"距上次降智检测过近，需等待 {remain}s"
+                      f"（最小间隔 {min_interval}s），已跳过本次请求")
+    _write_check_started(trigger)
+    return fh, None
+
+
+def _check_gate_release(fh):
+    if fh is not None:
+        try:
+            fh.close()
+        except OSError:
+            pass
 
 
 def run(cmd, timeout=60):
@@ -325,9 +421,27 @@ def _degrade_models_for_check(cfg, catalog=None):
     return _dedup(targets + [luna]), flagship, luna
 
 
+_PROBE_MIN_INTERVAL = float(DEGRADE_DEFAULTS["degrade_check_request_interval_sec"])
+_PROBE_LAST_FINISHED = 0.0
+
+
+def _pace_probe_before():
+    """Wait so at least request_interval_sec elapses between probe requests."""
+    if _PROBE_MIN_INTERVAL > 0 and _PROBE_LAST_FINISHED > 0:
+        wait = _PROBE_MIN_INTERVAL - (time.time() - _PROBE_LAST_FINISHED)
+        if wait > 0:
+            time.sleep(wait)
+
+
+def _pace_probe_after():
+    global _PROBE_LAST_FINISHED
+    _PROBE_LAST_FINISHED = time.time()
+
+
 def _codex_probe(opener, token, account, originator, model, prompt,
                  effort="low", max_out=64, timeout=180):
     """One streaming Responses call; records status/ttft/model_resp/text."""
+    _pace_probe_before()
     body = {"model": model, "store": False, "stream": True,
             "instructions": "You are a helpful assistant.",
             "input": [{"role": "user", "content": [{"type": "input_text", "text": prompt}]}],
@@ -378,6 +492,7 @@ def _codex_probe(opener, token, account, originator, model, prompt,
     except Exception as e:
         out["error"] = f"{type(e).__name__}: {e}"
     out["ms"] = round((time.time() - t0) * 1000)
+    _pace_probe_after()
     return out
 
 
@@ -687,7 +802,14 @@ def run_degrade_check(kind="full", models=None, source="codex", runs=2, count=25
                       no_control=False, cfg=None, trigger="manual", single_model=False,
                       save=True, out_path=None, progress=None):
     """Run the requested layers serially; returns (evidence, saved_path|None)."""
+    global _PROBE_MIN_INTERVAL
     cfg = cfg if cfg is not None else _load_config()
+    try:
+        _PROBE_MIN_INTERVAL = max(0.0, min(60.0, float(
+            cfg.get("degrade_check_request_interval_sec",
+                    DEGRADE_DEFAULTS["degrade_check_request_interval_sec"]))))
+    except (TypeError, ValueError):
+        _PROBE_MIN_INTERVAL = float(DEGRADE_DEFAULTS["degrade_check_request_interval_sec"])
     token, account, originator = _check_credentials(source)
     opener = _check_opener(cfg)
     catalog_cache = []
@@ -1000,6 +1122,10 @@ def main(argv=None):
     cfg = _load_config(a.config)
     runs = max(1, min(3, a.runs or int(cfg.get("degrade_check_runs", 2))))
     progress = (lambda msg: print(msg, flush=True)) if a.progress else None
+    gate_fh, skip = _check_gate_acquire(cfg, a.trigger)
+    if skip:
+        print(f"降智检测跳过: {skip}", file=sys.stderr)
+        return 3
     try:
         if a.plan:
             models, flagship, luna = _degrade_models_for_check(cfg)
@@ -1019,6 +1145,8 @@ def main(argv=None):
     except _CheckUnavailable as e:
         print(f"降智检测前置失败: {e}", file=sys.stderr)
         return 2
+    finally:
+        _check_gate_release(gate_fh)
     if a.json:
         out_ev = dict(ev)
         if path:
