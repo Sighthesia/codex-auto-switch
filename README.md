@@ -46,8 +46,9 @@ supporting feature so you can see why a switch happened (and to whom).
   overload errors), fingerprint (Dubias number sampling judged by the official
   `lmfpd` CLI, with a luna control), and capability (luna vs flagship on the
   same questions). Run the full check or a single layer manually; every probe
-  is serial. After each successful switch one model (newest flagship by
-  default) is auto-checked in the background — notify + evidence under
+  is serial. After each successful switch the newest astra/sol flagship is
+  auto-checked against the luna control (full three-layer check by default)
+  in the background — notify + evidence under
   `~/.local/state/codex-auto-switch/checks/` only, never a switch. Probe tokens
   are read-only (current Codex account by default; `--source pi` uses pi's
   openai-codex token).
@@ -319,9 +320,9 @@ prefix), account email, or provider name.
 | `poll_sec` / `wait_poll_sec` / `trigger_cooldown_sec` / `quota_periodic_sec` | 15 / 120 / 600 / 300 | Detection loop, no-account recheck, per-pane trigger cooldown, periodic quota warning. |
 | `exit_when_idle` | `false` in code, `true` in the installed default config | Exit the watch loop when no Codex client is present (paired with the timer for on-demand startup). |
 | `idle_grace_sec` | `300` | How long to stay alive after the last Codex client disappears. |
-| `degrade_check_on_switch` | `true` | Auto-run a single-model degrade check after every successful switch (background, serial, never blocks the switch; skipped while one is running). |
-| `degrade_check_level` | `"latency"` | Auto-check depth: `latency` / `fingerprint` / `full` — still one model only. |
-| `degrade_check_model` | `null` | Model for the auto check; `null` = newest flagship, auto-picked. |
+| `degrade_check_on_switch` | `true` | Auto-run a degrade check after every successful switch (background, serial, never blocks the switch; skipped while one is running). |
+| `degrade_check_level` | `"full"` | Auto-check depth: `latency` / `fingerprint` / `full` (default full). |
+| `degrade_check_model` | `null` | Model for the auto check; `null`/`"auto"` = newest astra/sol flagship compared against the luna control. Selectable in the TUI Settings tab, which also shows the resolved auto pair. |
 | `degrade_check_runs` | `2` | Fingerprint samples 1–3 (3 for confidence scores; 2 is a partial verdict). |
 | `degrade_check_proxy` | `null` | Proxy for probe requests, e.g. `"http://127.0.0.1:10808"` (the systemd service usually has no proxy env, so auto checks rely on it); an `https_proxy` env var wins; `null` with no env = direct. |
 | `accounts.<id-or-email>` | — | Per-account overrides: `enabled` (false = never an auto-switch candidate; manual `switch` still allowed), `priority`, `min_five_hour_remaining`, `min_weekly_remaining` (explicit `null` = no floor for that account, overriding the global). |

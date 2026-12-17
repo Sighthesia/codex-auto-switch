@@ -32,7 +32,8 @@
 - **降智检测** — `codex-auto-switch check` 按三层判据查当前账号是否降智/坏号：
   连接层（逐模型延迟与过载体）、指纹层（Dubias 数值采样 + 官方 `lmfpd` 判定，
   含 luna 对照组）、能力层（luna 与旗舰同题差分）。手动可跑全量或单层，全部
-  探针串行执行；每次成功切号后还自动对单个最新旗舰模型检测一次，只通知 +
+  探针串行执行；每次成功切号后还自动对最新 astra/sol 旗舰模型与 luna 对照组
+  做检测（默认 full 三层全量），只通知 +
   存证（`~/.local/state/codex-auto-switch/checks/`），绝不切号。探针令牌只读：
   默认当前 Codex 账号，`--source pi` 走 pi 的 openai-codex 令牌。
 - **续跑通知** — 切号通知会列出正在续跑的 session（标题 + 短 ID）；Herdr pane
@@ -260,9 +261,9 @@ Codex 给每个新会话打上创建者账号标签，原生续聊列表只显�
 | `poll_sec` / `wait_poll_sec` / `trigger_cooldown_sec` / `quota_periodic_sec` | 15 / 120 / 600 / 300 | 检测循环、无账号复查、每 pane 触发冷却、周期额度警告。 |
 | `exit_when_idle` | 代码默认 `false`，已安装配置默认 `true` | 无 Codex 客户端时退出看门狗循环（与 timer 配合实现按需启动）。 |
 | `idle_grace_sec` | `300` | 最后一个 Codex 客户端消失后继续存活的宽限期。 |
-| `degrade_check_on_switch` | `true` | 每次成功切号后自动做一次单模型降智检测（后台串行执行，不阻塞切号/续跑；检测进行中再次切号则跳过）。 |
-| `degrade_check_level` | `"latency"` | 自动检测层级：`latency`/`fingerprint`/`full`，仍只测一个模型。 |
-| `degrade_check_model` | `null` | 自动检测的模型；`null` = 自动挑最新代旗舰。 |
+| `degrade_check_on_switch` | `true` | 每次成功切号后自动做一次降智检测（后台串行执行，不阻塞切号/续跑；检测进行中再次切号则跳过）。 |
+| `degrade_check_level` | `"full"` | 自动检测层级：`latency`/`fingerprint`/`full`（默认 full 三层全量）。 |
+| `degrade_check_model` | `null` | 自动检测的模型；`null`/`"auto"` = 自动选最新 astra/sol 旗舰并对比 luna 对照。TUI 设置页可循环选择具体模型，并显示自动解析出的模型对照。 |
 | `degrade_check_runs` | `2` | 指纹采样条数 1–3（3 才有置信分，2 为 partial 判定）。 |
 | `degrade_check_proxy` | `null` | 探针请求代理，如 `"http://127.0.0.1:10808"`（systemd 服务通常无环境代理，自动检测需靠它）；环境已设 `https_proxy` 时以环境为准，`null` 且无环境变量则直连。 |
 | `accounts.<id或邮箱>` | — | 每账号覆盖：`enabled`（false = 永不作为自动切换候选；手动 `switch` 仍可）、`priority`、`min_five_hour_remaining`、`min_weekly_remaining`（显式 `null` = 该账号无下限，覆盖全局）。 |

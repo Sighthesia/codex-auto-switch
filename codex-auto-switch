@@ -84,9 +84,9 @@ DEFAULT_CONFIG = {
     "quota_periodic_sec": 300,
     "exit_when_idle": False,
     "idle_grace_sec": 300,
-    "degrade_check_on_switch": True,  # run a single-model degrade check after every successful switch
-    "degrade_check_level": "latency",  # latency | fingerprint | full (still one model)
-    "degrade_check_model": None,  # None = auto-pick newest flagship
+    "degrade_check_on_switch": True,  # run a degrade check after every successful switch (flagship vs luna)
+    "degrade_check_level": "full",  # latency | fingerprint | full
+    "degrade_check_model": None,  # None/"auto" = newest astra/sol flagship vs luna control
     "degrade_check_runs": 2,  # fingerprint samples 1-3 (3 needed for confidence)
     "degrade_check_proxy": None,  # optional http(s) proxy for probe requests; None = environment proxy vars
     "accounts": {},
@@ -505,6 +505,8 @@ _STR = {
         "check_now": "按 Enter 检查", "running": "运行中", "stopped": "已停止",
         "scheme_ondemand": "按需(timer)", "scheme_always": "常驻(service)", "scheme_manual": "手动",
         "lang_auto": "auto(自动)",
+        "degrade_model_auto_fmt": "自动（{model} 对比 {luna}）",
+        "degrade_model_auto_generic": "自动（最新 astra/sol 对比 luna）",
         "confirm_switch": "切换到 {email}？ [y/N]",
         "executing": "执行中：切换到 {email} …",
         "stage_restart_daemon": "重启 Codex daemon…",
@@ -652,6 +654,8 @@ _STR = {
         "check_now": "Press Enter to check", "running": "Running", "stopped": "Stopped",
         "scheme_ondemand": "On-demand (timer)", "scheme_always": "Always-on (service)", "scheme_manual": "Manual",
         "lang_auto": "auto",
+        "degrade_model_auto_fmt": "auto ({model} vs {luna})",
+        "degrade_model_auto_generic": "auto (latest astra/sol vs luna)",
         "confirm_switch": "Switch to {email}? [y/N]",
         "executing": "Switching to {email}…",
         "stage_restart_daemon": "Restarting Codex daemon…",
@@ -3621,7 +3625,7 @@ def cmd_switch(args):
         log(f"manual switch: daemon restart -> {name}")
         restart_daemon_verified()
     run_merge_after_switch(cfg)
-    print("切号后降智检测（单模型串行，只通知不动作）…")
+    print("切号后降智检测（旗舰+luna 对照，只通知不动作）…")
     _run_degrade_check_sync(cfg)
     print("完成。已打开的 Codex 会话在下一轮请求起使用新账号。")
     return 0
@@ -3750,6 +3754,42 @@ def _dedup(seq):
         if x and x not in out:
             out.append(x)
     return out
+
+
+def _degrade_model_is_auto(v):
+    if v is None:
+        return True
+    if isinstance(v, str):
+        return v.strip().lower() in ("", "auto", "自动")
+    return False
+
+
+def _degrade_model_setting(cfg):
+    """Configured check model, or None for auto (newest astra/sol vs luna)."""
+    v = (cfg or {}).get("degrade_check_model")
+    return None if _degrade_model_is_auto(v) else str(v).strip()
+
+
+def _degrade_models_for_check(cfg, catalog=None):
+    """(models, flagship, luna) for a full/partial check.
+
+    Auto (model unset/"auto") picks the newest astra/sol flagship from the
+    pi catalog and pairs it with the luna control. A configured model is used
+    as the flagship, still paired with luna when the catalog is available.
+    """
+    configured = _degrade_model_setting(cfg)
+    auto = configured is None
+    if catalog is None and auto:
+        catalog = _check_models()
+    cat = list(catalog or [])
+    if auto:
+        flagship = _pick_flagship(cat)
+        if not flagship:
+            raise _CheckUnavailable("无法确定自动检测模型，请配置 degrade_check_model")
+    else:
+        flagship = configured
+    luna = _pick_luna(cat)
+    return _dedup([flagship, luna]), flagship, luna
 
 
 def _codex_probe(opener, token, account, originator, model, prompt,
@@ -4050,7 +4090,7 @@ def run_degrade_check(kind="full", models=None, source="codex", runs=2, count=25
           "layers": {}, "verdict": None, "reasons": []}
     lat_models = fp_models = cap_models = None
     if single_model:
-        flagship = (models[0] if models else cfg.get("degrade_check_model")
+        flagship = (models[0] if models else _degrade_model_setting(cfg)
                     or _pick_flagship(catalog()))
         if not flagship:
             raise _CheckUnavailable("无法确定自动检测模型，请配置 degrade_check_model")
@@ -4188,7 +4228,8 @@ def format_check_evidence_lines(ev, lang="zh"):
     L.append(f"{t('时间', 'Time')}: {ts} · {t('触发', 'trigger')}={ev.get('trigger')} · "
              f"{t('层级', 'kind')}={ev.get('kind')} · source={ev.get('source')}")
     L.append(f"{t('账号', 'Account')}: {who} (…{ev.get('account_suffix')})"
-             + (f" · {t('自动模型', 'auto model')}={ev['auto_model']}" if ev.get("auto_model") else ""))
+             + (f" · {t('自动模型', 'auto model')}={ev['auto_model']}" if ev.get("auto_model") else "")
+             + (f" · {t('对照', 'control')}={ev['control_model']}" if ev.get("control_model") else ""))
     reasons = ev.get("reasons") or []
     if reasons:
         L.append(t("原因:", "Reasons:"))
@@ -4341,21 +4382,23 @@ _CHECK_STATE = {"running": False}
 
 
 def _auto_degrade_check(cfg, trigger="after-switch"):
-    """Single-model check after a switch: notify + evidence only."""
-    level = cfg.get("degrade_check_level", "latency")
-    kind = level if level in DEGRADE_LEVELS else "latency"
-    model = cfg.get("degrade_check_model")
-    ev, path = run_degrade_check(kind, [model] if model else None, "codex",
+    """After-switch check (default full): flagship vs luna, notify + evidence only."""
+    level = cfg.get("degrade_check_level", "full")
+    kind = level if level in DEGRADE_LEVELS else "full"
+    models, flagship, luna = _degrade_models_for_check(cfg)
+    ev, path = run_degrade_check(kind, models, "codex",
                                  int(cfg.get("degrade_check_runs", 2)), 250,
-                                 True, cfg=cfg, trigger=trigger, single_model=True)
+                                 False, cfg=cfg, trigger=trigger, single_model=False)
+    ev["auto_model"] = flagship
+    ev["control_model"] = luna
     v = ev["verdict"]
-    log(f"degrade-check[{level}] model={ev.get('auto_model')} verdict={v} "
+    log(f"degrade-check[{level}] model={flagship} control={luna} verdict={v} "
         f"account=…{ev['account_suffix']} evidence={path} reasons={ev['reasons']}")
     if v in ("degraded", "suspicious"):
         who = ev.get("account_email") or f"账号尾{ev['account_suffix']}"
         verdict_txt = "判降智" if v == "degraded" else "可疑"
         reasons = "；".join(ev["reasons"][:2])
-        body = (f"{trunc_disp(who, 20)} 模型 {ev.get('auto_model')} {verdict_txt}\n"
+        body = (f"{trunc_disp(who, 20)} {flagship} vs {luna} {verdict_txt}\n"
                 + (f"原因：{reasons}" if reasons else "请查看检测结果详情"))
         notify(f"Codex 切号后降智检测：{verdict_txt}", body,
                "critical" if v == "degraded" else "normal", category="degrade")
@@ -4874,15 +4917,17 @@ def _degrade_check_worker(holder, target_pid=None, target_email=None):
             holder["switched_to"] = target_pid
         # Focused set: newest flagship (or configured model) + luna control,
         # all three layers. Far cheaper than checking every catalog model.
-        catalog = _check_models()
-        flagship = cfg.get("degrade_check_model") or _pick_flagship(catalog)
-        if not flagship:
-            raise _CheckUnavailable("无法确定检测模型，请配置 degrade_check_model")
-        models = _dedup([flagship, _pick_luna(catalog)])
+        try:
+            catalog = _check_models()
+        except _CheckUnavailable:
+            catalog = None
+        models, flagship, luna = _degrade_models_for_check(cfg, catalog)
         ev, path = run_degrade_check(
             "full", models, "codex", int(cfg.get("degrade_check_runs", 2)), 250,
             False, cfg=cfg, trigger="tui-manual",
             progress=lambda msg: holder.__setitem__("stage", msg))
+        ev["auto_model"] = flagship
+        ev["control_model"] = luna
         label = VERDICT_LABELS.get(ev["verdict"], ev["verdict"])
         who = ev.get("account_email") or f"…{ev['account_suffix']}"
         holder["result"] = ("ok", f"{label} · {who} · {Path(path).name if path else ''}")
@@ -5527,6 +5572,26 @@ def run_tui():
         event_hitboxes = []
         sys_state = {"autostart": autostart_state(), "active": service_active(), "check": None}
         update_worker = {"thread": None, "result": None}
+        model_catalog = {"thread": None, "models": None, "ts": 0.0}
+
+        def _catalog_models():
+            """Cached pi openai-codex models; fetched in a daemon thread so the
+            settings tab never blocks on `pi --list-models`."""
+            mc = model_catalog
+            if mc["models"] is not None and (mc["models"] or time.time() - mc["ts"] < 15):
+                return mc["models"]
+            if mc["thread"] is None:
+                def _cw():
+                    try:
+                        ms = _check_models()
+                    except Exception:
+                        ms = []
+                    mc["models"] = ms
+                    mc["ts"] = time.time()
+                t = threading.Thread(target=_cw, daemon=True)
+                mc["thread"] = t
+                t.start()
+            return mc["models"] or []
         relogin_worker = {"thread": None, "result": None}
         add_worker = {"thread": None, "result": None}
         delete_worker = {"thread": None, "result": None}
@@ -5613,7 +5678,20 @@ def run_tui():
             rows.append({"kind": "bool", "key": "degrade_check_on_switch", "label": s("pol_degrade_on_switch", cfg)})
             rows.append({"kind": "enum", "key": "degrade_check_level", "label": s("pol_degrade_level", cfg), "options": DEGRADE_LEVELS})
             rows.append({"kind": "enum", "key": "degrade_check_runs", "label": s("pol_degrade_runs", cfg), "options": [1, 2, 3]})
-            rows.append({"kind": "text", "key": "degrade_check_model", "label": s("pol_degrade_model", cfg)})
+            _cat_all = _catalog_models()
+            _cat = sorted([m for m in _cat_all if not m.endswith("-luna")],
+                          key=lambda m: (_model_version_tier(m) or (0, 0, "")), reverse=True)
+            _mod_opts = [None] + _cat
+            _cur_mod = _degrade_model_setting(cfg)
+            if _cur_mod and _cur_mod not in _mod_opts:
+                _mod_opts.append(_cur_mod)
+            _auto_flagship = _pick_flagship(_cat_all)
+            _auto_lbl = (s("degrade_model_auto_fmt", cfg).format(
+                model=_auto_flagship, luna=_pick_luna(_cat_all))
+                if _auto_flagship else s("degrade_model_auto_generic", cfg))
+            rows.append({"kind": "enum", "key": "degrade_check_model",
+                         "label": s("pol_degrade_model", cfg),
+                         "options": _mod_opts, "auto_label": _auto_lbl})
             rows.append({"kind": "text", "key": "degrade_check_proxy", "label": s("pol_degrade_proxy", cfg)})
             return rows
 
@@ -5878,9 +5956,19 @@ def run_tui():
                     val_seg = ("● " + s("on", cfg), theme.ok) if is_on else ("○ " + s("off", cfg), theme.muted)
                     cv.segs(y, 0, [rail, (label_col, lbl_attr), ("  ", theme.text), val_seg], right_pad=rpad)
                 elif row["kind"] == "enum":
-                    v = _notify_mode(cfg) if row["key"] == "notify" else cfg.get(row["key"])
-                    disp = (s("lang_auto", cfg) if v is None else str(v).upper()) \
-                        if row["key"] == "language" else str(v)
+                    if row["key"] == "notify":
+                        v = _notify_mode(cfg)
+                    elif row["key"] == "degrade_check_model":
+                        v = _degrade_model_setting(cfg)
+                    else:
+                        v = cfg.get(row["key"])
+                    if row["key"] == "degrade_check_model":
+                        disp = ((row.get("auto_label") or s("degrade_model_auto_generic", cfg))
+                                if v is None else str(v))
+                    elif row["key"] == "language":
+                        disp = s("lang_auto", cfg) if v is None else str(v).upper()
+                    else:
+                        disp = str(v)
                     cv.segs(y, 0, [rail, (label_col, lbl_attr), ("  ‹ ", theme.muted),
                                    (disp, theme.primary if is_sel else theme.text), (" ›", theme.muted)], right_pad=rpad)
                 elif row["kind"] == "int":
@@ -6359,6 +6447,7 @@ def run_tui():
 
         def _any_worker_active():
             return (worker["thread"] is not None or update_worker["thread"] is not None
+                    or model_catalog["thread"] is not None
                     or relogin_worker["thread"] is not None or add_worker["thread"] is not None
                     or delete_worker["thread"] is not None or degrade_worker["thread"] is not None
                     or switch_worker["thread"] is not None or bool(single_jobs))
@@ -6456,6 +6545,10 @@ def run_tui():
                 update_worker["thread"] = None
                 sys_state["check"] = update_worker["result"] or s("check_done", load_config())
                 message = sys_state["check"]
+            if model_catalog["thread"] is not None and not model_catalog["thread"].is_alive():
+                model_catalog["thread"].join()
+                model_catalog["thread"] = None
+                dirty = True
             for _pid, _job in list(single_jobs.items()):
                 if _job["thread"].is_alive():
                     continue
@@ -7027,7 +7120,12 @@ def run_tui():
             elif row["kind"] == "enum":
                 if ch in (curses.KEY_LEFT, ord("h"), curses.KEY_RIGHT, ord("l"), 32, curses.KEY_ENTER, 10, 13):
                     opts = row.get("options", SELECTIONS)
-                    cur_val = _notify_mode(cfg) if row["key"] == "notify" else cfg.get(row["key"])
+                    if row["key"] == "notify":
+                        cur_val = _notify_mode(cfg)
+                    elif row["key"] == "degrade_check_model":
+                        cur_val = _degrade_model_setting(cfg)
+                    else:
+                        cur_val = cfg.get(row["key"])
                     i = opts.index(cur_val) if cur_val in opts else 0
                     step = -1 if ch in (curses.KEY_LEFT, ord("h")) else 1
                     newv = opts[(i + step) % len(opts)]
