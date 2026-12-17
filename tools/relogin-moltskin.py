@@ -1048,10 +1048,22 @@ def login_chatgpt_web(mk, pid, email, password, totp_secret, manual_timeout=600,
     # tab every attempt (pause-on-error keeps the previous page open).
     tid = None
     _pages = mk.list_pages(pid)
-    # Prefer an in-progress auth page (password/MFA steps) over a home
-    # page: resuming mid-flow beats restarting from the home screen.
-    _ordered = sorted(_pages, key=lambda p: 0 if "auth.openai.com" in (p.get("url") or "") else 1)
+    # Prefer an in-progress LOGIN-step auth page (password/MFA) over a
+    # home page: resuming mid-flow beats restarting from the home screen.
+    # OAuth-stage pages (add-phone, oauth/authorize) are NOT login pages:
+    # reusing one here traps the login loop in the wrong flow, so skip
+    # them entirely and let the drive stage create its own OAuth page.
+    def _reuse_rank(p):
+        _u = str(p.get("url") or "")
+        if "auth.openai.com" in _u and ("mfa-challenge" in _u or "log-in" in _u):
+            return 0
+        if _u.startswith("https://chatgpt.com"):
+            return 1
+        return 2
+    _ordered = sorted(_pages, key=_reuse_rank)
     for _pg in _ordered:
+        if _reuse_rank(_pg) >= 2:
+            continue
         _cand = _pg.get("target_id") or ""
         _u = str(_pg.get("url") or "")
         if _cand and (_u.startswith("https://chatgpt.com") or "auth.openai.com" in _u):
@@ -1153,6 +1165,7 @@ def login_chatgpt_web(mk, pid, email, password, totp_secret, manual_timeout=600,
                 log(f"  ⚠ 需要你在 Moltskin 浏览器窗口完成：{reason}。完成后脚本会自动继续（最多等待 {manual_timeout}s）。")
                 manual_prompted = True
                 manual_deadline = time.time() + manual_timeout
+                deadline = max(deadline, manual_deadline)
             if manual_deadline is not None and time.time() > manual_deadline:
                 raise ManualVerificationRequired(
                     f"等待人工完成「{reason}」超时（{manual_timeout}s），已在 Moltskin 窗口中保留页面。完成后重新运行同一命令即可继续。")
