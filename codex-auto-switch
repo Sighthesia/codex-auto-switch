@@ -3666,7 +3666,7 @@ def _relogin_worker(holder, script):
             holder["result"] = ("ok", last)
         else:
             fails = [ln for ln in out if ("登录失败" in ln or ln.startswith("✗") or ln.startswith("错误:"))]
-            holder["result"] = ("err", (fails[-1] if fails else last)[-160:])
+            holder["result"] = ("err", re.sub(r"^错误[:：]\s*", "", (fails[-1] if fails else last))[-160:])
     except Exception as e:  # noqa: BLE001
         holder["result"] = ("err", str(e)[:160])
 
@@ -3723,6 +3723,13 @@ def _pending_add_remove(email):
     if d.pop(str(email).strip().lower(), None) is not None:
         _save_pending_adds(d)
 
+def _short_stage(detail):
+    """One-clause version of an error/detail string for the pending card:
+    strip the helper's 错误： prefix and keep only the first clause."""
+    s = re.sub(r"^错误[:：]\s*", "", str(detail or "")).strip()
+    s = s.split("，")[0].split(",")[0].strip()
+    return s[:30]
+
 def _add_account_worker(holder, script, credential):
     try:
         rc = _run_streaming(holder, [sys.executable, str(script), "--add", "-"],
@@ -3735,7 +3742,7 @@ def _add_account_worker(holder, script, credential):
         else:
             fails = [ln for ln in out if ln.startswith("错误:") or "失败" in ln or "需要人工" in ln]
             msg = (fails[-1] if fails else (out[-1] if out else f"rc={rc}"))
-            holder["result"] = ("err", msg[-200:])
+            holder["result"] = ("err", re.sub(r"^错误[:：]\s*", "", msg)[-200:])
     except Exception as e:  # noqa: BLE001
         holder["result"] = ("err", str(e)[:180])
 
@@ -3751,7 +3758,7 @@ def _delete_account_worker(holder, script, selector):
         else:
             fails = [ln for ln in out if ln.startswith("错误:") or "失败" in ln]
             msg = (fails[-1] if fails else (out[-1] if out else f"rc={rc}"))
-            holder["result"] = ("err", msg[-200:])
+            holder["result"] = ("err", re.sub(r"^错误[:：]\s*", "", msg)[-200:])
     except Exception as e:  # noqa: BLE001
         holder["result"] = ("err", str(e)[:180])
 
@@ -3934,9 +3941,9 @@ def run_tui():
 
         def account_state(q, cfg_now, cand_ids, cur):
             if q.get("_pending"):
-                if q.get("_running"):
-                    return (add_worker.get("stage") or s("add_running", cfg_now)), pair(3)
-                return (q.get("_stage") or s("pend_paused", cfg_now)), pair(3)
+                # Card right side already shows live stage / paused reason;
+                # keep line-3 state empty so the same text is not repeated.
+                return "", pair(3)
             if q.get("_loading"):
                 return s("st_loading", cfg_now), pair(3)
             _sk = q.get("snap_state")
@@ -4090,7 +4097,9 @@ def run_tui():
                             right1 = [(spin + " " + _stage, pair(3))]
                             right2 = [(f"{int(_elapsed // 60)}:{int(_elapsed % 60):02d} · {s('add_pending', cfg)}", pair(3))]
                         else:
-                            right1 = [((q.get("_stage") or s("pend_paused", cfg))[:52], pair(3))]
+                            _rs = _short_stage(q.get("_stage") or "")
+                            _rp = s("pend_paused", cfg) + (f" · {_rs}" if _rs else "")
+                            right1 = [(_rp[:52], pair(3))]
                             right2 = [(s("pend_resume_hint", cfg), pair(3))]
                     elif loading:
                         right1 = [(spin + " " + s("st_loading", cfg), pair(3))]
@@ -4295,7 +4304,7 @@ def run_tui():
                 else:
                     if add_worker.get("email"):
                         _pending_add_update(add_worker["email"], status="paused",
-                                            stage=(detail or "")[:120])
+                                            stage=_short_stage(detail))
                     message = s("add_failed", cfg_now).format(err=detail)
             if delete_worker["thread"] is not None and not delete_worker["thread"].is_alive():
                 delete_worker["thread"].join()
