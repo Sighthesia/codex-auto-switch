@@ -38,8 +38,11 @@
   其中一个或两个强度上返回 `server_is_overloaded`，均判降智）。
   出现 "Selected model is at capacity"（Codex 对 `server_is_overloaded` 的措辞）
   说明账号已被标记：检测层判降智；看门狗在 rollout/pane 检测到该错误（或切号后
-  检测判降智）时会把当前账号记为已标记（6 小时内不参与自动选择），切换到最佳
-  未标记可用账号并续跑受影响会话。手动可跑全量或单层，全部
+  检测判降智）时会把当前账号记为已标记（6 小时内不参与自动选择），并在配置中
+  自动停用并标注（`enabled:false` + `disabled_reason`/`disabled_at`，
+  status/TUI/pool 显示「已停用·降智」「已停用·容量标记」等），切换到最佳未标记
+  可用账号并续跑受影响会话。手动 `check` / TUI 检测判降智时同样会标注并自动
+  停用；重新启用账号（`pool enable` 或 TUI 空格）会清除标注。手动可跑全量或单层，全部
   探针串行执行；每次成功切号后按配置方案（`auto` 为最新 astra/sol 旗舰，`manual`
   为勾选的一个或多个模型）与 luna 对照组做检测（默认 full 四层全量），只通知 +
   存证（`~/.local/state/codex-auto-switch/checks/`）；判降智时看门狗会把该账号
@@ -261,7 +264,7 @@ Codex 给每个新会话打上创建者账号标签，原生续聊列表只显�
 | 键 | 默认值 | 说明 |
 |---|---|---|
 | `auto_switch` | `true` | 总开关。关 = 只检测 + 通知，永不切换。 |
-| `auto_switch_on_capacity` | `true` | 账号被标记（Selected model is at capacity）时自动切走；已标记账号 6 小时内不参与自动选择。 |
+| `auto_switch_on_capacity` | `true` | 账号被标记（Selected model is at capacity）时自动切走；已标记账号自动停用并标注，6 小时内不参与自动选择。 |
 | `auto_continue` | `true` | 切换后向恢复的 pane 发送续跑提示词。 |
 | `continue_prompt` | `"continue"` | 切换后发送的提示词。占位符：`{account}`、`{previous_account}`、`{pane}`。空字符串 = 不发送。 |
 | `restart_daemon` | `true` | 切换后重启 `codex app-server daemon`。 |
@@ -290,7 +293,7 @@ Codex 给每个新会话打上创建者账号标签，原生续聊列表只显�
 | `relogin_manual_timeout` | `600` | `--add` 遇到手机/邮箱/人机验证时等待人工完成的秒数（TUI：人工验证等待）。 |
 | `relogin_email_profile` | `null` | Moltskin 接码邮箱配置 id/名称，用于自动填邮箱验证码（TUI：接码邮箱配置）。 |
 | `relogin_no_restart_gui` | `false` | 写入时若 CC Switch GUI 在运行则拒绝写入，不临时关闭/重启 GUI（TUI：写入时不重启 GUI）。 |
-| `accounts.<id或邮箱>` | — | 每账号覆盖：`enabled`（false = 永不作为自动切换候选；手动 `switch` 仍可）、`priority`、`min_five_hour_remaining`、`min_weekly_remaining`（显式 `null` = 该账号无下限，覆盖全局）。 |
+| `accounts.<id或邮箱>` | — | 每账号覆盖：`enabled`（false = 永不作为自动切换候选；手动 `switch` 仍可）、`priority`、`min_five_hour_remaining`、`min_weekly_remaining`（显式 `null` = 该账号无下限，覆盖全局）。自动检测还会写入 `disabled_reason`（`degraded` / `capacity` / `flagged`）与 `disabled_at`，重新启用账号时清除。 |
 
 示例：
 

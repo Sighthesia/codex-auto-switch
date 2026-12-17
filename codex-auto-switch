@@ -65,6 +65,7 @@ CAPACITY_MARKERS = ("selected model is at capacity",
                     "policy-restricted capacity is unavailable")
 CAPACITY_PHRASES = CAPACITY_MARKERS + ("currently overloaded", "server_is_overloaded")
 FLAGGED_ACCOUNT_TTL_SEC = 6 * 3600  # keep a flagged account out of auto-picks for 6h
+FLAGGED_CLEAR_RETENTION_SEC = 24 * 3600  # keep explicit-clear tombstones so stale writers can't revive a flag
 SELECTIONS = ("lowest_five_hour", "lowest_weekly", "earliest_reset", "combined", "pool_order")
 RESUME_BACKENDS = ("auto", "herdr", "exec", "none")
 QUOTA_REFRESH_MODES = ("smart", "live")
@@ -449,6 +450,10 @@ def load_config():
                     entry[k] = None  # explicit off for this account (overrides global)
                 elif isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= 100:
                     entry[k] = v
+            if isinstance(acfg.get("disabled_reason"), str) and acfg["disabled_reason"].strip():
+                entry["disabled_reason"] = acfg["disabled_reason"].strip()
+            if isinstance(acfg.get("disabled_at"), (int, float)) and not isinstance(acfg.get("disabled_at"), bool):
+                entry["disabled_at"] = float(acfg["disabled_at"])
             cleaned[str(acct)] = entry
         cfg["accounts"] = cleaned
     else:
@@ -464,6 +469,9 @@ _STR = {
         "col_five_used": "5h用量", "col_seven_used": "7d用量", "col_updated": "上次更新",
         "st_usable": "可用", "st_pinned": "可用·置顶", "st_current": "当前·可用",
         "st_disabled": "已停用", "st_full": "额度不足",
+        "disabled_mark_degraded": "已停用·降智", "disabled_mark_capacity": "已停用·容量标记",
+        "disabled_mark_flagged": "已停用·已标记",
+        "mark_degraded": "降智", "mark_capacity": "容量标记", "mark_flagged": "已标记",
         "st_unavail": "不可用", "st_loading": "查询中…",
         "st_unavail_expired": "登录失效", "st_unavail_nodata": "无数据",
         "reason_five_full": "5h已满", "reason_seven_full": "周已满", "reason_both_full": "5h·周已满",
@@ -513,6 +521,7 @@ _STR = {
         "degrade_busy": "检测进行中，请稍候",
         "degrade_done": "降智检测完成：{summary}",
         "degrade_failed": "降智检测失败: {err}",
+        "degrade_auto_disabled": "已自动标注并停用",
         "degrade_panel_title": "降智检测结果详情",
         "degrade_panel_hint": "↑↓ j/k 滚动 · PgUp/PgDn 翻页 · Home/End · Esc 返回",
         "degrade_panel_empty": "（无内容）",
@@ -618,6 +627,9 @@ _STR = {
         "col_five_used": "5h used", "col_seven_used": "7d used", "col_updated": "Updated",
         "st_usable": "Available", "st_pinned": "Available·pinned", "st_current": "Current·available",
         "st_disabled": "Disabled", "st_full": "Below quota",
+        "disabled_mark_degraded": "Disabled·degraded", "disabled_mark_capacity": "Disabled·flagged",
+        "disabled_mark_flagged": "Disabled·marked",
+        "mark_degraded": "degraded", "mark_capacity": "flagged", "mark_flagged": "marked",
         "st_unavail": "Unavailable", "st_loading": "Loading…",
         "st_unavail_expired": "Login expired", "st_unavail_nodata": "No data",
         "reason_five_full": "5h full", "reason_seven_full": "Weekly full", "reason_both_full": "Both full",
@@ -667,6 +679,7 @@ _STR = {
         "degrade_busy": "A check is already running",
         "degrade_done": "Degrade check finished: {summary}",
         "degrade_failed": "Degrade check failed: {err}",
+        "degrade_auto_disabled": "auto-marked and disabled",
         "degrade_panel_title": "Degrade check result details",
         "degrade_panel_hint": "↑↓ j/k scroll · PgUp/PgDn page · Home/End · Esc back",
         "degrade_panel_empty": "(empty)",
@@ -882,7 +895,9 @@ def save_state(st):
                 st["switch_times"] = merged
             # Same-field union for flagged accounts: an older watcher copy or
             # a concurrent manual check may hold a stale in-memory state.
-            # Never let such a writer silently clear a capacity flag.
+            # Never let such a writer silently clear a capacity flag. Explicit
+            # clears leave a timestamped tombstone (flagged_cleared) so a stale
+            # writer's older flag loses to the user's re-enable.
             disk_flagged = disk.get("flagged_accounts")
             local_flagged = st.get("flagged_accounts")
             fmerged = {}
@@ -896,8 +911,29 @@ def save_state(st):
                         continue
                     if now_s - ts_f < FLAGGED_ACCOUNT_TTL_SEC:
                         fmerged[pid] = max(fmerged.get(pid, 0), ts_f)
+            disk_cleared = disk.get("flagged_cleared")
+            local_cleared = st.get("flagged_cleared")
+            cmerged = {}
+            for src in (disk_cleared, local_cleared):
+                if not isinstance(src, dict):
+                    continue
+                for pid, ts in src.items():
+                    try:
+                        ts_f = float(ts)
+                    except (TypeError, ValueError):
+                        continue
+                    if now_s - ts_f < FLAGGED_CLEAR_RETENTION_SEC:
+                        cmerged[pid] = max(cmerged.get(pid, 0), ts_f)
+            for pid, cts in list(cmerged.items()):
+                fts = fmerged.get(pid)
+                if fts is not None and cts >= fts:
+                    fmerged.pop(pid, None)
+                elif fts is not None and fts > cts:
+                    cmerged.pop(pid, None)
             if fmerged or disk_flagged or local_flagged:
                 st["flagged_accounts"] = fmerged
+            if cmerged or disk_cleared or local_cleared:
+                st["flagged_cleared"] = cmerged
         tmp = STATE_FILE.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(st, indent=1, ensure_ascii=False), encoding="utf-8")
         os.replace(tmp, STATE_FILE)
@@ -1350,6 +1386,184 @@ def _mark_flagged(st, pid, now=None):
     fa = _flagged_active(st, now)
     fa[pid] = now
     st["flagged_accounts"] = fa
+    cl = st.get("flagged_cleared")
+    if isinstance(cl, dict):
+        try:
+            if float(cl.get(pid, 0)) <= now:
+                cl.pop(pid, None)
+        except (TypeError, ValueError):
+            cl.pop(pid, None)
+
+
+def _clear_flagged_account(st, pid, now=None):
+    """Explicitly clear a flag (user re-enabled the account); a tombstone
+    prevents a stale watcher copy from re-adding its older flag on save."""
+    if not isinstance(st, dict) or not pid:
+        return
+    now = time.time() if now is None else now
+    fa = st.get("flagged_accounts")
+    if isinstance(fa, dict):
+        fa.pop(pid, None)
+    cl = st.get("flagged_cleared")
+    if not isinstance(cl, dict):
+        cl = {}
+    cl[pid] = now
+    st["flagged_cleared"] = cl
+
+
+def _canonical_flag_reason(reason):
+    r = str(reason or "").strip().lower()
+    if "capacity" in r or "overload" in r:
+        return "capacity"
+    if "degrad" in r or "check" in r or "manual" in r or "switch" in r:
+        return "degraded"
+    return "flagged"
+
+
+def _disabled_mark_kind(acfg):
+    """Short reason id for an auto/manually annotated disabled account."""
+    if not isinstance(acfg, dict) or acfg.get("enabled", True):
+        return None
+    r = str(acfg.get("disabled_reason") or "").strip().lower()
+    if not r:
+        return None
+    if r == "capacity":
+        return "capacity"
+    if r in ("degraded", "degrade", "degrade-check"):
+        return "degraded"
+    return "flagged"
+
+
+def _disabled_mark_key(acfg, short=False):
+    kind = _disabled_mark_kind(acfg)
+    if not kind:
+        return None
+    return ("mark_" if short else "disabled_mark_") + kind
+
+
+def _account_config_selectors(provider_id):
+    """Config keys that can target this provider (id, bound email, card name)."""
+    selectors = [str(provider_id)]
+    try:
+        name = ""
+        for pid, n in official_providers():
+            if pid == provider_id:
+                name = n or ""
+                break
+        email = account_email(provider_id, name)
+        for x in (email, name):
+            if x and str(x) not in selectors:
+                selectors.append(str(x))
+    except Exception:
+        pass
+    return selectors
+
+
+def _merged_account_cfg_from_raw(raw_accounts, selectors):
+    entry = {}
+    if not isinstance(raw_accounts, dict):
+        return entry
+    lower = {str(k).lower(): v for k, v in raw_accounts.items()}
+    for key in selectors:
+        hit = raw_accounts.get(key)
+        if not isinstance(hit, dict):
+            hit = lower.get(str(key).lower())
+        if isinstance(hit, dict):
+            entry.update(hit)
+    return entry
+
+
+def _patch_account_config(provider_id, patch, cfg=None, save=True):
+    """Apply a patch to every config-entry key matching the provider; None
+    values remove a field. Returns (changed, matched_keys)."""
+    raw = load_raw_config()
+    accounts = raw.get("accounts") if isinstance(raw.get("accounts"), dict) else {}
+    selectors = _account_config_selectors(provider_id)
+    sel_lower = {x.lower() for x in selectors}
+    matched = [k for k in list(accounts)
+               if k == provider_id or str(k).lower() in sel_lower]
+    if not matched:
+        matched = [str(provider_id)]
+    changed = False
+    for key in matched:
+        old = accounts.get(key) if isinstance(accounts.get(key), dict) else {}
+        entry = dict(old)
+        for pk, pv in patch.items():
+            if pv is None:
+                if pk in entry:
+                    entry.pop(pk, None)
+                    changed = True
+            elif entry.get(pk) != pv:
+                entry[pk] = pv
+                changed = True
+        accounts[key] = entry
+    raw["accounts"] = accounts
+    if save and changed:
+        save_raw_config(raw)
+    if isinstance(cfg, dict):
+        cacc = cfg.setdefault("accounts", {})
+        if not isinstance(cacc, dict):
+            cacc = {}
+            cfg["accounts"] = cacc
+        for key in matched:
+            ce = cacc.get(key) if isinstance(cacc.get(key), dict) else {}
+            ce = dict(ce)
+            for pk, pv in patch.items():
+                if pv is None:
+                    ce.pop(pk, None)
+                else:
+                    ce[pk] = pv
+            cacc[key] = ce
+    return changed, matched
+
+
+def _auto_disable_account(provider_id, reason, cfg=None):
+    """Detection outcome: annotate and disable the account in the pool
+    config so it stays out of auto-switch candidates until re-enabled."""
+    if not provider_id:
+        return False
+    canon = _canonical_flag_reason(reason)
+    raw = load_raw_config()
+    selectors = _account_config_selectors(provider_id)
+    current = _merged_account_cfg_from_raw(raw.get("accounts"), selectors)
+    already = (current.get("enabled", True) is False
+               and str(current.get("disabled_reason") or "") == canon)
+    if DRY_RUN:
+        log(f"DRY-RUN would auto-disable account=…{str(provider_id)[-8:]} reason={canon}")
+        _patch_account_config(provider_id, {"enabled": False, "disabled_reason": canon,
+                                            "disabled_at": time.time()}, cfg=cfg, save=False)
+        return False
+    if already:
+        _patch_account_config(provider_id, {"enabled": False, "disabled_reason": canon},
+                              cfg=cfg, save=False)
+        return False
+    changed, _keys = _patch_account_config(
+        provider_id, {"enabled": False, "disabled_reason": canon,
+                      "disabled_at": time.time()}, cfg=cfg, save=True)
+    _invalidate_quota_snapshot()
+    if changed:
+        log(f"EVENT account auto-disabled account=…{str(provider_id)[-8:]} reason={canon}")
+    return changed
+
+
+def _enable_account(provider_id):
+    """Re-enable an account and clear its detection annotation/flag state."""
+    save_account_cfg(provider_id, {"enabled": True, "disabled_reason": None,
+                                   "disabled_at": None})
+    st = load_state()
+    _clear_flagged_account(st, provider_id)
+    save_state(st)
+
+
+def _record_account_flag(provider_id, reason, cfg=None):
+    """Mark an account flagged in state and auto-disable/annotate it (used by
+    manual checks and other non-watcher detection paths)."""
+    if not provider_id:
+        return False
+    st = load_state()
+    _mark_flagged(st, provider_id)
+    save_state(st)
+    return _auto_disable_account(provider_id, reason, cfg=cfg)
 
 
 def _filter_flagged(cands, st):
@@ -3347,7 +3561,7 @@ def switch_and_resume(candidate, pane_ids, st, cfg, previous_email="", exec_sess
     st["switch_times"] = recent
     st["_last_current_account"] = candidate["id"]
     _invalidate_quota_snapshot()
-    _schedule_degrade_check(cfg)  # single-model degrade check on the new account
+    _schedule_degrade_check(cfg)  # degrade check on the new account (watcher applies flag in cycle)
     prompt_template = cfg.get("continue_prompt", "continue")
     backend = cfg.get("resume_backend", "auto")
     will_resume = (cfg.get("auto_continue", True)
@@ -3552,6 +3766,7 @@ def handle_flagged(st, affected, cfg, reason="capacity"):
     previous_email = account_email(cur_id, prev_name) if cur_id else ""
     _mark_flagged(st, cur_id)
     save_state(st)
+    _auto_disable_account(cur_id, reason, cfg=cfg)
     pane_ids, exec_sessions = _resume_dispatch(affected, cfg)
     log(f"EVENT flagged current account={previous_email or cur_id} reason={reason} "
         f"affected={affected} panes={pane_ids} exec_sessions={exec_sessions}")
@@ -3933,6 +4148,13 @@ def print_status(cfg, json_only=False, force=False):
                 v = qq.get(src_key)
                 qq[dst_key] = (max(0.0, 100.0 - float(v))
                                if isinstance(v, (int, float)) and not isinstance(v, bool) else None)
+            _acfg = account_cfg_for(q, cfg)
+            _mk = _disabled_mark_key(_acfg)
+            if _mk:
+                qq["disabled"] = True
+                qq["disabled_reason"] = _disabled_mark_kind(_acfg)
+                if isinstance(_acfg.get("disabled_at"), (int, float)):
+                    qq["disabled_at"] = _acfg.get("disabled_at")
             out_results.append(qq)
         print(json.dumps({"config": cfg, "results": out_results, "from_cache": from_cache,
                           "snapshot_saved_at": _SNAP_META.get("saved_at", 0),
@@ -3977,7 +4199,10 @@ def print_status(cfg, json_only=False, force=False):
             seven_rem = _rem_pct(q.get("seven"))
             five = f"{bar(five_rem)} {five_rem:.0f}%" if five_rem is not None else "-"
             seven = f"{bar(seven_rem)} {seven_rem:.0f}%" if seven_rem is not None else "-"
-            if q.get("snap_state"):
+            _mk = _disabled_mark_key(acfg) if disabled else None
+            if _mk:
+                state = s(_mk, cfg)
+            elif q.get("snap_state"):
                 state = s(q["snap_state"], cfg)
             elif disabled:
                 state = s("st_disabled", cfg)
@@ -4001,7 +4226,13 @@ def print_status(cfg, json_only=False, force=False):
                 state,
             ]))
         else:
-            state = s(q["snap_state"], cfg) if q.get("snap_state") else _unavail_label(q, cfg)
+            _mk = _disabled_mark_key(acfg) if disabled else None
+            if _mk:
+                state = s(_mk, cfg)
+            elif q.get("snap_state"):
+                state = s(q["snap_state"], cfg)
+            else:
+                state = _unavail_label(q, cfg)
             print(" ".join([
                 pad_disp(mark, 3),
                 email_col,
@@ -4061,13 +4292,8 @@ def resolve_account(selector):
     return None
 
 def save_account_cfg(provider_id, patch):
-    raw = load_raw_config()
-    accounts = raw.get("accounts") if isinstance(raw.get("accounts"), dict) else {}
-    entry = accounts.get(provider_id) if isinstance(accounts.get(provider_id), dict) else {}
-    entry.update(patch)
-    accounts[provider_id] = entry
-    raw["accounts"] = accounts
-    save_raw_config(raw)
+    _patch_account_config(provider_id, patch, save=True)
+    _invalidate_quota_snapshot()
 
 def cmd_pool(args):
     cfg = load_config()
@@ -4083,6 +4309,13 @@ def cmd_pool(args):
                 marks.append("当前")
             if cfg.get("pinned_account") and matches_selector(q, cfg.get("pinned_account")):
                 marks.append("置顶")
+            _mk = _disabled_mark_key(acfg, short=True)
+            if _mk:
+                _mlbl = s(_mk, cfg)
+                _ts = acfg.get("disabled_at")
+                if isinstance(_ts, (int, float)) and not isinstance(_ts, bool):
+                    _mlbl += "@" + time.strftime("%m-%d %H:%M", time.localtime(float(_ts)))
+                marks.append(_mlbl)
             print(f"{'▶' if pid == cur else ' ':3} {email:38} "
                   f"{'是' if acfg.get('enabled', True) else '否':6} "
                   f"{acfg.get('priority', 0):8} "
@@ -4097,8 +4330,8 @@ def cmd_pool(args):
             return 2
         pid, name = resolved
         if cmd == "enable":
-            save_account_cfg(pid, {"enabled": True})
-            print(f"已启用自动切换候选: {account_email(pid, name)}")
+            _enable_account(pid)
+            print(f"已启用自动切换候选（并清除标记）: {account_email(pid, name)}")
         elif cmd == "disable":
             save_account_cfg(pid, {"enabled": False})
             print(f"已停用（不再作为自动切换候选）: {account_email(pid, name)}")
@@ -4585,16 +4818,28 @@ def format_check_evidence_lines(ev, lang="zh"):
 
 
 def cmd_check(args):
-    """Manual degrade check: delegate to the standalone detector script."""
+    """Manual degrade check: delegate to the standalone detector script.
+    A degraded verdict also annotates and auto-disables the checked account."""
     script = _degrade_script_path()
     if script is None:
         print("未找到降智检测脚本 codex-auto-switch-degrade（请运行 install.sh 或设置 "
               "CODEX_AUTO_SWITCH_DEGRADE）", file=sys.stderr)
         return 2
+    checked_pid = current_provider_id()
+    source_pi = any(a == "--source=pi" or (a == "--source" and i + 1 < len(args)
+                                           and args[i + 1] == "pi")
+                    for i, a in enumerate(args))
     try:
         r = subprocess.run([sys.executable, str(script)] + list(args))
     except KeyboardInterrupt:
         return 130
+    if r.returncode == 1 and checked_pid and not source_pi and not DRY_RUN:
+        try:
+            _record_account_flag(checked_pid, "degraded", cfg=load_config())
+            _em = account_email(checked_pid, "")
+            print(f"已标注并自动停用（降智）: {_em}", file=sys.stderr)
+        except Exception as e:
+            print(f"自动标注/停用失败: {e}", file=sys.stderr)
     return r.returncode
 
 
@@ -4604,9 +4849,11 @@ _CHECK_STATE = {"running": False}
 _FLAGGED_SIGNAL = {}
 
 
-def _auto_degrade_check(cfg, trigger="after-switch"):
+def _auto_degrade_check(cfg, trigger="after-switch", apply_direct=False):
     """After-switch check via the standalone script: notify + evidence; a
-    degraded verdict is handed to the watcher cycle to flag and switch away."""
+    degraded verdict is handed to the watcher cycle to flag and switch away
+    (or applied directly when no watcher cycle owns this process, e.g. TUI /
+    manual CLI switch)."""
     acct_before = current_provider_id()
     level = cfg.get("degrade_check_level", "full")
     kind = level if level in DEGRADE_LEVELS else "full"
@@ -4632,17 +4879,27 @@ def _auto_degrade_check(cfg, trigger="after-switch"):
         notify(f"Codex 切号后降智检测：{verdict_txt}", body,
                "critical" if v == "degraded" else "normal", category="degrade")
     if v == "degraded":
-        try:
-            _FLAGGED_SIGNAL["pending"] = {
-                "account": acct_before, "ts": time.time(),
-                "reasons": (ev.get("reasons") or [])[:2],
-            }
-        except Exception:
-            pass
+        _reasons = ev.get("reasons") or []
+        _flag_reason = "capacity" if any(
+            ("capacity" in str(r).lower() or "overload" in str(r).lower())
+            for r in _reasons) else "degraded"
+        if apply_direct:
+            try:
+                _record_account_flag(acct_before, _flag_reason, cfg=load_config())
+            except Exception as e:
+                log(f"WARN degrade-check auto-disable: {type(e).__name__}: {e}")
+        else:
+            try:
+                _FLAGGED_SIGNAL["pending"] = {
+                    "account": acct_before, "ts": time.time(),
+                    "reasons": _reasons[:2], "reason": _flag_reason,
+                }
+            except Exception:
+                pass
     return ev
 
 
-def _schedule_degrade_check(cfg):
+def _schedule_degrade_check(cfg, apply_direct=False):
     """Background single-flight auto check (watcher/TUI); never blocks switch."""
     if DRY_RUN or not cfg.get("degrade_check_on_switch", True):
         return
@@ -4653,7 +4910,7 @@ def _schedule_degrade_check(cfg):
 
     def worker():
         try:
-            _auto_degrade_check(load_config())
+            _auto_degrade_check(load_config(), apply_direct=apply_direct)
         except Exception as e:
             log(f"WARN degrade-check(auto): {type(e).__name__}: {e}")
         finally:
@@ -4667,7 +4924,7 @@ def _run_degrade_check_sync(cfg):
     if DRY_RUN or not cfg.get("degrade_check_on_switch", True):
         return
     try:
-        _auto_degrade_check(cfg, trigger="manual-switch")
+        _auto_degrade_check(cfg, trigger="manual-switch", apply_direct=True)
     except _CheckUnavailable as e:
         print(f"切号后降智检测跳过: {e}")
     except Exception as e:
@@ -5284,6 +5541,8 @@ def _degrade_check_worker(holder, target_pid=None, target_email=None):
     holder["started_at"] = time.time()
     holder["stage"] = ""
     holder["switched_to"] = None
+    holder["flagged"] = False
+    checked_pid = target_pid or current_provider_id()
     _CHECK_STATE["running"] = True
     try:
         if target_pid and target_pid != current_provider_id():
@@ -5309,7 +5568,16 @@ def _degrade_check_worker(holder, target_pid=None, target_email=None):
             ev = json.loads(out_path.read_text(encoding="utf-8"))
             label = VERDICT_LABELS.get(ev.get("verdict"), ev.get("verdict"))
             who = ev.get("account_email") or f"…{ev.get('account_suffix')}"
-            holder["result"] = ("ok", f"{label} · {who} · {out_path.name}")
+            detail = f"{label} · {who} · {out_path.name}"
+            if ev.get("verdict") == "degraded" and checked_pid and not DRY_RUN:
+                try:
+                    cfg_now = load_config()
+                    _record_account_flag(checked_pid, "degraded", cfg=cfg_now)
+                    holder["flagged"] = checked_pid
+                    detail += " · " + s("degrade_auto_disabled", cfg_now)
+                except Exception as e:
+                    log(f"WARN degrade-check auto-disable: {type(e).__name__}: {e}")
+            holder["result"] = ("ok", detail)
             holder["path"] = str(out_path)
         else:
             out = holder.get("lines") or []
@@ -5345,7 +5613,7 @@ def _tui_switch_worker(holder, provider_id, email):
         if cfg.get("restart_daemon", True):
             holder["stage"] = s("stage_restart_daemon", cfg)
             restart_daemon_verified()
-        _schedule_degrade_check(cfg)
+        _schedule_degrade_check(cfg, apply_direct=True)
         holder["result"] = ("ok", email or provider_id)
     except Exception as e:  # noqa: BLE001
         holder["result"] = ("err", f"{type(e).__name__}: {e}"[:160])
@@ -5504,6 +5772,8 @@ class _TuiTheme:
             return self.ok
         if state_key == "st_disabled":
             return self.muted
+        if state_key == "st_disabled_mark":
+            return self.warn
         if state_key == "st_loading":
             return self.warn
         return self.err
@@ -6109,15 +6379,21 @@ def run_tui():
                 return "", "", theme.warn
             if q.get("_loading"):
                 return "st_loading", s("st_loading", cfg_now), theme.warn
-            _sk = q.get("snap_state")
-            if _sk:
-                return _sk, s(_sk, cfg_now), theme.state_attr(_sk)
             acfg = account_cfg_for(q, cfg_now)
             if not q.get("ok"):
+                _sk = q.get("snap_state")
+                if _sk and _sk != "st_disabled":
+                    return _sk, s(_sk, cfg_now), theme.state_attr(_sk)
                 _uk = _unavail_key(q)
                 return _uk, s(_uk, cfg_now), theme.state_attr(_uk)
             if not acfg.get("enabled", True):
+                _mk = _disabled_mark_key(acfg)
+                if _mk:
+                    return "st_disabled_mark", s(_mk, cfg_now), theme.state_attr("st_disabled_mark")
                 return "st_disabled", s("st_disabled", cfg_now), theme.state_attr("st_disabled")
+            _sk = q.get("snap_state")
+            if _sk:
+                return _sk, s(_sk, cfg_now), theme.state_attr(_sk)
             if q["id"] == cur and usable(q, cfg_now):
                 return "st_current", s("st_current", cfg_now), theme.state_attr("st_current")
             if q["id"] in cand_ids:
@@ -6138,6 +6414,8 @@ def run_tui():
                 return "●", theme.ok
             if state_key == "st_disabled":
                 return "○", theme.muted
+            if state_key == "st_disabled_mark":
+                return "○", theme.warn
             return "✕", theme.err
 
         def _context_keys(focused_row, cfg_now):
@@ -6276,7 +6554,7 @@ def run_tui():
                     email_disp = trunc_disp(email, max(10, left_w - 5))
                     email_attr = (theme.sel_pill if is_sel
                                   else (theme.primary if state_key == "st_current"
-                                        else (theme.muted if state_key == "st_disabled" else theme.text)))
+                                        else (theme.muted if state_key in ("st_disabled", "st_disabled_mark") else theme.text)))
                     left1 = [rail, (glyph, gattr), (" ", theme.text), (email_disp, email_attr)]
                     left2 = [rail, ("  " + trunc_disp(sub2, max(10, left_w - 4)), theme.muted)]
                     left3 = [rail]
@@ -6534,6 +6812,7 @@ def run_tui():
             degrade_worker["path"] = None
             degrade_worker["stage"] = ""
             degrade_worker["switched_to"] = None
+            degrade_worker["flagged"] = False
             degrade_worker["started_at"] = time.time()
             t = threading.Thread(target=_degrade_check_worker,
                                  args=(degrade_worker, target_pid, target_email), daemon=True)
@@ -6900,9 +7179,10 @@ def run_tui():
                 degrade_worker["thread"] = None
                 status, detail = degrade_worker["result"] or ("err", "")
                 cfg_now = load_config()
-                if degrade_worker.get("switched_to"):
+                if degrade_worker.get("switched_to") or degrade_worker.get("flagged"):
                     _sync_local_view()
                     degrade_worker["switched_to"] = None
+                    degrade_worker["flagged"] = False
                 if status == "ok":
                     message = s("degrade_done", cfg_now).format(summary=detail)
                     _pth = degrade_worker.get("path")
@@ -7535,7 +7815,10 @@ def run_tui():
                     else:
                         pending_del = q
                 elif ch in (32, ord("e")):  # space / e: toggle enabled
-                    save_account_cfg(q["id"], {"enabled": not acfg.get("enabled", True)})
+                    if acfg.get("enabled", True):
+                        save_account_cfg(q["id"], {"enabled": False})
+                    else:
+                        _enable_account(q["id"])
                     _sync_local_view()
                     message = s("disabled_done" if acfg.get("enabled", True) else "enabled_done", cfg).format(
                         email=account_email(q['id'], q.get('name','')))
@@ -7789,12 +8072,14 @@ def cycle(st, cfg, from_start=False):
     _sig = _FLAGGED_SIGNAL.pop("pending", None)
     if isinstance(_sig, dict) and _sig.get("account"):
         _sig_acct = _sig.get("account")
+        _sig_reason = _sig.get("reason") or "degrade-check"
         _mark_flagged(st, _sig_acct)
         save_state(st)
+        _auto_disable_account(_sig_acct, _sig_reason, cfg=cfg)
         if _sig_acct == current_provider_id():
             log(f"EVENT degrade-check flagged current account={str(_sig_acct)[:8]} "
                 f"reasons={_sig.get('reasons')}")
-            handle_flagged(st, {}, cfg, reason="degrade-check")
+            handle_flagged(st, {}, cfg, reason=_sig_reason)
             save_state(st)
     hit_sessions, cap_sessions = scan_rollouts(
         st, [p["session"] for p in registered], from_start=from_start)

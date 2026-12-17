@@ -64,7 +64,9 @@ bunx --bun lmfpd@latest --input /tmp/opencode/dubias-input-<model>.json -m <mode
 persistent 无法使用即直接判降智。被标记账号会在其中一个或两个强度上返回
 `server_is_overloaded` / `Selected model is at capacity`，同样直接判降智——高思考
 强度探针可捕获 `disabled` 恢复时的瞬时标记。其他过载/网络异常仅记无法确认，
-不计入判定。
+不计入判定。检测判降智（或判为被标记）时，主工具会将该账号标注并自动停用
+（配置 `enabled:false` + `disabled_reason`/`disabled_at`，界面显示「已停用·降智」
+等），直到手动重新启用。
 
 ## 结论写法
 

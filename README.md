@@ -54,8 +54,13 @@ supporting feature so you can see why a switch happened (and to whom).
   capacity" (Codex's wording for `server_is_overloaded`) means the account has
   been flagged: the detector marks it degraded, and the watcher
   detects that error in rollouts/panes (or a degraded after-switch check),
-  records the account as flagged for 6 h, switches to the best unflagged
-  usable account and resumes the affected sessions. Run the full
+  records the account as flagged for 6 h, annotates and auto-disables it in
+  the pool config (`enabled:false` with `disabled_reason`/`disabled_at`,
+  displayed as e.g. `Disabled·degraded` / `已停用·降智` in status, TUI and
+  pool), switches to the best unflagged usable account and resumes the
+  affected sessions. Manual `check` / TUI checks apply the same annotation
+  and auto-disable on a degraded verdict; re-enabling the account (`pool
+  enable` or TUI Space) clears the annotation. Run the full
   check or a single layer manually; every probe is serial. After each
   successful switch the configured plan (`auto` = newest astra/sol flagship,
   `manual` = ticked models) is auto-checked against the luna control (full
@@ -359,7 +364,7 @@ prefix), account email, or provider name.
 | `relogin_manual_timeout` | `600` | Seconds to wait for manual SMS/email/CAPTCHA verification during `--add` (TUI: Manual verify wait). |
 | `relogin_email_profile` | `null` | Moltskin mail-profile id/name for email-OTP autofill (TUI: Email OTP profile). |
 | `relogin_no_restart_gui` | `false` | Refuse to temporarily restart a running CC Switch GUI when writing (fails instead). |
-| `accounts.<id-or-email>` | — | Per-account overrides: `enabled` (false = never an auto-switch candidate; manual `switch` still allowed), `priority`, `min_five_hour_remaining`, `min_weekly_remaining` (explicit `null` = no floor for that account, overriding the global). |
+| `accounts.<id-or-email>` | — | Per-account overrides: `enabled` (false = never an auto-switch candidate; manual `switch` still allowed), `priority`, `min_five_hour_remaining`, `min_weekly_remaining` (explicit `null` = no floor for that account, overriding the global). Auto-detection also writes `disabled_reason` (`degraded` / `capacity` / `flagged`) and `disabled_at`; both are cleared when the account is re-enabled. |
 
 Example:
 

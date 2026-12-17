@@ -114,4 +114,9 @@ codex-auto-switch-degrade --plan --level full --trigger tui-manual --json
       （6h TTL，`FLAGGED_ACCOUNT_TTL_SEC`），候选选择（smart 账本与 live 扫描、
       异常切号/等待恢复/periodic）跳过已标记账号，`handle_flagged` 切到最佳未标记
       可用账号并续跑受影响会话（pane/exec 续跑门禁同时接受限额与 capacity 错误）；
-      无可用账号只通知并节流；`auto_switch_on_capacity=false` 时只记录不切号。
+      无可用账号只通知并节流；`auto_switch_on_capacity=false` 时仍标注并自动停用
+      （`accounts.<id>.enabled=false` + `disabled_reason`/`disabled_at`），但不切号。
+      检测命中时账户在 status/TUI/pool 中显示标注（如「已停用·降智」
+      「已停用·容量标记」）；手动 check/TUI 检测判降智同样标注并自动停用；手动
+      重新启用（`pool enable` / TUI 空格）清除标注与标记（`flagged_cleared` 墓碑
+      防止旧看门狗写回）。

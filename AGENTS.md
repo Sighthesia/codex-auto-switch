@@ -37,10 +37,16 @@ usage limit, restart the Codex app-server daemon, and resume Herdr panes.
   the detector marks it degraded, and the watcher reacts to capacity events
   in rollout `task_complete` errors / pane markers / a degraded after-switch
   check (`_FLAGGED_SIGNAL`) by flagging the account in state
-  (`flagged_accounts`, 6h TTL via `FLAGGED_ACCOUNT_TTL_SEC`), excluding it
-  from candidate selection, switching to the best unflagged account and
-  resuming affected sessions (`handle_flagged`); resume gates accept both
-  usage-limit and capacity/flag completion errors (`_error_is_resumable`).
+  (`flagged_accounts`, 6h TTL via `FLAGGED_ACCOUNT_TTL_SEC`), annotating and
+  auto-disabling it in config (`enabled:false`, `disabled_reason`
+  `degraded`/`capacity`, `disabled_at`; shown as e.g. "已停用·降智" in
+  status/TUI/pool), excluding it from candidate selection, switching to the
+  best unflagged account and resuming affected sessions (`handle_flagged`);
+  resume gates accept both usage-limit and capacity/flag completion errors
+  (`_error_is_resumable`). Manual checks (TUI/CLI) apply the same annotation
+  + auto-disable on a degraded verdict. Manual re-enable (`pool enable` / TUI
+  Space) clears the annotation and leaves an explicit clear tombstone
+  (`flagged_cleared`) so a stale writer cannot revive it.
   `save_state` unions on-disk `flagged_accounts` with the in-memory copy so a
   stale watcher process cannot clear a fresh flag. Stdlib-only, CLI +
   `--json`/`--plan`/`--describe`. The main script only
