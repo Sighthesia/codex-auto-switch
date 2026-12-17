@@ -2644,9 +2644,16 @@ def handle_exhausted(st, affected, cfg):
     # more; without this the gap looks like switch/resume died. Skipped
     # on waiting rechecks: the exhausted notice already told the user we
     # are waiting for quota, so re-announcing "switching" every poll is noise.
-    if not st.get("waiting") and time.time() - st.get("last_switch_progress_warn", 0) > 300:
+    # Also skipped when the scan cache is fresh (result is immediate, so
+    # the outcome notice alone suffices). The follow-up outcome notice
+    # always names the chosen account, or explains that none is usable.
+    _cache_fresh = (_SCAN_CACHE.get("raw") is not None
+                    and time.time() - _SCAN_CACHE.get("ts", 0)
+                    < (cfg.get("quota_rescan_min_sec", 60) or 0))
+    if (not st.get("waiting") and not _cache_fresh
+            and time.time() - st.get("last_switch_progress_warn", 0) > 300):
         if notify("Codex 额度耗尽，正在切号续跑",
-                  "已检测到当前账号额度耗尽，正在查找可用账号并准备切号续跑，请稍候。",
+                  f"已检测到当前账号额度耗尽，正在为 {len(affected or {})} 个会话查找可用账号（约需30秒）。选定后会通知切到的账号；没有可用账号也会说明最早恢复时间，请稍候。",
                   "normal"):
             st["last_switch_progress_warn"] = time.time()
     results, cands = scan_candidates(cfg, fresh=False)
