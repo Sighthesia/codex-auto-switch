@@ -383,11 +383,17 @@ _STR = {
         "relogin_failed": "重登录失败: {err}",
         "relogin_missing": "未找到重登录脚本 codex-auto-switch-relogin",
         "row_degrade_check": "降智检测",
-        "degrade_hint": "按 Enter 全量检测当前账号（串行，数分钟）",
+        "degrade_hint": "Enter 或 d 检测当前账号（旗舰+luna 对照）并看结果",
+        "row_degrade_result": "检测结果",
+        "degrade_result_hint": "Enter 或 v 查看最近一次详情",
+        "degrade_result_none": "暂无检测结果",
         "degrade_running": "正在降智检测…",
         "degrade_busy": "检测进行中，请稍候",
         "degrade_done": "降智检测完成：{summary}",
         "degrade_failed": "降智检测失败: {err}",
+        "degrade_panel_title": "降智检测结果详情",
+        "degrade_panel_hint": "↑↓ j/k 滚动 · PgUp/PgDn 翻页 · Home/End · Esc 返回",
+        "degrade_panel_empty": "（无内容）",
         "row_add_account": "新增账号",
         "add_hint": "按 Enter 粘贴凭据",
         "add_prompt": "新增账号（邮箱---密码---2FA密钥）: ",
@@ -415,7 +421,7 @@ _STR = {
         "executing": "执行中：切换到 {email} …",
         "switched": "已切换到 {email}", "switch_failed": "切换失败 rc={rc}",
         "switch_cancelled": "已取消切换",
-        "footer_help": "↑↓ 选择 · PgUp/PgDn 翻页 · 空格 开关/启用 · Enter 编辑/切换 · p 置顶 · x 删除账号 · ←→ 调节 · S 会话 · r 查询选中 · R 全部查询 · q 退出",
+        "footer_help": "↑↓ 选择 · PgUp/PgDn 翻页 · 空格 开关/启用 · Enter 编辑/切换 · p 置顶 · x 删除账号 · ←→ 调节 · S 会话 · d 降智检测 · v 检测结果 · r 查询选中 · R 全部查询 · q 退出",
         "saved": "{label} 已保存", "edit_cancelled": "已取消编辑", "updated": "{label} 已更新",
         "enabled_done": "{email} 已启用", "disabled_done": "{email} 已停用",
         "pin_updated": "置顶已更新",
@@ -487,11 +493,17 @@ _STR = {
         "relogin_failed": "Re-login failed: {err}",
         "relogin_missing": "Re-login helper codex-auto-switch-relogin not found",
         "row_degrade_check": "Degrade check",
-        "degrade_hint": "Press Enter for a full check of the current account (serial, minutes)",
+        "degrade_hint": "Enter or d: check current account (flagship + luna) + results",
+        "row_degrade_result": "Check results",
+        "degrade_result_hint": "Enter or v: latest result details",
+        "degrade_result_none": "No check result yet",
         "degrade_running": "Running degrade check…",
         "degrade_busy": "A check is already running",
         "degrade_done": "Degrade check finished: {summary}",
         "degrade_failed": "Degrade check failed: {err}",
+        "degrade_panel_title": "Degrade check result details",
+        "degrade_panel_hint": "↑↓ j/k scroll · PgUp/PgDn page · Home/End · Esc back",
+        "degrade_panel_empty": "(empty)",
         "row_add_account": "Add account",
         "add_hint": "Enter credential",
         "add_prompt": "Add account (email---password---2FA): ",
@@ -519,7 +531,7 @@ _STR = {
         "executing": "Switching to {email}…",
         "switched": "Switched to {email}", "switch_failed": "Switch failed rc={rc}",
         "switch_cancelled": "Switch cancelled",
-        "footer_help": "↑↓ select · PgUp/PgDn page · Space toggle · Enter edit/switch · p pin · x delete account · ←→ adjust · S sessions · r query selected · R query all · q quit",
+        "footer_help": "↑↓ select · PgUp/PgDn page · Space toggle · Enter edit/switch · p pin · x delete account · ←→ adjust · S sessions · d degrade check · v check result · r query selected · R query all · q quit",
         "saved": "{label} saved", "edit_cancelled": "Edit cancelled", "updated": "{label} updated",
         "enabled_done": "{email} enabled", "disabled_done": "{email} disabled",
         "pin_updated": "Pin updated",
@@ -3885,6 +3897,132 @@ def run_degrade_check(kind="full", models=None, source="codex", runs=2, count=25
 
 VERDICT_LABELS = {"healthy": "正常", "degraded": "判降智", "suspicious": "可疑（证据不足）",
                   "inconclusive": "证据不足", "error": "检测失败"}
+VERDICT_LABELS_EN = {"healthy": "healthy", "degraded": "degraded", "suspicious": "suspicious",
+                     "inconclusive": "inconclusive", "error": "check failed"}
+_QUESTION_LABELS = {
+    "arith_347x289": ("347×289", "347×289"),
+    "tank": ("水箱 120L（7进3出）", "tank 120L (7 in, 3 out)"),
+    "logic": ("三人说谎逻辑题", "three-person lying logic"),
+    "arith_expr": ("((17+25)×13)−48", "((17+25)×13)−48"),
+    "ten_words": ("恰好十个词", "exactly ten words"),
+    "bat_ball": ("球拍与球 1.10", "bat and ball 1.10"),
+}
+
+
+def latest_check_evidence():
+    """Most recent saved check evidence (dict, path) or (None, None)."""
+    try:
+        files = sorted(CHECKS_DIR.glob("check-*.json"),
+                       key=lambda p: p.stat().st_mtime, reverse=True)
+    except OSError:
+        files = []
+    for p in files:
+        try:
+            ev = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(ev, dict) and "layers" in ev:
+                return ev, p
+        except Exception:
+            continue
+    return None, None
+
+
+def _fmt_num(v, nd=2):
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        return f"{v:.{nd}f}"
+    return "—" if v is None else str(v)
+
+
+def format_check_evidence_lines(ev, lang="zh"):
+    """Render a check evidence dict as scrollable detail lines for the TUI panel."""
+    zh = lang != "en"
+    def t(a, b):
+        return a if zh else b
+    L = []
+    v = ev.get("verdict")
+    label = (VERDICT_LABELS if zh else VERDICT_LABELS_EN).get(v, v)
+    ts = str(ev.get("ts") or "")
+    if len(ts) == 15 and "-" in ts:
+        ts = f"{ts[:4]}-{ts[4:6]}-{ts[6:8]} {ts[9:11]}:{ts[11:13]}:{ts[13:15]}"
+    L.append(f"{t('结论', 'Verdict')}: {label}")
+    who = ev.get("account_email") or t("(未映射到 CC Switch 账号)", "(unmapped)")
+    L.append(f"{t('时间', 'Time')}: {ts} · {t('触发', 'trigger')}={ev.get('trigger')} · "
+             f"{t('层级', 'kind')}={ev.get('kind')} · source={ev.get('source')}")
+    L.append(f"{t('账号', 'Account')}: {who} (…{ev.get('account_suffix')})"
+             + (f" · {t('自动模型', 'auto model')}={ev['auto_model']}" if ev.get("auto_model") else ""))
+    reasons = ev.get("reasons") or []
+    if reasons:
+        L.append(t("原因:", "Reasons:"))
+        L += [f"  - {r}" for r in reasons]
+    layers = ev.get("layers") or {}
+    lat = layers.get("latency")
+    if lat:
+        rows = lat.get("rows") or []
+        L.append("")
+        L.append(f"── {t('连接层', 'Connectivity')} ({len(rows)} {t('模型', 'models')}) ──")
+        for r in rows:
+            line = (f"  {r.get('model_req'):16s} status={r.get('status')} "
+                    f"ttft={r.get('ttft_ms')}ms total={r.get('ms')}ms "
+                    f"resp={r.get('model_resp') or '-'}")
+            if _is_overloaded(r):
+                line += "  [OVERLOADED]"
+            err = r.get("error_body") or r.get("error") or ""
+            if err and r.get("status") != 200:
+                line += f"  err={str(err)[:120]}"
+            L.append(line)
+    fp = layers.get("fingerprint")
+    if fp:
+        entries = fp.get("entries") or {}
+        L.append("")
+        L.append(f"── {t('指纹层', 'Fingerprint')} ({fp.get('runs')} {t('样本/模型', 'samples/model')}, "
+                 f"{fp.get('count')} {t('整数', 'ints')}, {t('对照', 'control')}={fp.get('luna_control')}) ──")
+        for m, e in entries.items():
+            a = e.get("analysis")
+            L.append(f"  {m}")
+            if a:
+                prob = a.get("probability")
+                L.append(f"    prediction={a.get('prediction')}  decision={a.get('decision')}  "
+                         f"probability={_fmt_num(prob, 3)}")
+                top3 = "  ".join(f"{i + 1}) {x.get('model')} {_fmt_num(x.get('score'))}"
+                                 for i, x in enumerate(a.get("top3") or []))
+                if top3:
+                    L.append(f"    top3: {top3}")
+                cl = a.get("claimed") or {}
+                lu = a.get("luna") or {}
+                L.append(f"    {t('声称位置', 'claimed')}: rank={cl.get('rank')} score={_fmt_num(cl.get('score'))}"
+                         f" · luna: rank={lu.get('rank')} score={_fmt_num(lu.get('score'))}")
+            else:
+                L.append(f"    {t('无官方判定', 'no official verdict')}: {e.get('analysis_error')}")
+            for sm in e.get("samples") or []:
+                sline = (f"    run{sm.get('run')}: status={sm.get('status')} n={sm.get('n')} "
+                         f"mean={sm.get('mean')} adj_diff={sm.get('adj_diff')} ms={sm.get('ms')}")
+                if sm.get("error"):
+                    sline += f" err={str(sm['error'])[:80]}"
+                L.append(sline)
+            if e.get("input_file"):
+                L.append(f"    input: {Path(e['input_file']).name}")
+    cap = layers.get("capability")
+    if cap:
+        L.append("")
+        L.append(f"── {t('能力层', 'Capability')} ({t('对照', 'control')}={cap.get('luna')}) ──")
+        for m, e in (cap.get("per_model") or {}).items():
+            L.append(f"  {m}: {e.get('score')}/6")
+            qs = e.get("questions") or {}
+            for qid, _prompt, _kind, _param in CAPABILITY_QUESTIONS:
+                qv = qs.get(qid)
+                if not qv:
+                    continue
+                lab = _QUESTION_LABELS.get(qid, (qid, qid))[0 if zh else 1]
+                mark = "✓" if qv.get("pass") else "✗"
+                line = f"    {mark} {lab}"
+                if not qv.get("pass") and qv.get("answer"):
+                    ans = re.sub(r"\s+", " ", str(qv["answer"])).strip()[:80]
+                    line += f"  ({t('答', 'ans')}: {ans!r})"
+                L.append(line)
+    L.append("")
+    L.append(t("边界: 单次快照, 测不出间歇性/概率性替换; 指纹样本 <3 为 partial 判定, 无置信分。",
+               "Boundary: single snapshot; intermittent/probabilistic substitution is not detectable; "
+               "<3 fingerprint samples = partial verdict, no confidence score."))
+    return L
 
 
 def _print_check_report(ev, path):
@@ -4479,13 +4617,21 @@ def _degrade_check_worker(holder):
     _CHECK_STATE["running"] = True
     try:
         cfg = load_config()
+        # Focused set: newest flagship (or configured model) + luna control,
+        # all three layers. Far cheaper than checking every catalog model.
+        catalog = _check_models()
+        flagship = cfg.get("degrade_check_model") or _pick_flagship(catalog)
+        if not flagship:
+            raise _CheckUnavailable("无法确定检测模型，请配置 degrade_check_model")
+        models = _dedup([flagship, _pick_luna(catalog)])
         ev, path = run_degrade_check(
-            "full", None, "codex", int(cfg.get("degrade_check_runs", 2)), 250,
+            "full", models, "codex", int(cfg.get("degrade_check_runs", 2)), 250,
             False, cfg=cfg, trigger="tui-manual",
             progress=lambda msg: holder.__setitem__("stage", msg))
         label = VERDICT_LABELS.get(ev["verdict"], ev["verdict"])
         who = ev.get("account_email") or f"…{ev['account_suffix']}"
         holder["result"] = ("ok", f"{label} · {who} · {Path(path).name if path else ''}")
+        holder["path"] = str(path) if path else None
     except _CheckUnavailable as e:
         holder["result"] = ("err", str(e)[:160])
     except Exception as e:  # noqa: BLE001
@@ -4705,6 +4851,9 @@ def run_tui():
         sess_rows = []
         sess_sel = 0
         sess_start = 0
+        result_overlay = False
+        result_lines = []
+        result_scroll = 0
         sys_state = {"autostart": autostart_state(), "active": service_active(), "check": None}
         update_worker = {"thread": None, "result": None}
         relogin_worker = {"thread": None, "result": None}
@@ -4749,6 +4898,8 @@ def run_tui():
             rows.append({"kind": "action", "key": "degrade_check", "label": s("row_degrade_check", cfg),
                          "value": s("degrade_running", cfg) if degrade_worker["thread"] is not None
                          else s("degrade_hint", cfg)})
+            rows.append({"kind": "action", "key": "degrade_result", "label": s("row_degrade_result", cfg),
+                         "value": s("degrade_result_hint", cfg)})
             rows.append({"kind": "section", "key": "sec_info"})
             rows.append({"kind": "info", "key": "version", "label": s("row_version", cfg), "value": f"v{VERSION}"})
             rows.append({"kind": "autostart", "label": s("row_autostart", cfg),
@@ -5029,6 +5180,51 @@ def run_tui():
             i = max(0, min(len(vals) - 1, i + step))
             return vals[i]
 
+        def open_result_panel(ev=None):
+            nonlocal result_overlay, result_lines, result_scroll, message
+            if ev is None:
+                ev, _p = latest_check_evidence()
+            if not ev:
+                message = s("degrade_result_none", load_config())
+                return
+            result_lines = format_check_evidence_lines(ev, ui_lang(load_config()))
+            result_scroll = 0
+            result_overlay = True
+
+        def start_degrade_check():
+            nonlocal message
+            cfg_now = load_config()
+            if degrade_worker["thread"] is not None or _CHECK_STATE["running"]:
+                message = s("degrade_busy", cfg_now)
+                return
+            degrade_worker["result"] = None
+            degrade_worker["path"] = None
+            degrade_worker["stage"] = ""
+            degrade_worker["started_at"] = time.time()
+            t = threading.Thread(target=_degrade_check_worker,
+                                 args=(degrade_worker,), daemon=True)
+            degrade_worker["thread"] = t
+            t.start()
+            message = s("degrade_running", cfg_now)
+
+        def draw_result_overlay():
+            nonlocal result_scroll
+            h, w = stdscr.getmaxyx()
+            stdscr.erase()
+            cfg_l = load_config()
+            safe(0, 0, s("degrade_panel_title", cfg_l), pair(4))
+            view_h = max(1, h - 2)
+            total = len(result_lines)
+            max_scroll = max(0, total - view_h)
+            result_scroll = max(0, min(result_scroll, max_scroll))
+            for i, line in enumerate(result_lines[result_scroll:result_scroll + view_h]):
+                safe(1 + i, 0, trunc_disp(line, max(4, w - 2)))
+            if total == 0:
+                safe(1, 0, s("degrade_panel_empty", cfg_l))
+            pos = f"{min(total, result_scroll + view_h)}/{total}" if total else "0/0"
+            safe(h - 1, 0, f"{pos} · {s('degrade_panel_hint', cfg_l)}", pair(4))
+            stdscr.refresh()
+
         def draw_sessions():
             nonlocal sess_start
             h, w = stdscr.getmaxyx()
@@ -5121,6 +5317,14 @@ def run_tui():
                 cfg_now = load_config()
                 if status == "ok":
                     message = s("degrade_done", cfg_now).format(summary=detail)
+                    _pth = degrade_worker.get("path")
+                    if _pth and not overlay:
+                        try:
+                            _ev = json.loads(Path(_pth).read_text(encoding="utf-8"))
+                        except Exception:
+                            _ev = None
+                        if _ev:
+                            open_result_panel(_ev)
                 else:
                     message = s("degrade_failed", cfg_now).format(err=detail)
             if relogin_worker["thread"] is not None and not relogin_worker["thread"].is_alive():
@@ -5227,6 +5431,38 @@ def run_tui():
                         message = s("refreshed", load_config())
                 worker["results"] = worker["cands"] = None
                 last_load_at = time.time()
+            if result_overlay:
+                draw_result_overlay()
+                ch = stdscr.getch()
+                if ch == -1:
+                    continue
+                _hh, _ww = stdscr.getmaxyx()
+                _maxs = max(0, len(result_lines) - max(1, _hh - 2))
+                if ch in (27, ord("q"), ord("v")):
+                    result_overlay = False
+                    continue
+                if ch in (curses.KEY_DOWN, ord("j")):
+                    result_scroll = min(_maxs, result_scroll + 1)
+                elif ch in (curses.KEY_UP, ord("k")):
+                    result_scroll = max(0, result_scroll - 1)
+                elif ch in (curses.KEY_NPAGE, ord(" ")):
+                    result_scroll = min(_maxs, result_scroll + max(1, _hh - 3))
+                elif ch == curses.KEY_PPAGE:
+                    result_scroll = max(0, result_scroll - max(1, _hh - 3))
+                elif ch == curses.KEY_HOME:
+                    result_scroll = 0
+                elif ch == curses.KEY_END:
+                    result_scroll = _maxs
+                elif ch == curses.KEY_MOUSE:
+                    try:
+                        _mid, _mx, _my, _mz, _mb = curses.getmouse()
+                    except Exception:
+                        _mb = 0
+                    if _mb & curses.BUTTON4_PRESSED:
+                        result_scroll = max(0, result_scroll - 3)
+                    elif _mb & curses.BUTTON5_PRESSED:
+                        result_scroll = min(_maxs, result_scroll + 3)
+                continue
             if overlay:
                 draw_sessions()
                 ch = stdscr.getch()
@@ -5385,6 +5621,12 @@ def run_tui():
                 sess_sel = 0
                 sess_start = 0
                 overlay = True
+                continue
+            if ch == ord("d"):
+                start_degrade_check()
+                continue
+            if ch == ord("v"):
+                open_result_panel()
                 continue
             row = selectable[sel]
             cfg = load_config()
@@ -5557,18 +5799,10 @@ def run_tui():
                             message = s("add_running", cfg)
             elif row["kind"] == "action" and row.get("key") == "degrade_check":
                 if ch in (curses.KEY_ENTER, 10, 13, 32):
-                    if degrade_worker["thread"] is not None or _CHECK_STATE["running"]:
-                        message = s("degrade_busy", cfg)
-                    else:
-                        import threading as _th
-                        degrade_worker["result"] = None
-                        degrade_worker["stage"] = ""
-                        degrade_worker["started_at"] = time.time()
-                        t = _th.Thread(target=_degrade_check_worker,
-                                       args=(degrade_worker,), daemon=True)
-                        degrade_worker["thread"] = t
-                        t.start()
-                        message = s("degrade_running", cfg)
+                    start_degrade_check()
+            elif row["kind"] == "action" and row.get("key") == "degrade_result":
+                if ch in (curses.KEY_ENTER, 10, 13, 32):
+                    open_result_panel()
             draw()
 
     _QUIET_LOG = True  # worker-thread log lines must not corrupt the curses screen

@@ -367,6 +367,8 @@ locale). Keys:
 | `PgUp`/`PgDn`/`Home`/`End`, mouse wheel | page through rows (scrollbar shown when content overflows) |
 | `←`/`→` or `h`/`l` | adjust priority (account) · cycle strategy · step quota floor (includes `off`) |
 | `S` | open cross-account sessions list (Enter resumes there, Esc back) |
+| `d` | run a degrade check now on the current account (flagship + luna control, three layers, background serial; opens the result panel on completion) |
+| `v` | open the latest degrade-check result panel (↑↓/PgUp/PgDn/Home/End/wheel scroll, Esc back) |
 | `q` | quit |
 
 Each account row follows CC Switch's layout in three compact lines: an
@@ -376,10 +378,13 @@ remaining percentages, 5-hour/weekly reset countdowns and relative last-update t
 Sections separate **Actions** (check updates, service toggle, re-login, add account,
 degrade check), **Info** (version, autostart) and **Settings** (policy, including
 degrade-check settings: auto check after switch, auto-check level, fingerprint
-samples, auto-check model, check proxy). Enter on the **Degrade check** action runs
-a full three-layer check on the current account (serial, live stage in the message
-line, a few minutes) and shows the verdict summary; it shares the single-flight
-flag with the after-switch auto check, so they never overlap.
+samples, auto-check model, check proxy). Enter on the **Degrade check** action (or the `d` shortcut) runs a three-layer
+check on the current account for the newest flagship + luna control (serial, live
+stage in the message line); on completion a scrollable result panel opens with the
+verdict, reasons, per-model latency, fingerprint prediction/top3/luna rank/sample
+stats, and per-question capability passes (wrong answers shown). Press `v` or the
+**Check results** action any time to reopen the latest result; it shares the
+single-flight flag with the after-switch auto check, so they never overlap.
 Quota data loads asynchronously: the screen renders immediately, a braille
 spinner marks every row being queried, and `r`/`R` never freeze input. All
 changes write the config file immediately (the watcher hot-reloads it); a
