@@ -55,7 +55,7 @@ FALLBACK_OFFICIAL = []
 USAGE_CODES = ("usage_limit_exceeded", "subscription_sharing_usage_limit_exceeded",
                "subscription_sharing_usage_unavailable")
 PANE_MARKERS = ("hit your usage limit", "usage limit exceeded", "usage_limit_exceeded",
-                "rate limit exceeded", "out of credits", "try again at", "limit reached")
+                "rate limit exceeded", "out of credits", "limit reached")
 SELECTIONS = ("lowest_five_hour", "lowest_weekly", "earliest_reset", "combined", "pool_order")
 RESUME_BACKENDS = ("auto", "herdr", "exec", "none")
 RESUME_ONLY_WINDOW_SEC = 1800  # a just-switched account makes older limit events resume-only
@@ -1172,7 +1172,7 @@ def scan_rollouts(st, session_ids, from_start=False):
             if payload.get("type") != "task_complete":
                 continue
             code = ((payload.get("error") or {}).get("codex_error_info") or "")
-            if code in USAGE_CODES or ("usage" in code and "limit" in code):
+            if _is_usage_limit_code(code):
                 hit.add(sid)
                 log(f"EVENT usage-limit completion session={sid} code={code}")
     return hit
@@ -1248,6 +1248,42 @@ def _rollout_changed_since(sid, since):
         return os.path.getmtime(info[0]) >= (since - 2)
     except OSError:
         return False
+
+def _is_usage_limit_code(code):
+    code = code or ""
+    return code in USAGE_CODES or ("usage" in code and "limit" in code)
+
+def _last_completion_code(path):
+    """codex_error_info of the most recent task_complete in the rollout
+    tail; '' = completed ok, None = none found / unreadable. Used as a
+    final gate so continue is only sent to sessions whose last turn
+    actually ended on a usage limit."""
+    if not path:
+        return None
+    try:
+        size = os.path.getsize(path)
+        with open(path, "rb") as f:
+            f.seek(max(0, size - 2_000_000))
+            data = f.read()
+    except OSError:
+        return None
+    found = False
+    code = ""
+    for raw in data.splitlines():
+        if b"task_complete" not in raw:
+            continue
+        try:
+            obj = json.loads(raw)
+        except Exception:
+            continue
+        if obj.get("type") != "event_msg":
+            continue
+        payload = obj.get("payload") or {}
+        if payload.get("type") != "task_complete":
+            continue
+        found = True
+        code = ((payload.get("error") or {}).get("codex_error_info") or "")
+    return code if found else None
 
 def _rollout_completion_since(path, offset):
     """Return None if no new task_complete event; '' for success, or the
@@ -2270,6 +2306,10 @@ def exec_resume_session(sid, candidate, previous_email, st, cfg):
                f"会话 {_session_label(sid)} 未找到对应的 thread 记录，无法自动续跑；请检查后手动运行 codex resume {sid}。", "normal")
         return False
     rollout, cwd = info
+    _last = _last_completion_code(rollout)
+    if _last is not None and not _is_usage_limit_code(_last):
+        log(f"SKIP exec resume session={sid[:8]} last completion code={_last or 'ok'} not a usage limit")
+        return False
     prompt = render_prompt(str(cfg.get("continue_prompt", "continue")), candidate, previous_email, sid)
     if not prompt:
         log(f"SKIP exec resume session={sid[:8]} (empty continue_prompt)")
@@ -2354,6 +2394,13 @@ def _resume_herdr_panes(pane_ids, candidate, previous_email, cfg, st=None, pane_
                     rollout_off_watch = os.path.getsize(rollout_path_watch)
                 except OSError:
                     rollout_off_watch = 0
+                # Final gate: only continue a session whose last completed
+                # turn actually ended on a usage limit (e.g. not one the
+                # user already resumed and finished normally meanwhile).
+                _last = _last_completion_code(rollout_path_watch)
+                if _last is not None and not _is_usage_limit_code(_last):
+                    log(f"SKIP continue pane={pane} session={sid_for_watch[:8]} last completion code={_last or 'ok'} not a usage limit")
+                    continue
         log(f"ACTION continue -> pane={pane} prompt={text!r}")
         try:
             # No --wait: blocking here for one pane's whole turn would
@@ -2365,10 +2412,25 @@ def _resume_herdr_panes(pane_ids, candidate, previous_email, cfg, st=None, pane_
                        f"会话 {_session_label(sid_for_watch)} 续跑提示发送失败（rc={r.returncode}）；工具将继续检测重试，长时间无进展再检查 pane {pane} 后手动继续。",
                        "normal")
                 continue
+            def _rollout_grew():
+                if not rollout_path_watch:
+                    return False
+                try:
+                    return os.path.getsize(rollout_path_watch) > rollout_off_watch
+                except OSError:
+                    return False
             time.sleep(3)
             st_now = pane_status(pane).get("agent_status")
-            if st_now in ("idle", "done"):
-                # The prompt can be swallowed while a dialog dismissal settles.
+            _tries = 0
+            while st_now in ("idle", "done") and not _rollout_grew() and _tries < 3:
+                # The prompt may be queued while the TUI transitions after
+                # a dialog dismissal/daemon restart: give it a few seconds
+                # and re-check activity before resending, otherwise the
+                # resend lands as a duplicate continue turn.
+                time.sleep(2)
+                _tries += 1
+                st_now = pane_status(pane).get("agent_status")
+            if st_now in ("idle", "done") and not _rollout_grew():
                 log(f"continue pane={pane} not started (status={st_now}); resending once")
                 r2 = run(["herdr", "agent", "prompt", pane, text], timeout=60)
                 log(f"continue pane={pane} resend rc={r2.returncode}")
@@ -4513,6 +4575,7 @@ def cycle(st, cfg, from_start=False):
     by_session = {p["session"]: p for p in registered}
     hit_sessions = scan_rollouts(st, [p["session"] for p in registered], from_start=from_start)
     affected = {}
+    strong_keys = set()  # rollout usage-limit event evidence (vs pane-text markers)
     now = time.time()
     cooldowns = st.setdefault("trigger_cooldown", {})
     cooldown_sec = cfg.get("trigger_cooldown_sec", TRIGGER_COOLDOWN_SEC)
@@ -4520,6 +4583,7 @@ def cycle(st, cfg, from_start=False):
         p = by_session.get(sid)
         if p:
             affected[p["pane"]] = sid
+            strong_keys.add(p["pane"])
     bound_sessions = set(by_session) | set(affected.values())
     for p in panes:
         if p["pane"] in affected:
@@ -4553,6 +4617,7 @@ def cycle(st, cfg, from_start=False):
                 continue
             log(f"EVENT db-scan fresh limit session={sid}")
             affected[key] = sid
+            strong_keys.add(key)
     # Reconnect-failed sweep: idle TUIs orphaned by a daemon restart
     # recover once the daemon is healthy again: start/restart it if the
     # server is gone, clean only dead socket files, then send Ctrl+R
@@ -4611,9 +4676,18 @@ def cycle(st, cfg, from_start=False):
         save_state(st)
         if not confirmed:
             recent_switch = any(now - t < RESUME_ONLY_WINDOW_SEC for t in st.get("switch_times", []))
-            if recent_switch and cfg.get("auto_continue", True) and cfg.get("resume_backend", "auto") != "none":
-                log("trigger not confirmed on current account, but a switch happened recently: resume-only")
-                handle_resume_only(st, affected, cfg)
+            # Resume-only (unconfirmed quota) requires direct rollout
+            # evidence that this session ended on a usage limit. Pane-text
+            # markers alone (stale banner on an idle, normally-finished
+            # pane) must never trigger a continue.
+            strong_affected = {k: v for k, v in affected.items() if k in strong_keys}
+            weak_keys = [k for k in affected if k not in strong_keys]
+            if weak_keys:
+                log(f"IGNORE marker-only trigger(s) {weak_keys}: no rollout limit event, quota unconfirmed")
+            if (strong_affected and recent_switch and cfg.get("auto_continue", True)
+                    and cfg.get("resume_backend", "auto") != "none"):
+                log("trigger not confirmed on current account, but a switch happened recently: resume-only (rollout-evidenced sessions only)")
+                handle_resume_only(st, strong_affected, cfg)
                 save_state(st)
             else:
                 log("IGNORE trigger: current account quota not exhausted (false marker)")
