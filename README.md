@@ -359,7 +359,7 @@ locale). Keys:
 |---|---|
 | `↑`/`↓` or `j`/`k` | select account or setting |
 | `Space` | account: enable/disable · bool setting: toggle |
-| `Enter` | account: manual switch (with confirmation) · bool: toggle · enum/int: cycle · prompt text: edit · action rows (check updates / service / **Re-login expired** / **Add account**) run |
+| `Enter` | account: manual switch (with confirmation) · bool: toggle · enum/int: cycle · prompt text: edit (blank = auto/none) · action rows (check updates / service / **Re-login expired** / **Add account** / **Degrade check**) run |
 | `r` | query the selected account (or current account when a non-account row is selected); spinner shows on that row |
 | `R` | query all accounts (spinner on every row) |
 | `p` | pin/unpin selected account |
@@ -373,8 +373,13 @@ Each account row follows CC Switch's layout in three compact lines: an
 initial avatar + email, then `Plan · login date`, then provider count (with
 status/priority); on the right are the 5-hour and weekly remaining bars,
 remaining percentages, 5-hour/weekly reset countdowns and relative last-update time.
-Sections separate **Actions** (check updates, service toggle, re-login),
-**Info** (version, autostart) and **Settings** (policy).
+Sections separate **Actions** (check updates, service toggle, re-login, add account,
+degrade check), **Info** (version, autostart) and **Settings** (policy, including
+degrade-check settings: auto check after switch, auto-check level, fingerprint
+samples, auto-check model, check proxy). Enter on the **Degrade check** action runs
+a full three-layer check on the current account (serial, live stage in the message
+line, a few minutes) and shows the verdict summary; it shares the single-flight
+flag with the after-switch auto check, so they never overlap.
 Quota data loads asynchronously: the screen renders immediately, a braille
 spinner marks every row being queried, and `r`/`R` never freeze input. All
 changes write the config file immediately (the watcher hot-reloads it); a

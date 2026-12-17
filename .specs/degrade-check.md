@@ -64,3 +64,7 @@ codex-auto-switch check full [模型...] [--runs N]
 - [x] AC-07 文档：README（中英）check 用法+配置行，SKILL.md 增工具指针。
 - [x] AC-08 `py_compile` 通过；`--once --dry-run`、`config show` 无回归；
       安装拷贝+服务重启后 journal 无 ERROR。
+- [x] AC-09 TUI 操作区有「降智检测」行（Enter 后台跑全量三层、消息行显示阶段、
+      完成显示结论摘要；与自动检测共享单飞）；设置区有切号后自动检测/层级/
+      采样数/模型/代理五行，键盘可改并写入配置，空文本回落 None；修复滚动
+      遗漏顶部账号标题行导致的末行不可见（pty 冒烟验证）。

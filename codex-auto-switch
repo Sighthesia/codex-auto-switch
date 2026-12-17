@@ -370,6 +370,9 @@ _STR = {
         "pol_selection": "选择策略", "pol_resume_backend": "续跑后端", "pol_five_floor": "5h剩门槛",
         "pol_weekly_floor": "周剩门槛", "pol_continue_prompt": "续跑提示词",
         "pol_language": "语言",
+        "pol_degrade_on_switch": "切号后自动检测", "pol_degrade_level": "自动检测层级",
+        "pol_degrade_runs": "指纹采样数", "pol_degrade_model": "自动检测模型",
+        "pol_degrade_proxy": "检测代理",
         "row_version": "版本", "row_autostart": "自启动方案",
         "row_check_update": "检查更新", "row_service_toggle": "服务启停",
         "row_relogin": "重登录失效账号",
@@ -379,6 +382,12 @@ _STR = {
         "relogin_done": "重登录完成：{summary}",
         "relogin_failed": "重登录失败: {err}",
         "relogin_missing": "未找到重登录脚本 codex-auto-switch-relogin",
+        "row_degrade_check": "降智检测",
+        "degrade_hint": "按 Enter 全量检测当前账号（串行，数分钟）",
+        "degrade_running": "正在降智检测…",
+        "degrade_busy": "检测进行中，请稍候",
+        "degrade_done": "降智检测完成：{summary}",
+        "degrade_failed": "降智检测失败: {err}",
         "row_add_account": "新增账号",
         "add_hint": "按 Enter 粘贴凭据",
         "add_prompt": "新增账号（邮箱---密码---2FA密钥）: ",
@@ -465,6 +474,9 @@ _STR = {
         "pol_selection": "Selection", "pol_resume_backend": "Resume backend", "pol_five_floor": "5h floor",
         "pol_weekly_floor": "Weekly floor", "pol_continue_prompt": "Resume prompt",
         "pol_language": "Language",
+        "pol_degrade_on_switch": "Check after switch", "pol_degrade_level": "Auto-check level",
+        "pol_degrade_runs": "Fingerprint samples", "pol_degrade_model": "Auto-check model",
+        "pol_degrade_proxy": "Check proxy",
         "row_version": "Version", "row_autostart": "Autostart",
         "row_check_update": "Check updates", "row_service_toggle": "Service",
         "row_relogin": "Re-login expired",
@@ -474,6 +486,12 @@ _STR = {
         "relogin_done": "Re-login finished: {summary}",
         "relogin_failed": "Re-login failed: {err}",
         "relogin_missing": "Re-login helper codex-auto-switch-relogin not found",
+        "row_degrade_check": "Degrade check",
+        "degrade_hint": "Press Enter for a full check of the current account (serial, minutes)",
+        "degrade_running": "Running degrade check…",
+        "degrade_busy": "A check is already running",
+        "degrade_done": "Degrade check finished: {summary}",
+        "degrade_failed": "Degrade check failed: {err}",
         "row_add_account": "Add account",
         "add_hint": "Enter credential",
         "add_prompt": "Add account (email---password---2FA): ",
@@ -3553,9 +3571,11 @@ def _is_overloaded(row):
     return "server_is_overloaded" in blob or "upstream_unavailable" in blob
 
 
-def _check_latency(opener, token, account, originator, models):
+def _check_latency(opener, token, account, originator, models, progress=None):
     rows = []
-    for m in models:  # serial: one request in flight at a time
+    for i, m in enumerate(models):  # serial: one request in flight at a time
+        if progress:
+            progress(f"连接层 {i + 1}/{len(models)}: {m}")
         r = _codex_probe(opener, token, account, originator, m, "只回答ok",
                          effort="low", max_out=16, timeout=90)
         r.pop("text", None)
@@ -3581,10 +3601,13 @@ def _summarize_lmfpd(analysis, claimed, luna):
             "claimed": find(claimed), "luna": find(luna)}
 
 
-def _check_fingerprint(opener, token, account, originator, model, runs, count, stamp, luna):
+def _check_fingerprint(opener, token, account, originator, model, runs, count, stamp, luna,
+                       progress=None):
     prompt = DUBIAS_PROMPT.format(n=count)
     outs, samples = [], []
     for i in range(runs):  # serial sampling
+        if progress:
+            progress(f"指纹采样 {model} {i + 1}/{runs}")
         r = _codex_probe(opener, token, account, originator, model, prompt,
                          effort="low", max_out=4096, timeout=240)
         ns = [int(x) for x in re.findall(r"\d+", r.get("text") or "")
@@ -3607,6 +3630,8 @@ def _check_fingerprint(opener, token, account, originator, model, runs, count, s
     if not bunx and not bun:
         entry["analysis_error"] = "未找到 bunx/bun，跳过 Dubias 官方判定（不自造统计口径）"
         return entry
+    if progress:
+        progress(f"指纹判定 {model} (lmfpd)")
     cmd = ([bunx] if bunx else [bun, "x"]) + [
         "--bun", "lmfpd@latest", "--input", str(in_path),
         "-m", model, "--json", "--no-update-check"]
@@ -3663,9 +3688,11 @@ def _capability_pass(kind, param, text):
     return False
 
 
-def _check_capability(opener, token, account, originator, models):
+def _check_capability(opener, token, account, originator, models, progress=None):
     out = {}
     for m in models:  # serial: one model/question at a time
+        if progress:
+            progress(f"能力层: {m}")
         per = {}
         for qid, prompt, kind, param in CAPABILITY_QUESTIONS:
             r = _codex_probe(opener, token, account, originator, m, prompt,
@@ -3761,7 +3788,7 @@ def _save_check_evidence(ev, out_path=None):
 
 def run_degrade_check(kind="full", models=None, source="codex", runs=2, count=250,
                       no_control=False, cfg=None, trigger="manual", single_model=False,
-                      save=True, out_path=None):
+                      save=True, out_path=None, progress=None):
     """Run the requested layers serially; returns (evidence, saved_path|None)."""
     cfg = cfg if cfg is not None else load_config()
     token, account, originator = _check_credentials(source)
@@ -3809,7 +3836,7 @@ def run_degrade_check(kind="full", models=None, source="codex", runs=2, count=25
     lat_v = None
     flagged, matched, control_ok = set(), set(), None
     if lat_models is not None:
-        rows = _check_latency(opener, token, account, originator, lat_models)
+        rows = _check_latency(opener, token, account, originator, lat_models, progress)
         ev["layers"]["latency"] = {"rows": rows, "models": lat_models}
         lat_v, lr = _latency_verdict(rows)
         reasons += lr
@@ -3821,14 +3848,14 @@ def run_degrade_check(kind="full", models=None, source="codex", runs=2, count=25
             entries = {}
             for m in targets:  # serial per model
                 entries[m] = _check_fingerprint(opener, token, account, originator,
-                                                m, runs, count, stamp, luna)
+                                                m, runs, count, stamp, luna, progress)
             ev["layers"]["fingerprint"] = {"entries": entries, "luna_control": luna,
                                            "runs": runs, "count": count}
             flagged, fr, control_ok = _fingerprint_verdict(entries, luna)
             reasons += fr
     if kind in ("capability", "full"):
         if cap_models is not None:
-            cap = _check_capability(opener, token, account, originator, cap_models)
+            cap = _check_capability(opener, token, account, originator, cap_models, progress)
             ev["layers"]["capability"] = {"per_model": cap, "luna": luna}
             matched, cr = _capability_match(cap, luna)
             reasons += cr
@@ -4444,6 +4471,29 @@ def _relogin_worker(holder, script):
         holder["result"] = ("err", str(e)[:160])
 
 
+def _degrade_check_worker(holder):
+    """Manual full degrade check for the TUI (serial; shares the auto-check
+    single-flight flag so a manual and an after-switch check never overlap)."""
+    holder["started_at"] = time.time()
+    holder["stage"] = ""
+    _CHECK_STATE["running"] = True
+    try:
+        cfg = load_config()
+        ev, path = run_degrade_check(
+            "full", None, "codex", int(cfg.get("degrade_check_runs", 2)), 250,
+            False, cfg=cfg, trigger="tui-manual",
+            progress=lambda msg: holder.__setitem__("stage", msg))
+        label = VERDICT_LABELS.get(ev["verdict"], ev["verdict"])
+        who = ev.get("account_email") or f"…{ev['account_suffix']}"
+        holder["result"] = ("ok", f"{label} · {who} · {Path(path).name if path else ''}")
+    except _CheckUnavailable as e:
+        holder["result"] = ("err", str(e)[:160])
+    except Exception as e:  # noqa: BLE001
+        holder["result"] = ("err", f"{type(e).__name__}: {e}"[:160])
+    finally:
+        _CHECK_STATE["running"] = False
+
+
 def _single_quota_worker(holder, provider_id):
     try:
         holder["result"] = query_one_live(provider_id)
@@ -4660,6 +4710,7 @@ def run_tui():
         relogin_worker = {"thread": None, "result": None}
         add_worker = {"thread": None, "result": None}
         delete_worker = {"thread": None, "result": None}
+        degrade_worker = {"thread": None, "result": None}
 
         def refresh_sys_state():
             sys_state["autostart"] = autostart_state()
@@ -4695,6 +4746,9 @@ def run_tui():
             rows.append({"kind": "action", "key": "add_account", "label": s("row_add_account", cfg),
                          "value": s("add_running", cfg) if add_worker["thread"] is not None
                          else s("add_hint", cfg)})
+            rows.append({"kind": "action", "key": "degrade_check", "label": s("row_degrade_check", cfg),
+                         "value": s("degrade_running", cfg) if degrade_worker["thread"] is not None
+                         else s("degrade_hint", cfg)})
             rows.append({"kind": "section", "key": "sec_info"})
             rows.append({"kind": "info", "key": "version", "label": s("row_version", cfg), "value": f"v{VERSION}"})
             rows.append({"kind": "autostart", "label": s("row_autostart", cfg),
@@ -4710,6 +4764,11 @@ def run_tui():
             rows.append({"kind": "int", "key": "min_weekly_remaining", "label": s("pol_weekly_floor", cfg)})
             rows.append({"kind": "text", "key": "continue_prompt", "label": s("pol_continue_prompt", cfg)})
             rows.append({"kind": "enum", "key": "language", "label": s("pol_language", cfg), "options": [None, "zh", "en"]})
+            rows.append({"kind": "bool", "key": "degrade_check_on_switch", "label": s("pol_degrade_on_switch", cfg)})
+            rows.append({"kind": "enum", "key": "degrade_check_level", "label": s("pol_degrade_level", cfg), "options": DEGRADE_LEVELS})
+            rows.append({"kind": "enum", "key": "degrade_check_runs", "label": s("pol_degrade_runs", cfg), "options": [1, 2, 3]})
+            rows.append({"kind": "text", "key": "degrade_check_model", "label": s("pol_degrade_model", cfg)})
+            rows.append({"kind": "text", "key": "degrade_check_proxy", "label": s("pol_degrade_proxy", cfg)})
             return rows
 
         def account_state(q, cfg_now, cand_ids, cur):
@@ -4769,7 +4828,7 @@ def run_tui():
             body_limit = h - (3 if show_tip else 2)
             view_h = max(1, body_limit - body_top)
             span_by_si = {}
-            ly = body_top
+            ly = body_top + 1  # the accounts section header drawn above the rows
             si = 0
             ii = 0
             while ii < len(rows_list):
@@ -4926,7 +4985,10 @@ def run_tui():
                 elif row["kind"] == "int":
                     safe(y, 0, f"{cursor}{pad_disp(row['label'], 14)} {fmt_floor(cfg.get(row['key']), cfg)}", attr)
                 elif row["kind"] == "text":
-                    safe(y, 0, f"{cursor}{pad_disp(row['label'], 14)} {cfg.get(row['key'])!r}", attr)
+                    _tv = cfg.get(row["key"])
+                    _disp = ("(" + s("lang_auto", cfg) + ")" if row["key"] == "degrade_check_model"
+                             else "—") if _tv is None else repr(_tv)
+                    safe(y, 0, f"{cursor}{pad_disp(row['label'], 14)} {_disp}", attr)
                 elif row["kind"] in ("info", "autostart", "action"):
                     safe(y, 0, f"{cursor}{pad_disp(row['label'], 14)} {row.get('value','')}", attr)
                 y += 1
@@ -5052,6 +5114,15 @@ def run_tui():
             return None
 
         while True:
+            if degrade_worker["thread"] is not None and not degrade_worker["thread"].is_alive():
+                degrade_worker["thread"].join()
+                degrade_worker["thread"] = None
+                status, detail = degrade_worker["result"] or ("err", "")
+                cfg_now = load_config()
+                if status == "ok":
+                    message = s("degrade_done", cfg_now).format(summary=detail)
+                else:
+                    message = s("degrade_failed", cfg_now).format(err=detail)
             if relogin_worker["thread"] is not None and not relogin_worker["thread"].is_alive():
                 relogin_worker["thread"].join()
                 relogin_worker["thread"] = None
@@ -5091,7 +5162,7 @@ def run_tui():
                 else:
                     message = s("delete_failed", cfg_now).format(err=detail)
             for _w, _fallback in ((add_worker, "add_running"), (relogin_worker, "relogin_running"),
-                                  (delete_worker, "delete_running")):
+                                  (delete_worker, "delete_running"), (degrade_worker, "degrade_running")):
                 if _w["thread"] is not None:
                     _stage = _w.get("stage") or s(_fallback, load_config())
                     _el = time.time() - (_w.get("started_at") or time.time())
@@ -5398,12 +5469,19 @@ def run_tui():
             elif row["kind"] == "text":
                 if ch in (curses.KEY_ENTER, 10, 13, 32):
                     h, w = stdscr.getmaxyx()
+                    _cur_v = cfg.get(row["key"])
                     new_text = edit_text_line(h - 2, f"{row['label']}: ",
-                                              str(cfg.get(row["key"], "")))
+                                              "" if _cur_v is None else str(_cur_v))
                     if new_text is None:
                         message = s("edit_cancelled", cfg)
                     else:
-                        save_top(row["key"], new_text)
+                        # Nullable text settings: blank means None (auto/default),
+                        # e.g. degrade_check_model=None picks the newest flagship.
+                        if row["key"] in ("degrade_check_model", "degrade_check_proxy") \
+                                and not new_text.strip():
+                            save_top(row["key"], None)
+                        else:
+                            save_top(row["key"], new_text)
                         message = s("saved", cfg).format(label=row['label'])
             elif row["kind"] == "info":
                 if ch in (curses.KEY_ENTER, 10, 13, 32):
@@ -5477,6 +5555,20 @@ def run_tui():
                             t.start()
                             sel = len(results)  # jump to the pending placeholder row
                             message = s("add_running", cfg)
+            elif row["kind"] == "action" and row.get("key") == "degrade_check":
+                if ch in (curses.KEY_ENTER, 10, 13, 32):
+                    if degrade_worker["thread"] is not None or _CHECK_STATE["running"]:
+                        message = s("degrade_busy", cfg)
+                    else:
+                        import threading as _th
+                        degrade_worker["result"] = None
+                        degrade_worker["stage"] = ""
+                        degrade_worker["started_at"] = time.time()
+                        t = _th.Thread(target=_degrade_check_worker,
+                                       args=(degrade_worker,), daemon=True)
+                        degrade_worker["thread"] = t
+                        t.start()
+                        message = s("degrade_running", cfg)
             draw()
 
     _QUIET_LOG = True  # worker-thread log lines must not corrupt the curses screen
