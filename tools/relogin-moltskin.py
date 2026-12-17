@@ -956,8 +956,8 @@ def _wait_js_state(mk, pid, tid, timeout=25, poll=0.5, exc_out=None):
             raw = mk.js(pid, tid, """JSON.stringify({url:location.href,
               text:(document.body?document.body.innerText:'').slice(0,12000),
               login_btn:[...document.querySelectorAll('button,a')].some(b=>b.offsetParent!==null && /^Log in$|^登录$/i.test((b.innerText||'').trim())),
-              email:!!document.querySelector('input[type=email]'),
-              password:!!document.querySelector('input[type=password]'),
+              email:!![...document.querySelectorAll('input[type=email]')].find(e=>e.offsetParent!==null),
+              password:!![...document.querySelectorAll('input[type=password]')].find(e=>e.offsetParent!==null),
               code_input:!![...document.querySelectorAll('input')].find(e=>(e.offsetParent!==null)&&(e.maxLength===6||/code|验证码/i.test((e.placeholder||'')+(e.getAttribute('aria-label')||''))))
             })""")
             st = json.loads(raw or "{}")
@@ -982,7 +982,7 @@ def _fill_input(mk, pid, tid, selector, value):
 
 
 def _click_continue(mk, pid, tid, patterns="^Continue$|^继续$|^Log in$|^登录$|^Verify$|^验证$"):
-    expr = """(()=>{const re = %s;
+    expr = """(()=>{const re = new RegExp(%s);
       const bs=[...document.querySelectorAll('button,[role=button],input[type=submit]')].filter(b=>b.offsetParent!==null && !b.disabled);
       const b=bs.find(x=>re.test((x.innerText||x.value||'').trim()));
       if(b){b.click();return (b.innerText||b.value||'').trim();} return 'none';})()""" % json.dumps(patterns)
@@ -1082,9 +1082,13 @@ def login_chatgpt_web(mk, pid, email, password, totp_secret, manual_timeout=600,
             continue
         acted = False
         try:
-            if st.get("login_btn"):
-                _click_continue(mk, pid, tid, "^Log in$|^登录$")
-                acted = True
+            # Visible email/password/code steps take precedence over the
+            # home-page Log in button (which stays in the DOM behind the
+            # login modal): otherwise we'd re-click Log in forever and
+            # never fill the modal. _wait_js_state now reports only
+            # *visible* inputs.
+            if "incorrect" in low or "wrong password" in low or "invalid code" in low or "密码错误" in text:
+                raise ReloginError(f"ChatGPT 登录失败（凭据/验证码错误）: {text[:200]}")
             elif st.get("email"):
                 _fill_input(mk, pid, tid, "input[type=email][name=login_hint], input[type=email]", email)
                 time.sleep(0.25)
@@ -1102,8 +1106,9 @@ def login_chatgpt_web(mk, pid, email, password, totp_secret, manual_timeout=600,
                 time.sleep(0.25)
                 _click_continue(mk, pid, tid)
                 acted = True
-            elif "incorrect" in low or "wrong password" in low or "invalid code" in low or "密码错误" in text:
-                raise ReloginError(f"ChatGPT 登录失败（凭据/验证码错误）: {text[:200]}")
+            elif st.get("login_btn"):
+                _click_continue(mk, pid, tid, "^Log in$|^登录$")
+                acted = True
             else:
                 # Try a "use password" link if shown, otherwise wait for SPA navigation.
                 clicked = mk.js(pid, tid, """(()=>{const bs=[...document.querySelectorAll('a,button')].filter(b=>b.offsetParent!==null);const b=bs.find(x=>/password|密码/i.test((x.innerText||'').trim()));if(b){b.click();return 'ok';}return 'none';})()""")
