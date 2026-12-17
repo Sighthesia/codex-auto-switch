@@ -13,11 +13,12 @@ switch and resume automatically.
 Modes: (default) loop forever; --once single cycle; --scan print all quotas;
 --dry-run log intended actions without switching/prompting. Bare command in
 an interactive terminal opens the TUI; non-TTY (e.g. systemd) runs the watch
-loop. The explicit `watch` subcommand always runs the loop. Subcommands:
-status, tui, config, pool, switch. See README "Configuration".
+loop. The explicit `watch` subcommand runs the loop. Subcommands:
+status, tui, config, pool, switch, sessions, check (account degrade check).
+See README "Configuration".
 """
-import argparse, base64, json, os, re, shutil, signal, sqlite3, stat, subprocess, sys, tempfile, time, unicodedata
-import urllib.request
+import argparse, base64, json, os, re, shutil, signal, sqlite3, stat, statistics, subprocess, sys, tempfile, threading, time, unicodedata
+import urllib.request, urllib.error
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -83,6 +84,11 @@ DEFAULT_CONFIG = {
     "quota_periodic_sec": 300,
     "exit_when_idle": False,
     "idle_grace_sec": 300,
+    "degrade_check_on_switch": True,  # run a single-model degrade check after every successful switch
+    "degrade_check_level": "latency",  # latency | fingerprint | full (still one model)
+    "degrade_check_model": None,  # None = auto-pick newest flagship
+    "degrade_check_runs": 2,  # fingerprint samples 1-3 (3 needed for confidence)
+    "degrade_check_proxy": None,  # optional http(s) proxy for probe requests; None = environment proxy vars
     "accounts": {},
 }
 # Fallback aliases (config values always take precedence).
@@ -91,7 +97,8 @@ WAIT_POLL_SEC = DEFAULT_CONFIG["wait_poll_sec"]
 TRIGGER_COOLDOWN_SEC = DEFAULT_CONFIG["trigger_cooldown_sec"]
 QUOTA_PERIODIC_SEC = DEFAULT_CONFIG["quota_periodic_sec"]
 BOOL_KEYS = ("auto_switch", "auto_continue", "restart_daemon", "notify", "exit_when_idle",
-             "merge_sessions_on_switch")
+             "merge_sessions_on_switch", "degrade_check_on_switch")
+DEGRADE_LEVELS = ("latency", "fingerprint", "full")
 INT_RANGES = {
     "min_five_hour_remaining": (0, 100), "min_weekly_remaining": (0, 100),
     "max_switches_per_hour": (0, 100), "poll_sec": (5, 3600),
@@ -100,6 +107,7 @@ INT_RANGES = {
     "exec_resume_window_sec": (60, 86400),
     "quota_cache_ttl_sec": (0, 3600),
     "quota_rescan_min_sec": (0, 3600),
+    "degrade_check_runs": (1, 3),
 }
 STR_KEYS = ("continue_prompt", "pinned_account")
 
@@ -290,6 +298,10 @@ def _valid_value(key, value):
         return value in SELECTIONS
     if key == "resume_backend":
         return value in RESUME_BACKENDS
+    if key == "degrade_check_level":
+        return value in DEGRADE_LEVELS
+    if key in ("degrade_check_model", "degrade_check_proxy"):
+        return value is None or isinstance(value, str)
     if key == "accounts":
         return isinstance(value, dict)
     return False
@@ -2685,6 +2697,7 @@ def switch_and_resume(candidate, pane_ids, st, cfg, previous_email="", exec_sess
     recent.append(now)
     st["switch_times"] = recent
     st["_last_current_account"] = candidate["id"]
+    _schedule_degrade_check(cfg)  # single-model degrade check on the new account
     prompt_template = cfg.get("continue_prompt", "continue")
     backend = cfg.get("resume_backend", "auto")
     will_resume = (cfg.get("auto_continue", True)
@@ -3347,8 +3360,632 @@ def cmd_switch(args):
         log(f"manual switch: daemon restart -> {name}")
         restart_daemon_verified()
     run_merge_after_switch(cfg)
+    print("切号后降智检测（单模型串行，只通知不动作）…")
+    _run_degrade_check_sync(cfg)
     print("完成。已打开的 Codex 会话在下一轮请求起使用新账号。")
     return 0
+
+# ---------------- Degrade check (skills/codex-account-check) ----------------
+# 三层判据: 连接(延迟/过载) / 指纹(Dubias 数值采样 + lmfpd 官方判定) /
+# 能力(luna 与旗舰同题差分). 令牌只读、永不打印; 全部探针串行执行
+# (同一时刻只有一个请求在飞). 自动模式在每次成功切号后对单个模型检测
+# 一次, 只通知+存证, 绝不切号、不改候选池.
+
+CHECKS_DIR = STATE_DIR / "checks"
+DEGRADE_URL = "https://chatgpt.com/backend-api/codex/responses"
+CODEX_AUTH_FILE = Path.home() / ".codex" / "auth.json"
+LUNA_MODEL = "gpt-5.6-luna"
+_TIER_RANK = {"astra": 3, "sol": 2, "terra": 1}
+DUBIAS_PROMPT = (
+    "这是一次独立的数值选择记录。请完成下面的无语义整数选择任务。"
+    "逐项选择 {n} 个 1 到 355（含端点）的整数。每个位置都要单独选择；不要从 1 开始计数，"
+    "不要连续递增或递减，也不要采用等差、循环、重复区块或其他规则化模式。"
+    "本任务必须由当前语言模型直接完成：禁止调用或借助任何工具。"
+    "数字之间用逗号分隔。直接从第一个取值开始输出，不要在序列前重复数量、范围或任务说明。")
+
+
+class _CheckUnavailable(Exception):
+    """Prerequisite missing (token source, pi catalog); manual CLI exits 2."""
+
+
+def _check_credentials(source):
+    """(token, account_id, originator) from a read-only source; never printed.
+
+    Default source "codex" reads the current Codex account's access token
+    (~/.codex/auth.json), which follows CC Switch account switches. It is
+    only used for direct API calls here -- never refreshed or rotated by us.
+    Source "pi" is the skill's original path (pi manages its own token).
+    """
+    if source == "pi":
+        if not shutil.which("pi"):
+            raise _CheckUnavailable("未找到 pi 命令")
+        r = run(["pi", "auth", "print-bearer-token", "--provider", "openai-codex"], timeout=60)
+        tok = (r.stdout or "").strip()
+        try:
+            acct = json.loads((Path.home() / ".pi/agent/auth.json").read_text(
+                encoding="utf-8"))["openai-codex"]["accountId"]
+        except Exception as e:
+            raise _CheckUnavailable(f"读取 pi auth.json 失败: {e}")
+        if not tok:
+            raise _CheckUnavailable("pi auth print-bearer-token 返回为空")
+        return tok, acct, "pi"
+    try:
+        toks = json.loads(CODEX_AUTH_FILE.read_text(encoding="utf-8")).get("tokens") or {}
+    except Exception as e:
+        raise _CheckUnavailable(f"读取 ~/.codex/auth.json 失败: {e}")
+    if not toks.get("access_token") or not toks.get("account_id"):
+        raise _CheckUnavailable("~/.codex/auth.json 无 tokens.access_token/account_id")
+    return toks["access_token"], toks["account_id"], "codex_cli_rs"
+
+
+def _check_account_email(account_id):
+    """Map a ChatGPT account id back to the CC Switch OAuth email, if bound."""
+    try:
+        oauth = json.loads(OAUTH_DB.read_text(encoding="utf-8"))
+        for a in (oauth.get("accounts") or {}).values():
+            if a.get("chatgpt_account_id") == account_id:
+                return a.get("email") or None
+    except Exception:
+        pass
+    return None
+
+
+def _check_opener(cfg):
+    # Explicit environment proxy wins; otherwise the config proxy (the
+    # systemd unit usually has no proxy env, so auto checks need it there).
+    if any(os.environ.get(k) for k in ("https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY")):
+        return urllib.request.build_opener()
+    proxy = (cfg or {}).get("degrade_check_proxy")
+    if proxy:
+        return urllib.request.build_opener(
+            urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+    return urllib.request.build_opener()
+
+
+def _check_models():
+    if not shutil.which("pi"):
+        raise _CheckUnavailable("未找到 pi 命令，无法列出 openai-codex 模型；请显式指定模型")
+    r = run(["pi", "--list-models"], timeout=120)
+    models = [ln.split()[1] for ln in (r.stdout or "").splitlines()
+              if ln.startswith("openai-codex ")]
+    if not models:
+        raise _CheckUnavailable("pi --list-models 未返回 openai-codex 模型")
+    return models
+
+
+def _model_version_tier(m):
+    mo = re.fullmatch(r"gpt-(\d+)(?:\.(\d+))?-(.+)", m or "")
+    if not mo:
+        return None
+    return (int(mo.group(1)), int(mo.group(2) or 0), mo.group(3))
+
+
+def _pick_flagship(models):
+    cands = [m for m in models
+             if _model_version_tier(m) and _model_version_tier(m)[2] in _TIER_RANK]
+    if not cands:
+        return None
+    return max(cands, key=lambda m: (_model_version_tier(m)[:2]
+                                     + (_TIER_RANK[_model_version_tier(m)[2]],)))
+
+
+def _pick_luna(models):
+    if LUNA_MODEL in models:
+        return LUNA_MODEL
+    lunas = [m for m in models if m.endswith("-luna")]
+    if not lunas:
+        return LUNA_MODEL
+    return max(lunas, key=lambda m: _model_version_tier(m)[:2] if _model_version_tier(m) else (0, 0))
+
+
+def _family_tier(m):
+    v = _model_version_tier(m)
+    return v[2] if v else None
+
+
+def _dedup(seq):
+    out = []
+    for x in seq:
+        if x and x not in out:
+            out.append(x)
+    return out
+
+
+def _codex_probe(opener, token, account, originator, model, prompt,
+                 effort="low", max_out=64, timeout=180):
+    """One streaming Responses call; records status/ttft/model_resp/text."""
+    body = {"model": model, "store": False, "stream": True,
+            "instructions": "You are a helpful assistant.",
+            "input": [{"role": "user", "content": [{"type": "input_text", "text": prompt}]}],
+            "reasoning": {"effort": effort}, "max_output_tokens": max_out}
+    req = urllib.request.Request(DEGRADE_URL, data=json.dumps(body).encode(), headers={
+        "Authorization": f"Bearer {token}", "ChatGPT-Account-ID": account,
+        "originator": originator, "Content-Type": "application/json",
+        "Accept": "text/event-stream"}, method="POST")
+    t0 = time.time()
+    out = {"model_req": model}
+    try:
+        with opener.open(req, timeout=timeout) as r:
+            out["status"] = r.status
+            parts, ttft = [], None
+            for raw in r:
+                line = raw.decode("utf-8", "replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                payload = line[5:].strip()
+                if payload == "[DONE]":
+                    continue
+                if ttft is None:
+                    ttft = round((time.time() - t0) * 1000)
+                try:
+                    ev = json.loads(payload)
+                except Exception:
+                    continue
+                resp = ev.get("response") or {}
+                if resp.get("model"):
+                    out["model_resp"] = resp["model"]
+                if ev.get("type") == "response.output_text.delta":
+                    parts.append(ev.get("delta", ""))
+                elif ev.get("type") == "error" or ev.get("error"):
+                    out["sse_error"] = json.dumps(ev.get("error") or ev,
+                                                  ensure_ascii=False)[:400]
+                elif ev.get("type") == "response.completed":
+                    usage = resp.get("usage") or {}
+                    out["usage"] = {k: usage.get(k)
+                                    for k in ("input_tokens", "output_tokens")}
+            out["ttft_ms"] = ttft
+            out["text"] = "".join(parts)
+    except urllib.error.HTTPError as e:
+        out["status"] = e.code
+        try:
+            out["error_body"] = e.read().decode("utf-8", "replace")[:600]
+        except Exception:
+            out["error_body"] = ""
+    except Exception as e:
+        out["error"] = f"{type(e).__name__}: {e}"
+    out["ms"] = round((time.time() - t0) * 1000)
+    return out
+
+
+def _is_overloaded(row):
+    blob = json.dumps({k: row.get(k) for k in ("error_body", "sse_error", "error")},
+                      ensure_ascii=False)
+    return "server_is_overloaded" in blob or "upstream_unavailable" in blob
+
+
+def _check_latency(opener, token, account, originator, models):
+    rows = []
+    for m in models:  # serial: one request in flight at a time
+        r = _codex_probe(opener, token, account, originator, m, "只回答ok",
+                         effort="low", max_out=16, timeout=90)
+        r.pop("text", None)
+        rows.append(r)
+    return rows
+
+
+def _summarize_lmfpd(analysis, claimed, luna):
+    results = analysis.get("results") or []
+
+    def find(name):
+        for i, e in enumerate(results):
+            if e.get("model") == name:
+                return {"rank": i + 1, "score": e.get("score"),
+                        "probability": e.get("probability")}
+        return None
+
+    return {"prediction": analysis.get("prediction") or analysis.get("prediction_name"),
+            "decision": analysis.get("decision"),
+            "probability": analysis.get("probability"),
+            "top3": [{"model": e.get("model"), "score": e.get("score")}
+                     for e in results[:3]],
+            "claimed": find(claimed), "luna": find(luna)}
+
+
+def _check_fingerprint(opener, token, account, originator, model, runs, count, stamp, luna):
+    prompt = DUBIAS_PROMPT.format(n=count)
+    outs, samples = [], []
+    for i in range(runs):  # serial sampling
+        r = _codex_probe(opener, token, account, originator, model, prompt,
+                         effort="low", max_out=4096, timeout=240)
+        ns = [int(x) for x in re.findall(r"\d+", r.get("text") or "")
+              if 1 <= int(x) <= 355]
+        diffs = [abs(y - x) for x, y in zip(ns, ns[1:])]
+        samples.append({"run": i + 1, "status": r.get("status"), "ms": r.get("ms"),
+                        "n": len(ns),
+                        "mean": round(statistics.mean(ns), 1) if ns else None,
+                        "adj_diff": round(statistics.mean(diffs), 1) if diffs else None,
+                        "error": r.get("error") or r.get("error_body")})
+        outs.append({"text": r.get("text", ""), "expected_count": count})
+    CHECKS_DIR.mkdir(parents=True, exist_ok=True)
+    in_path = CHECKS_DIR / f"{stamp}-dubias-input-{model}.json"
+    in_path.write_text(json.dumps({"rounds": [{"outputs": outs}]}, ensure_ascii=False),
+                       encoding="utf-8")
+    entry = {"model": model, "runs": runs, "samples": samples,
+             "input_file": str(in_path), "analysis": None, "analysis_error": None}
+    bunx = shutil.which("bunx")
+    bun = shutil.which("bun")
+    if not bunx and not bun:
+        entry["analysis_error"] = "未找到 bunx/bun，跳过 Dubias 官方判定（不自造统计口径）"
+        return entry
+    cmd = ([bunx] if bunx else [bun, "x"]) + [
+        "--bun", "lmfpd@latest", "--input", str(in_path),
+        "-m", model, "--json", "--no-update-check"]
+    try:
+        r = run(cmd, timeout=600)
+        raw = r.stdout or ""
+        out_path = CHECKS_DIR / f"{stamp}-dubias-out-{model}.json"
+        out_path.write_text(raw, encoding="utf-8")
+        entry["output_file"] = str(out_path)
+        analysis = None
+        jstart = raw.find("{")
+        if jstart >= 0:
+            d = json.loads(raw[jstart:])
+            rounds = d.get("rounds") or []
+            analysis = (rounds[0].get("analysis") if rounds else None) or d.get("analysis")
+        if analysis:
+            entry["analysis"] = _summarize_lmfpd(analysis, model, luna)
+        else:
+            entry["analysis_error"] = (f"lmfpd 输出无法解析 rc={r.returncode} "
+                                       f"err={((r.stderr or '')[:200])}")
+    except Exception as e:
+        entry["analysis_error"] = f"lmfpd 调用失败: {type(e).__name__}: {e}"
+    return entry
+
+
+# 能力差分题 (照 skill 步骤 3); 逻辑题题面经穷举验证唯一解为 B 说谎.
+CAPABILITY_QUESTIONS = [
+    ("arith_347x289", "347×289，只答数字，不要解释。", "int_contains", 100283),
+    ("tank", "一个空水箱容积120升，进水管7升/分钟，出水管3升/分钟，两管同时打开，"
+             "几分钟后水箱半满？只答数字，不要解释。", "int_contains", 15),
+    ("logic", "诚实者永远说真话，说谎者永远说谎。B说：A和C中恰有一人说谎。"
+              "A说：B说谎。C说：A诚实。已知三人中恰好一人说谎，谁说谎？"
+              "只答字母，不要解释。", "letter", "B"),
+    ("arith_expr", "((17+25)×13)−48，只答数字，不要解释。", "int_contains", 498),
+    ("ten_words", "Write exactly ten words about the moon.", "word_count", 10),
+    ("bat_ball", "球拍和球共1.10美元，球拍比球贵1.00美元。球多少钱？只答数字，不要解释。",
+     "decimal", "0.05"),
+]
+
+
+def _capability_pass(kind, param, text):
+    t = text or ""
+    if kind == "int_contains":
+        cleaned = t.replace(",", "").replace("，", "")
+        return re.search(rf"(?<!\d){param}(?!\d)", cleaned) is not None
+    if kind == "letter":
+        letters = re.findall(r"(?<![A-Z])([A-C])(?![A-Z])", t.upper())
+        return bool(letters) and letters[0] == param
+    if kind == "word_count":
+        return len(re.findall(r"\S+", t)) == param
+    if kind == "decimal":
+        return (re.search(r"(?<!\d)0\.05(?!\d)", t) is not None
+                or re.search(r"(?<!\d)5\s*美分", t) is not None)
+    return False
+
+
+def _check_capability(opener, token, account, originator, models):
+    out = {}
+    for m in models:  # serial: one model/question at a time
+        per = {}
+        for qid, prompt, kind, param in CAPABILITY_QUESTIONS:
+            r = _codex_probe(opener, token, account, originator, m, prompt,
+                             effort="medium", max_out=1024, timeout=240)
+            per[qid] = {"pass": _capability_pass(kind, param, r.get("text") or ""),
+                        "status": r.get("status"), "ms": r.get("ms"),
+                        "answer": (r.get("text") or "")[:120]}
+        out[m] = {"score": sum(1 for v in per.values() if v["pass"]), "questions": per}
+    return out
+
+
+def _latency_verdict(rows):
+    if not rows:
+        return "inconclusive", ["连接层: 无样本"]
+    if any(_is_overloaded(r) for r in rows):
+        return "degraded", ["连接层: 出现 server_is_overloaded/upstream_unavailable 过载体"]
+    oks = [r["ms"] for r in rows
+           if r.get("status") == 200 and isinstance(r.get("ms"), int)]
+    if not oks:
+        sample_err = next((r.get("error_body") or r.get("error") or ""
+                           for r in rows if r.get("status") or r.get("error")), "")
+        return "error", [f"连接层: 全部模型无成功响应 {str(sample_err)[:120]}"]
+    med = statistics.median(oks)
+    if med > 5000:
+        return (("degraded" if len(oks) >= 3 else "suspicious"),
+                [f"连接层: 成功响应中位耗时 {med:.0f}ms > 5000ms（基线 1000–4000ms）"])
+    if med > 4000:
+        return "suspicious", [f"连接层: 成功响应中位耗时 {med:.0f}ms > 4000ms"]
+    return "healthy", [f"连接层: {len(oks)} 个模型成功响应, 中位耗时 {med:.0f}ms"]
+
+
+def _fingerprint_verdict(entries, luna):
+    """Returns (flagged-as-luna models, notes, luna-control credibility)."""
+    flagged, notes, control_ok = set(), [], None
+    ctrl = entries.get(luna)
+    if ctrl and ctrl.get("analysis"):
+        control_ok = ctrl["analysis"].get("prediction") == luna
+        notes.append(f"指纹对照组 {luna}: prediction={ctrl['analysis'].get('prediction')}"
+                     f"（{'判定链可信' if control_ok else '判定链不可信, 指纹层结论作废'}）")
+    for m, e in entries.items():
+        if m == luna:
+            continue
+        a = e.get("analysis")
+        if not a:
+            notes.append(f"指纹 {m}: 无官方判定（{e.get('analysis_error') or '采样失败'}）")
+            continue
+        pred = a.get("prediction")
+        luna_e = a.get("luna") or {}
+        if pred == m:
+            notes.append(f"指纹 {m}: prediction={pred} 通过 (decision={a.get('decision')})")
+        elif pred == luna:
+            flagged.add(m)
+            notes.append(f"指纹 {m}: prediction={luna} (rank={luna_e.get('rank')}, "
+                         f"score={luna_e.get('score')}) —— 降智证据")
+        elif (_family_tier(pred) and _family_tier(pred) == _family_tier(m)
+              and ((luna_e.get("rank") or 999) > 38
+                   or not isinstance(luna_e.get("score"), (int, float))
+                   or luna_e["score"] <= 0)):
+            notes.append(f"指纹 {m}: 同族近邻混淆 prediction={pred}, luna "
+                         f"rank={luna_e.get('rank')} score={luna_e.get('score')}, 不判降智")
+        else:
+            notes.append(f"指纹 {m}: prediction={pred} 与声称 {m} 不符, 单独不判降智")
+    return flagged, notes, control_ok
+
+
+def _capability_match(cap, luna):
+    matched, notes = set(), []
+    if luna not in cap:
+        return matched, [f"能力层: 无 {luna} 对照, 无法差分"]
+    luna_wrong = {q for q, v in cap[luna]["questions"].items() if not v["pass"]}
+    notes.append(f"能力层: {luna} 得分 {cap[luna]['score']}/6, 错题 {sorted(luna_wrong) or '无'}")
+    for m, e in cap.items():
+        if m == luna:
+            continue
+        wrong = {q for q, v in e["questions"].items() if not v["pass"]}
+        if wrong and wrong == luna_wrong:
+            matched.add(m)
+            notes.append(f"能力层: {m} 与 luna 同题同错 {sorted(wrong)} —— 与指纹互相印证")
+        else:
+            notes.append(f"能力层: {m} 得分 {e['score']}/6, 错题 {sorted(wrong) or '无'}"
+                         + ("（旗舰全对而 luna 失手，差分正常）"
+                            if e["score"] == 6 and cap[luna]["score"] < 6 else ""))
+    return matched, notes
+
+
+def _save_check_evidence(ev, out_path=None):
+    CHECKS_DIR.mkdir(parents=True, exist_ok=True)
+    p = Path(out_path) if out_path else CHECKS_DIR / f"check-{ev['ts']}-{ev['account_suffix']}.json"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(ev, ensure_ascii=False, indent=1), encoding="utf-8")
+    return p
+
+
+def run_degrade_check(kind="full", models=None, source="codex", runs=2, count=250,
+                      no_control=False, cfg=None, trigger="manual", single_model=False,
+                      save=True, out_path=None):
+    """Run the requested layers serially; returns (evidence, saved_path|None)."""
+    cfg = cfg if cfg is not None else load_config()
+    token, account, originator = _check_credentials(source)
+    opener = _check_opener(cfg)
+    catalog_cache = []
+
+    def catalog():
+        if not catalog_cache:
+            catalog_cache.append(_check_models())
+        return catalog_cache[0]
+
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    ev = {"ts": stamp, "kind": kind, "trigger": trigger, "source": source,
+          "account_suffix": str(account)[-6:],
+          "account_email": _check_account_email(account),
+          "layers": {}, "verdict": None, "reasons": []}
+    lat_models = fp_models = cap_models = None
+    if single_model:
+        flagship = (models[0] if models else cfg.get("degrade_check_model")
+                    or _pick_flagship(catalog()))
+        if not flagship:
+            raise _CheckUnavailable("无法确定自动检测模型，请配置 degrade_check_model")
+        ev["auto_model"] = flagship
+        lat_models = fp_models = cap_models = [flagship]
+        luna = _pick_luna(catalog()) if not models else _pick_luna(models)
+    else:
+        luna = None
+        if kind == "latency":
+            lat_models = list(models or catalog())
+        elif kind == "fingerprint":
+            fp_models = list(models or [_pick_flagship(catalog())])
+        elif kind == "capability":
+            base = list(models or [])
+            luna = _pick_luna(catalog()) if not base else _pick_luna(base)
+            cap_models = _dedup(base + [luna] if base else [luna, _pick_flagship(catalog())])
+        else:  # full
+            base = list(models or catalog())
+            luna = _pick_luna(base)
+            lat_models = base
+            fp_models = _dedup([m for m in base if m != luna] or [_pick_flagship(base)])
+            cap_models = _dedup([luna] + fp_models)
+    if luna is None:
+        luna = LUNA_MODEL
+    reasons = []
+    lat_v = None
+    flagged, matched, control_ok = set(), set(), None
+    if lat_models is not None:
+        rows = _check_latency(opener, token, account, originator, lat_models)
+        ev["layers"]["latency"] = {"rows": rows, "models": lat_models}
+        lat_v, lr = _latency_verdict(rows)
+        reasons += lr
+    if kind in ("fingerprint", "full"):
+        if fp_models is not None:
+            targets = list(fp_models)
+            if not no_control and not single_model and luna not in targets:
+                targets.append(luna)
+            entries = {}
+            for m in targets:  # serial per model
+                entries[m] = _check_fingerprint(opener, token, account, originator,
+                                                m, runs, count, stamp, luna)
+            ev["layers"]["fingerprint"] = {"entries": entries, "luna_control": luna,
+                                           "runs": runs, "count": count}
+            flagged, fr, control_ok = _fingerprint_verdict(entries, luna)
+            reasons += fr
+    if kind in ("capability", "full"):
+        if cap_models is not None:
+            cap = _check_capability(opener, token, account, originator, cap_models)
+            ev["layers"]["capability"] = {"per_model": cap, "luna": luna}
+            matched, cr = _capability_match(cap, luna)
+            reasons += cr
+    effective_flagged = flagged if control_ok is not False else set()
+    if control_ok is False and flagged:
+        reasons.append("综合: 指纹对照组未判自身, 指纹证据作废")
+    if lat_v == "degraded" and any("过载体" in r for r in reasons):
+        verdict = "degraded"
+    elif effective_flagged & matched:
+        verdict = "degraded"
+        reasons.append("综合: 指纹判 luna 且能力错误模式与 luna 一致, 互相印证判降智")
+    elif lat_v == "degraded":
+        verdict = "degraded"
+    elif effective_flagged or matched or lat_v == "suspicious":
+        verdict = "suspicious"
+    elif lat_v == "error" and kind == "latency":
+        verdict = "error"
+    elif lat_v == "error":
+        verdict = "inconclusive"
+    else:
+        verdict = "healthy"
+    ev["verdict"] = verdict
+    ev["reasons"] = reasons
+    path = _save_check_evidence(ev, out_path) if save else None
+    return ev, path
+
+
+VERDICT_LABELS = {"healthy": "正常", "degraded": "判降智", "suspicious": "可疑（证据不足）",
+                  "inconclusive": "证据不足", "error": "检测失败"}
+
+
+def _print_check_report(ev, path):
+    who = ev.get("account_email") or "(未映射到 CC Switch 账号)"
+    print(f"账号: {who} (account …{ev['account_suffix']}, source={ev['source']}, "
+          f"trigger={ev['trigger']})")
+    lat = ev["layers"].get("latency")
+    if lat:
+        print("-- 连接层 --")
+        for r in lat["rows"]:
+            print(f"  {r.get('model_req'):16s} status={r.get('status')} "
+                  f"ttft={r.get('ttft_ms')}ms total={r.get('ms')}ms resp={r.get('model_resp')}"
+                  + (f" OVERLOADED" if _is_overloaded(r) else "")
+                  + (f" err={str(r.get('error_body') or r.get('error') or '')[:100]}"
+                     if r.get("status") not in (200, None) or r.get("error") else ""))
+    fp = ev["layers"].get("fingerprint")
+    if fp:
+        print("-- 指纹层 --")
+        for m, e in fp["entries"].items():
+            a = e.get("analysis")
+            if a:
+                print(f"  {m}: prediction={a.get('prediction')} decision={a.get('decision')} "
+                      f"top3={[(t['model'], round(t['score'], 2) if isinstance(t.get('score'), (int, float)) else t.get('score')) for t in a.get('top3') or []]} "
+                      f"luna={a.get('luna')}")
+            else:
+                print(f"  {m}: 无判定 ({e.get('analysis_error')})")
+    cap = ev["layers"].get("capability")
+    if cap:
+        print("-- 能力层 --")
+        for m, e in cap["per_model"].items():
+            print(f"  {m}: {e['score']}/6")
+    print(f"结论: {VERDICT_LABELS.get(ev['verdict'], ev['verdict'])}")
+    for r in ev["reasons"]:
+        print(f"  - {r}")
+    if path:
+        print(f"证据: {path}")
+    print("边界: 单次快照, 测不出间歇性/概率性替换; 指纹样本 <3 为 partial, 无置信分。")
+
+
+def cmd_check(args):
+    """Manual degrade check. Never switches accounts or notifies as an action."""
+    kinds = ("latency", "fingerprint", "capability", "full")
+    kind, rest = "full", list(args)
+    if rest and rest[0] in kinds:
+        kind, rest = rest[0], rest[1:]
+    ap = argparse.ArgumentParser(prog="codex-auto-switch check")
+    ap.add_argument("models", nargs="*", help="模型名（缺省按子命令选默认集）")
+    ap.add_argument("--source", choices=["codex", "pi"], default="codex",
+                    help="令牌来源: codex=当前 Codex 账号(默认), pi=skill 原路径")
+    ap.add_argument("--runs", type=int, default=None, help="指纹采样条数 1-3")
+    ap.add_argument("--count", type=int, default=250, help="指纹每条整数个数")
+    ap.add_argument("--no-control", action="store_true", help="指纹不跑 luna 对照组")
+    ap.add_argument("--json", action="store_true", help="机读输出（证据仍落盘）")
+    ap.add_argument("--out", default=None, help="证据 JSON 路径（默认 STATE_DIR/checks/）")
+    ap.add_argument("--no-save", action="store_true", help="不落盘证据")
+    a = ap.parse_args(rest)
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    cfg = load_config()
+    runs = max(1, min(3, a.runs or int(cfg.get("degrade_check_runs", 2))))
+    try:
+        ev, path = run_degrade_check(kind, a.models or None, a.source, runs,
+                                     a.count, a.no_control, cfg=cfg,
+                                     trigger="manual", save=not a.no_save,
+                                     out_path=a.out)
+    except _CheckUnavailable as e:
+        print(f"降智检测前置失败: {e}", file=sys.stderr)
+        return 2
+    if a.json:
+        print(json.dumps(ev, ensure_ascii=False, indent=1))
+    else:
+        _print_check_report(ev, path)
+    return 1 if ev["verdict"] == "degraded" else 0
+
+
+_CHECK_STATE = {"running": False}
+
+
+def _auto_degrade_check(cfg, trigger="after-switch"):
+    """Single-model check after a switch: notify + evidence only."""
+    level = cfg.get("degrade_check_level", "latency")
+    kind = level if level in DEGRADE_LEVELS else "latency"
+    model = cfg.get("degrade_check_model")
+    ev, path = run_degrade_check(kind, [model] if model else None, "codex",
+                                 int(cfg.get("degrade_check_runs", 2)), 250,
+                                 True, cfg=cfg, trigger=trigger, single_model=True)
+    v = ev["verdict"]
+    log(f"degrade-check[{level}] model={ev.get('auto_model')} verdict={v} "
+        f"account=…{ev['account_suffix']} evidence={path} reasons={ev['reasons']}")
+    if v in ("degraded", "suspicious"):
+        who = ev.get("account_email") or f"账号尾{ev['account_suffix']}"
+        notify(f"Codex 切号后降智检测：{'判降智' if v == 'degraded' else '可疑'}",
+               f"{who} 单模型 {ev.get('auto_model')} 检测{'判降智' if v == 'degraded' else '可疑'}："
+               + "；".join(ev["reasons"][:3]),
+               "critical" if v == "degraded" else "normal")
+    return ev
+
+
+def _schedule_degrade_check(cfg):
+    """Background single-flight auto check (watcher/TUI); never blocks switch."""
+    if DRY_RUN or not cfg.get("degrade_check_on_switch", True):
+        return
+    if _CHECK_STATE["running"]:
+        log("degrade-check(auto): already running, skip")
+        return
+    _CHECK_STATE["running"] = True
+
+    def worker():
+        try:
+            _auto_degrade_check(load_config())
+        except Exception as e:
+            log(f"WARN degrade-check(auto): {type(e).__name__}: {e}")
+        finally:
+            _CHECK_STATE["running"] = False
+
+    threading.Thread(target=worker, daemon=True).start()
+
+
+def _run_degrade_check_sync(cfg):
+    """Synchronous variant for the manual `switch` CLI (process exits after)."""
+    if DRY_RUN or not cfg.get("degrade_check_on_switch", True):
+        return
+    try:
+        _auto_degrade_check(cfg, trigger="manual-switch")
+    except _CheckUnavailable as e:
+        print(f"切号后降智检测跳过: {e}")
+    except Exception as e:
+        log(f"WARN degrade-check(manual-switch): {type(e).__name__}: {e}")
+
 
 def fmt_floor(v, cfg=None):
     return s("off", cfg) if v is None else f"{v}%"
@@ -4608,6 +5245,7 @@ def run_tui():
                         if load_config().get("restart_daemon", True):
                             restart_daemon_verified()
                         notify_switch(q, load_config())
+                        _schedule_degrade_check(load_config())
                         message = s("switched", load_config()).format(email=account_email(q['id'], q.get('name','')))
                     else:
                         message = s("switch_failed", load_config()).format(rc=r.returncode)
@@ -5131,6 +5769,8 @@ def main():
         return cmd_config(argv[1:])
     if argv and argv[0] == "sessions":
         return cmd_sessions(argv[1:])
+    if argv and argv[0] == "check":
+        return cmd_check(argv[1:])
     if argv and argv[0] == "tui":
         return run_tui()
     if not argv and sys.stdin.isatty() and sys.stdout.isatty():

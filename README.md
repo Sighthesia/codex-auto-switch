@@ -41,6 +41,16 @@ supporting feature so you can see why a switch happened (and to whom).
 - **No-account waiting** — if every account is exhausted, it notifies once
   (desktop notification) and re-checks every 2 minutes; as soon as any
   account's quota frees up it switches and resumes automatically.
+- **Degrade check** — `codex-auto-switch check` probes the current account for
+  model degradation in three layers: connectivity (per-model latency and
+  overload errors), fingerprint (Dubias number sampling judged by the official
+  `lmfpd` CLI, with a luna control), and capability (luna vs flagship on the
+  same questions). Run the full check or a single layer manually; every probe
+  is serial. After each successful switch one model (newest flagship by
+  default) is auto-checked in the background — notify + evidence under
+  `~/.local/state/codex-auto-switch/checks/` only, never a switch. Probe tokens
+  are read-only (current Codex account by default; `--source pi` uses pi's
+  openai-codex token).
 - **Resume notifications** — the switch notification lists the resumed
   session(s) (title + short id); a second notification fires only after a
   new rollout `task_complete` event for a Herdr pane (or when a headless
@@ -186,6 +196,10 @@ the detached watcher only while Codex is running).
 codex-auto-switch status            # all official accounts: 5h/7d usage + reset times
 codex-auto-switch status --watch    # refresh every 30s in place
 codex-auto-switch status --json     # machine-readable
+codex-auto-switch check             # degrade check, all three layers (serial, manual)
+codex-auto-switch check latency [model...]    # connectivity layer only
+codex-auto-switch check fingerprint <model>   # number fingerprint + official Dubias verdict
+codex-auto-switch check capability [model...] # capability differential (luna control)
 codex-auto-switch pool              # account pool: enabled/priority/thresholds
 codex-auto-switch pool disable <account>   # exclude from auto-switch candidates
 codex-auto-switch pool enable <account>
@@ -305,6 +319,11 @@ prefix), account email, or provider name.
 | `poll_sec` / `wait_poll_sec` / `trigger_cooldown_sec` / `quota_periodic_sec` | 15 / 120 / 600 / 300 | Detection loop, no-account recheck, per-pane trigger cooldown, periodic quota warning. |
 | `exit_when_idle` | `false` in code, `true` in the installed default config | Exit the watch loop when no Codex client is present (paired with the timer for on-demand startup). |
 | `idle_grace_sec` | `300` | How long to stay alive after the last Codex client disappears. |
+| `degrade_check_on_switch` | `true` | Auto-run a single-model degrade check after every successful switch (background, serial, never blocks the switch; skipped while one is running). |
+| `degrade_check_level` | `"latency"` | Auto-check depth: `latency` / `fingerprint` / `full` — still one model only. |
+| `degrade_check_model` | `null` | Model for the auto check; `null` = newest flagship, auto-picked. |
+| `degrade_check_runs` | `2` | Fingerprint samples 1–3 (3 for confidence scores; 2 is a partial verdict). |
+| `degrade_check_proxy` | `null` | Proxy for probe requests, e.g. `"http://127.0.0.1:10808"` (the systemd service usually has no proxy env, so auto checks rely on it); an `https_proxy` env var wins; `null` with no env = direct. |
 | `accounts.<id-or-email>` | — | Per-account overrides: `enabled` (false = never an auto-switch candidate; manual `switch` still allowed), `priority`, `min_five_hour_remaining`, `min_weekly_remaining` (explicit `null` = no floor for that account, overriding the global). |
 
 Example:
