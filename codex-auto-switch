@@ -4864,12 +4864,39 @@ def cycle(st, cfg, from_start=False):
         cur = current_provider_id()
         q = cc_quota(cur) if cur else None
         if q and q.get("ok") and ((q.get("five") or 0) >= 100 or (q.get("seven") or 0) >= 100):
-            if _notify_exhausted(st,
-                                 "当前账号额度已用完，但工具没有检测到会话因此中断，所以这次没有自动切号。如果某个会话界面确实显示额度不足，请手动切换到其他账号。",
-                                 key="last_quota_warn", throttle_sec=6 * 3600,
-                                 title="Codex 当前账号额度已用完"):
+            # Proactive switch: the current account is exhausted even
+            # though no session interruption was detected this cycle.
+            # Switch now (if a candidate exists) so the next turn does
+            # not start on a dead account; waiting sessions go through
+            # the normal handle_exhausted path so they also resume.
+            _waiting = st.get("waiting") or {}
+            _panes_now = {p["pane"] for p in panes}
+            _aff = {pane: sess for pane, sess in (_waiting.get("sessions") or {}).items()
+                    if pane in _panes_now or pane.startswith("sess:")}
+            _switched = False
+            _cands = []
+            if _aff:
+                _switched = handle_exhausted(st, _aff, cfg)
                 save_state(st)
-                log(f"WARN current account quota exhausted but no limit event seen: {q}")
+            else:
+                _results, _cands = scan_candidates(cfg, fresh=False)
+                if _cands:
+                    _prev_name = next((n for pid_, n in official_providers() if pid_ == cur), "")
+                    _prev_email = account_email(cur, _prev_name) if cur else ""
+                    _switched = switch_and_resume(_cands[0], [], st, cfg, _prev_email)
+                    save_state(st)
+                    if _switched and st.get("waiting"):
+                        st["waiting"] = None
+                        save_state(st)
+            if not _switched and not _aff:
+                _body = ("当前账号额度已用完，自动切换没有成功，工具会继续检测重试。如果会话界面显示额度不足，请稍等或手动切换账号。"
+                         if _cands else
+                         "当前账号额度已用完，暂时没有其他可用账号可以切换。如果某个会话界面显示额度不足，请等其他账号额度恢复（工具会继续检测并自动切号）。")
+                if _notify_exhausted(st, _body,
+                                     key="last_quota_warn", throttle_sec=6 * 3600,
+                                     title="Codex 当前账号额度已用完"):
+                    save_state(st)
+                    log(f"WARN current account quota exhausted but no limit event seen: {q}")
     return bool(panes)
 
 def main():
