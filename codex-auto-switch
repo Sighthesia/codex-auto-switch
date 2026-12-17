@@ -136,14 +136,24 @@ def _notify_windows(title, body):
     import base64
     enc = base64.b64encode(ps.encode("utf-16le")).decode()
     env = dict(os.environ, CAW_NOTIFY_TITLE=str(title), CAW_NOTIFY_BODY=str(body))
-    subprocess.run(["powershell", "-NoProfile", "-EncodedCommand", enc],
-                   timeout=15, capture_output=True, env=env)
+    try:
+        r = subprocess.run(["powershell", "-NoProfile", "-EncodedCommand", enc],
+                           timeout=15, capture_output=True, text=True, env=env)
+    except Exception as e:
+        log(f"WARN notify windows: {e}")
+        return False
+    if r.returncode != 0:
+        log(f"WARN notify windows rc={r.returncode} err={(r.stderr or '').strip()[:200]}")
+        return False
+    return True
 
 def notify(title, body, urgency="critical"):
     """Deliver a desktop notification; True only when actually handed to
     the OS (callers use this to avoid starting throttle clocks on a
     notification that never arrived). Failures are logged, not swallowed."""
     if not CFG.get("notify", True):
+        return False
+    if DRY_RUN:
         return False
     try:
         exe = shutil.which("notify-send")
@@ -165,8 +175,7 @@ def notify(title, body, urgency="critical"):
                 return False
             return True
         if sys.platform.startswith("win") and shutil.which("powershell"):
-            _notify_windows(title, body)
-            return True
+            return _notify_windows(title, body)
         log("WARN notify: no notification backend (notify-send/osascript/powershell) found")
     except Exception as e:
         log(f"WARN notify: {e}")
@@ -606,10 +615,35 @@ def load_state():
         return {}
 
 def save_state(st):
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
-    tmp = STATE_FILE.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(st, indent=1, ensure_ascii=False), encoding="utf-8")
-    os.replace(tmp, STATE_FILE)
+    # Best-effort: a failed save must not abort the cycle that produced the
+    # state (throttle keys etc. are re-derivable next cycle; the in-memory
+    # dict stays authoritative). switch_times is unioned with the on-disk
+    # copy so a manual/external switch recorded by another process (or an
+    # older watcher copy) is never rolled back by this writer.
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        try:
+            disk = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            disk = {}
+        if isinstance(disk, dict) and isinstance(st, dict):
+            now_s = time.time()
+            merged = sorted(
+                {float(t) for t in (disk.get("switch_times") or [])
+                 if isinstance(t, (int, float))}
+                | {float(t) for t in (st.get("switch_times") or [])
+                   if isinstance(t, (int, float))})
+            merged = [t for t in merged if now_s - t < 3600]
+            if merged or st.get("switch_times") or disk.get("switch_times"):
+                st["switch_times"] = merged
+        tmp = STATE_FILE.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(st, indent=1, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, STATE_FILE)
+    except Exception as e:
+        try:
+            log(f"WARN save_state: {e}")
+        except Exception:
+            pass
 
 # ---------------- CC Switch ----------------
 
@@ -626,11 +660,17 @@ def official_providers():
     return [(i, i) for i in FALLBACK_OFFICIAL]
 
 def current_provider_id():
-    con = sqlite3.connect(f"file:{CC_DB}?mode=ro", uri=True)
-    row = con.execute(
-        "SELECT id FROM providers WHERE app_type='codex' AND is_current=1").fetchone()
-    con.close()
-    return row[0] if row else None
+    try:
+        con = sqlite3.connect(f"file:{CC_DB}?mode=ro", uri=True)
+        try:
+            row = con.execute(
+                "SELECT id FROM providers WHERE app_type='codex' AND is_current=1").fetchone()
+        finally:
+            con.close()
+        return row[0] if row else None
+    except Exception as e:
+        log(f"WARN current_provider_id db: {e}")
+        return None
 
 QUOTA_LOCK_FILE = STATE_DIR / "quota.lock"
 _QUOTA_RECENT = {}   # provider_id -> (timestamp, quota dict); collapses bursty repeat queries
@@ -1429,10 +1469,13 @@ def check_resume_watch(st, cfg):
         code = _rollout_completion_since(rpath, roff)
         if code is not None:
             log(f"resume rollout task_complete pane={pane} session={(w.get('sid') or '')[:8]} code={code or 'ok'} dt={now - started:.0f}s")
-            if code:
+            if code and _is_usage_limit_code(code):
                 st.setdefault("resume_rehit_pending", {})[w.get("sid") or pane] = {
                     "pane": pane, "sid": w.get("sid") or "", "code": code, "ts": now}
                 log(f"resume limit re-hit pending pane={pane} session={(w.get('sid') or '')[:8]} code={code}")
+            elif code:
+                _notify_resume_failed(st,
+                                      f"会话 {_session_label(w.get('sid'))} 续跑以错误结束（{code}），请检查 pane {pane} 后手动继续。")
             else:
                 _notify_resume_done(w)
             del watch[key]
@@ -1454,20 +1497,32 @@ def check_resume_watch(st, cfg):
         if (status in ("idle", "done") and not w.get("seen_busy")
                 and not w.get("seen_activity") and now - started >= 120):
             if not w.get("resent_silence"):
-                # Slow starts (daemon settle/queue) look like dead prompts:
-                # resend once and keep watching before alarming.
-                w["resent_silence"] = True
-                w["silence_since"] = now
-                text = w.get("prompt") or render_prompt(
-                    str(cfg.get("continue_prompt", "continue")),
-                    {"id": "", "name": w.get("email", "")}, "", pane)
-                log(f"WARN resume not started pane={pane} status={status}; resending prompt once")
-                try:
-                    r = run(["herdr", "agent", "prompt", pane, text], timeout=60)
-                    log(f"resume resend pane={pane} rc={r.returncode}")
-                except Exception as e:
-                    log(f"WARN resume resend pane={pane}: {e}")
-                changed = True
+                # Final gate before any resend: never continue a session
+                # whose last completed turn is known not to be a usage
+                # limit (e.g. the user resumed and finished it meanwhile).
+                _last_r = _last_completion_code(rpath) if rpath else None
+                if _last_r is not None and not _is_usage_limit_code(_last_r):
+                    log(f"SKIP resume resend pane={pane} session={(w.get('sid') or '')[:8]} last completion code={_last_r or 'ok'} not a usage limit")
+                    del watch[key]
+                    changed = True
+                else:
+                    # Slow starts (daemon settle/queue) look like dead prompts:
+                    # resend once and keep watching before alarming.
+                    w["resent_silence"] = True
+                    w["silence_since"] = now
+                    text = w.get("prompt") or render_prompt(
+                        str(cfg.get("continue_prompt", "continue")),
+                        {"id": "", "name": w.get("email", "")}, "", pane)
+                    log(f"WARN resume not started pane={pane} status={status}; resending prompt once")
+                    if DRY_RUN:
+                        log(f"DRY-RUN would resend resume prompt pane={pane}")
+                    else:
+                        try:
+                            r = run(["herdr", "agent", "prompt", pane, text], timeout=60)
+                            log(f"resume resend pane={pane} rc={r.returncode}")
+                        except Exception as e:
+                            log(f"WARN resume resend pane={pane}: {e}")
+                    changed = True
             elif now - w.get("silence_since", now) >= 300:
                 log(f"WARN resume not started pane={pane} status={status} after resend")
                 _notify_resume_failed(st,
@@ -1501,15 +1556,26 @@ def cleanup_exec_running(st):
                    f"会话 {_session_label(sid)} 已运行超过 6 小时，已停止跟踪；日志 {info.get('log', '')}",
                    "normal")
         else:
-            w = {"sid": sid, "email": info.get("email", ""), "started": started}
-            _notify_resume_done(w, headless=True)
+            # A turn that ended on a usage limit again is not a completed
+            # resume: suppress the done notice and let the main detection
+            # (fresh limit event in the rollout) drive switch/waiting.
+            _ti = thread_info(sid)
+            _last_e = _last_completion_code(_ti[0]) if _ti else None
+            if _last_e is not None and _is_usage_limit_code(_last_e):
+                log(f"exec resume ended on usage limit session={sid[:8]} code={_last_e}; main detection will handle")
+            else:
+                w = {"sid": sid, "email": info.get("email", ""), "started": started}
+                _notify_resume_done(w, headless=True)
         del running[sid]
         changed = True
     if changed:
         save_state(st)
 
 def _tail_has_fresh_limit_event(path, since_ts):
-    """True if the rollout tail holds a usage-limit task_complete at/after since_ts."""
+    """True iff the LAST task_complete in the rollout tail is a usage-limit
+    completion at/after since_ts. An earlier limit followed by a normal
+    completion (user resumed and finished meanwhile) must not re-trigger:
+    the last-completion gate used before every continue applies here too."""
     try:
         size = os.path.getsize(path)
         with open(path, "rb") as f:
@@ -1517,8 +1583,9 @@ def _tail_has_fresh_limit_event(path, since_ts):
             data = f.read()
     except OSError:
         return False
+    last_code, last_ts = None, 0
     for raw in data.splitlines():
-        if b"codex_error_info" not in raw:
+        if b"task_complete" not in raw:
             continue
         try:
             obj = json.loads(raw)
@@ -1529,17 +1596,13 @@ def _tail_has_fresh_limit_event(path, since_ts):
         payload = obj.get("payload") or {}
         if payload.get("type") != "task_complete":
             continue
-        code = ((payload.get("error") or {}).get("codex_error_info") or "")
-        if not _is_usage_limit_code(code):
-            continue
+        last_code = ((payload.get("error") or {}).get("codex_error_info") or "")
         ts_raw = obj.get("timestamp") or ""
         try:
-            ts = datetime.fromisoformat(ts_raw.replace("Z", "+00:00")).timestamp()
+            last_ts = datetime.fromisoformat(str(ts_raw).replace("Z", "+00:00")).timestamp()
         except Exception:
-            ts = 0
-        if ts >= since_ts:
-            return True
-    return False
+            last_ts = 0
+    return bool(last_code and _is_usage_limit_code(last_code) and last_ts >= since_ts)
 
 def _is_subagent_thread(sid):
     """Multi-agent sub-agent threads (thread_source='subagent' and/or a
@@ -1568,7 +1631,11 @@ def scan_recent_limit_sessions(st, exclude_sessions, window_sec):
     a fresh usage-limit completion. Returns list of session ids."""
     now = time.time()
     since = now - max(60, int(window_sec))
-    running = set((st.get("exec_running") or {}).keys())
+    # exec_pending sessions are already being resumed by the exec driver;
+    # re-detecting them here would only re-query quota and re-enter the
+    # exhausted path for the same event while retries are in flight.
+    running = (set((st.get("exec_running") or {}).keys())
+               | set((st.get("exec_pending") or {}).keys()))
     out = []
     try:
         con = sqlite3.connect(f"file:{STATE_DB}?mode=ro", uri=True)
@@ -2228,6 +2295,9 @@ def _try_spawn_exec(sid, st):
     entry = (st.get("exec_pending") or {}).get(sid)
     if not entry:
         return False
+    if DRY_RUN:
+        log(f"DRY-RUN would spawn exec resume session={sid[:8]}")
+        return False
     info = thread_info(sid)
     cwd = (info[1] if info else entry.get("cwd")) or ""
     try:
@@ -2240,6 +2310,9 @@ def _try_spawn_exec(sid, st):
         logf = open(log_path, "ab")
     except OSError as e:
         log(f"WARN exec resume log open {log_path}: {e}")
+        entry["pid"] = None
+        entry["next_try"] = time.time() + 20
+        save_state(st)
         return False
     cmd = ["codex", "exec", "resume", "--skip-git-repo-check", sid, entry.get("prompt", "continue")]
     exe = shutil.which("codex")
@@ -2251,6 +2324,13 @@ def _try_spawn_exec(sid, st):
                              stderr=subprocess.STDOUT, start_new_session=True)
     except Exception as e:
         log(f"ERROR exec resume spawn session={sid[:8]}: {e}")
+        try:
+            logf.close()
+        except Exception:
+            pass
+        entry["pid"] = None
+        entry["next_try"] = time.time() + 20
+        save_state(st)
         return False
     entry["pid"] = p.pid
     entry["attempt_start"] = time.time()
@@ -2331,6 +2411,23 @@ def process_exec_pending(st, cfg):
             changed = True
             continue
         if time.time() >= e.get("next_try", 0):
+            # Final gate before every spawn (retries included): the user
+            # may have resumed and finished the session meanwhile, and a
+            # parked entry (backend was "none") must not fire days later.
+            _ti = thread_info(sid)
+            _last_sp = _last_completion_code(_ti[0]) if _ti else None
+            if _last_sp is not None and not _is_usage_limit_code(_last_sp):
+                log(f"SKIP exec resume spawn session={sid[:8]} last completion code={_last_sp or 'ok'} not a usage limit; dropping pending")
+                del pending[sid]
+                changed = True
+                continue
+            if e.get("attempts", 0) >= 12 or (e.get("first_try") and time.time() - e["first_try"] > 600):
+                log(f"ERROR exec resume gave up before spawn session={sid[:8]} attempts={e.get('attempts')} log={e.get('log', '')}")
+                _notify_resume_failed(st,
+                                      f"会话 {_session_label(sid)} 自动续跑多次失败，请手动运行 codex resume {sid}。")
+                del pending[sid]
+                changed = True
+                continue
             _try_spawn_exec(sid, st)
     if changed:
         save_state(st)
@@ -2461,7 +2558,7 @@ def _resume_herdr_panes(pane_ids, candidate, previous_email, cfg, st=None, pane_
             if r.returncode != 0:
                 log(f"WARN continue pane={pane} rc={r.returncode}")
                 _notify_resume_failed(st,
-                                      f"会话 {_session_label(sid_for_watch)} 续跑提示发送失败（rc={r.returncode}）；工具将继续检测重试，长时间无进展再检查 pane {pane} 后手动继续。")
+                                      f"会话 {_session_label(sid_for_watch)} 续跑提示发送失败（rc={r.returncode}），请检查 pane {pane} 后手动继续。")
                 continue
             def _rollout_grew():
                 if not rollout_path_watch:
@@ -2482,11 +2579,15 @@ def _resume_herdr_panes(pane_ids, candidate, previous_email, cfg, st=None, pane_
                 _tries += 1
                 st_now = pane_status(pane).get("agent_status")
             if st_now in ("idle", "done") and not _rollout_grew():
-                log(f"continue pane={pane} not started (status={st_now}); resending once")
-                r2 = run(["herdr", "agent", "prompt", pane, text], timeout=60)
-                log(f"continue pane={pane} resend rc={r2.returncode}")
-                time.sleep(2)
-                st_now = pane_status(pane).get("agent_status")
+                _last_r2 = _last_completion_code(rollout_path_watch) if rollout_path_watch else None
+                if _last_r2 is not None and not _is_usage_limit_code(_last_r2):
+                    log(f"SKIP continue resend pane={pane} last completion code={_last_r2 or 'ok'} not a usage limit")
+                else:
+                    log(f"continue pane={pane} not started (status={st_now}); resending once")
+                    r2 = run(["herdr", "agent", "prompt", pane, text], timeout=60)
+                    log(f"continue pane={pane} resend rc={r2.returncode}")
+                    time.sleep(2)
+                    st_now = pane_status(pane).get("agent_status")
             busy = st_now not in ("idle", "done", "blocked", None, "")
             if busy:
                 log(f"continue pane={pane} queued status={st_now}")
@@ -2499,7 +2600,7 @@ def _resume_herdr_panes(pane_ids, candidate, previous_email, cfg, st=None, pane_
         except Exception as e:
             log(f"WARN continue pane={pane}: {e}")
             _notify_resume_failed(st,
-                                  f"会话 {_session_label((pane_sessions or {}).get(pane, ''))} 续跑提示发送异常（{e}）；工具将继续检测重试，长时间无进展再检查 pane {pane} 后手动继续。")
+                                  f"会话 {_session_label((pane_sessions or {}).get(pane, ''))} 续跑提示发送异常（{e}），请检查 pane {pane} 后手动继续。")
 
 def handle_resume_only(st, affected, cfg):
     """Current account is healthy because a switch just happened, but
@@ -2560,16 +2661,30 @@ def switch_and_resume(candidate, pane_ids, st, cfg, previous_email="", exec_sess
     if DRY_RUN:
         log(f"DRY-RUN would prompt {cfg.get('continue_prompt')!r} to panes: {pane_ids} exec_sessions: {list(exec_sessions)}")
         return True
-    r = run(["cc-switch", "-a", "codex", "provider", "switch", candidate["id"]], timeout=120)
-    if r.returncode != 0:
-        log(f"ERROR switch failed rc={r.returncode} out={r.stdout[:200]} err={r.stderr[:200]}")
+    try:
+        r = run(["cc-switch", "-a", "codex", "provider", "switch", candidate["id"]], timeout=120)
+        switch_rc = r.returncode
+        switch_detail = f"rc={switch_rc}"
+    except Exception as e:
+        # A CLI timeout/hang must surface as an ordinary switch failure
+        # (notice + waiting restored by the caller), not propagate and
+        # silently drop the exhausted sessions after the progress notice.
+        r = None
+        switch_rc = None
+        switch_detail = f"{type(e).__name__}: {e}"
+    if switch_rc != 0:
+        if r is not None:
+            log(f"ERROR switch failed rc={switch_rc} out={r.stdout[:200]} err={r.stderr[:200]}")
+        else:
+            log(f"ERROR switch failed ({switch_detail})")
         if now - st.get("last_switch_fail_warn", 0) > 3600:
             if notify("Codex 切号未能完成",
-                      f"切换到 {account_email(candidate['id'], candidate.get('name', ''))} 失败（rc={r.returncode}），会话尚未恢复；请人工检查后重试。"):
+                      f"切换到 {account_email(candidate['id'], candidate.get('name', ''))} 失败（{switch_detail}），会话尚未恢复；请人工检查后重试。"):
                 st["last_switch_fail_warn"] = now
         return False
     recent.append(now)
     st["switch_times"] = recent
+    st["_last_current_account"] = candidate["id"]
     prompt_template = cfg.get("continue_prompt", "continue")
     backend = cfg.get("resume_backend", "auto")
     will_resume = (cfg.get("auto_continue", True)
@@ -2586,7 +2701,9 @@ def switch_and_resume(candidate, pane_ids, st, cfg, previous_email="", exec_sess
         resume_ids.extend(exec_sids)
     notify_switch(candidate, cfg, sessions=resume_ids)
     if cfg.get("restart_daemon", True):
-        restart_daemon_verified()
+        if not restart_daemon_verified() and (herdr_panes or exec_sids):
+            _notify_resume_failed(st,
+                                  f"已切换到 {account_email(candidate['id'], candidate.get('name', ''))}，但 Codex daemon 重启未能确认恢复，续跑可能延迟；请检查 daemon 与会话界面，长时间无进展请手动继续。")
     else:
         log("SKIP daemon restart (restart_daemon=false)")
     run_merge_after_switch(cfg)
@@ -2656,7 +2773,14 @@ def handle_exhausted(st, affected, cfg):
                   f"已检测到当前账号额度耗尽，正在为 {len(affected or {})} 个会话查找可用账号（约需30秒）。选定后会通知切到的账号；没有可用账号也会说明最早恢复时间，请稍候。",
                   "normal"):
             st["last_switch_progress_warn"] = time.time()
-    results, cands = scan_candidates(cfg, fresh=False)
+    try:
+        results, cands = scan_candidates(cfg, fresh=False)
+    except Exception as e:
+        # The progress notice promised an outcome; a scan failure must
+        # still park the sessions in waiting with an explanation instead
+        # of propagating silently after that promise.
+        log(f"ERROR candidate scan: {type(e).__name__}: {e}")
+        results, cands = [], []
     for q in results:
         log(f"scan {q['name']} ok={q['ok']} five={q['five']} seven={q['seven']} cur={q['current']}")
 
@@ -4730,13 +4854,15 @@ def run_tui():
 
 def _waiting_due(st, cfg, now):
     """Waiting recheck is due at the earliest known quota reset (the first
-    moment recovery is possible); falls back to wait_poll_sec polling
-    only while no reset time is known. No periodic scans in between."""
+    moment recovery is possible); afterwards it falls back to wait_poll_sec
+    polling. (Once the reset time has passed the account may still be
+    unusable on its weekly window — re-scanning every poll cycle then
+    would burn a ~35s live scan per minute for nothing.)"""
     waiting = st.get("waiting") or {}
     er = parse_iso(waiting.get("earliest_reset") or "")
-    if er is not None:
-        return now >= er.timestamp()
-    return now - st.get("last_wait_scan", 0) >= cfg.get("wait_poll_sec", WAIT_POLL_SEC)
+    if er is not None and now < er.timestamp():
+        return False
+    return now - st.get("last_wait_scan", 0) >= (cfg.get("wait_poll_sec", WAIT_POLL_SEC) or WAIT_POLL_SEC)
 
 def cycle(st, cfg, from_start=False):
     cleanup_exec_running(st)
@@ -4745,6 +4871,33 @@ def cycle(st, cfg, from_start=False):
     panes = codex_panes()
     registered = [p for p in panes if p["session"]]
     by_session = {p["session"]: p for p in registered}
+    # External/manual switch detection: the current account changed since
+    # the last cycle without this watcher switching it (CLI/TUI manual
+    # switch, CC Switch GUI, or a switch while the watcher was down).
+    # Record it like an own switch (resume-only window/guard) and resume
+    # any waiting sessions on the new account instead of stranding them
+    # until the old earliest-reset time. Own switches set
+    # _last_current_account in switch_and_resume, so they never re-fire.
+    _cur_now = current_provider_id()
+    if _cur_now and st.get("_last_current_account") and _cur_now != st.get("_last_current_account"):
+        log(f"EVENT account changed {str(st.get('_last_current_account'))[:8]} -> {_cur_now[:8]} (manual/external switch presumed)")
+        st["switch_times"] = list(st.get("switch_times") or []) + [time.time()]
+        st["_last_current_account"] = _cur_now
+        _waiting_ext = st.get("waiting") or {}
+        if _waiting_ext:
+            _panes_now_ext = {p["pane"] for p in panes}
+            _aff_ext = {pane: sess for pane, sess in (_waiting_ext.get("sessions") or {}).items()
+                        if pane in _panes_now_ext or pane.startswith("sess:")}
+            if _aff_ext:
+                st["waiting"] = None
+                save_state(st)
+                if cfg.get("auto_continue", True) and cfg.get("resume_backend", "auto") != "none":
+                    handle_resume_only(st, _aff_ext, cfg)
+                else:
+                    log(f"account changed while waiting: sessions={sorted(_aff_ext)} not resumed (auto_continue/backend config)")
+        save_state(st)
+    elif _cur_now:
+        st["_last_current_account"] = _cur_now
     hit_sessions = scan_rollouts(st, [p["session"] for p in registered], from_start=from_start)
     affected = {}
     strong_keys = set()  # rollout usage-limit event evidence (vs pane-text markers)
@@ -4779,6 +4932,17 @@ def cycle(st, cfg, from_start=False):
         else:
             log(f"EVENT pane marker pane={p['pane']} session={sid}")
         affected[p["pane"]] = sid
+        # Promote a marker hit to strong evidence when the session's last
+        # completed turn actually ended on a usage limit (its rollout
+        # event was already consumed by an earlier cycle, e.g. before a
+        # periodic/manual switch). This is the same criterion the final
+        # continue gate applies, so promotion cannot resume a session
+        # that finished normally.
+        if sid:
+            _ti_m = thread_info(sid)
+            if _ti_m and _is_usage_limit_code(_last_completion_code(_ti_m[0])):
+                strong_keys.add(p["pane"])
+                log(f"EVENT pane marker promoted strong pane={p['pane']} session={sid[:8]} (last completion usage limit)")
     if cfg.get("resume_backend", "auto") in ("auto", "exec"):
         # Pane-less detection (e.g. no Herdr): fresh limit events straight
         # from recently-updated threads' rollouts.
@@ -4808,11 +4972,16 @@ def cycle(st, cfg, from_start=False):
             log(f"ACTION daemon start before reconnect pane={p['pane']}")
             healthy = start_daemon_verified()
         removed = cleanup_stale_daemon_sockets()
-        if healthy:
-            log(f"ACTION reconnect pane={p['pane']} (stale sockets cleaned={removed}, Ctrl+R)")
-            run(["herdr", "agent", "send-keys", p["pane"], "ctrl+r"], timeout=20)
-        else:
+        if not healthy:
             log(f"WARN reconnect pane={p['pane']} skipped: daemon not running (stale sockets cleaned={removed})")
+        elif DRY_RUN:
+            log(f"DRY-RUN would reconnect pane={p['pane']} (Ctrl+R)")
+        else:
+            log(f"ACTION reconnect pane={p['pane']} (stale sockets cleaned={removed}, Ctrl+R)")
+            try:
+                run(["herdr", "agent", "send-keys", p["pane"], "ctrl+r"], timeout=20)
+            except Exception as e:
+                log(f"WARN reconnect send-keys pane={p['pane']}: {e}")
         cooldowns[rkey] = now
         save_state(st)
     if affected:
@@ -4863,6 +5032,21 @@ def cycle(st, cfg, from_start=False):
                 save_state(st)
             else:
                 log("IGNORE trigger: current account quota not exhausted (false marker)")
+                # Strong evidence with no recorded switch: the session's
+                # last turn really ended on a limit, yet the current
+                # account shows quota (reset window, a switch this tool
+                # did not record, or lagging quota data). Stay silent =
+                # stranded forever at the limit dialog; resume-only here
+                # could fire doomed continues against a lagging quota
+                # reading. Notify (throttled) instead; a later recorded
+                # switch re-enables resume-only via marker promotion.
+                if (strong_affected and cfg.get("auto_continue", True)
+                        and cfg.get("resume_backend", "auto") != "none"):
+                    _labels_su = "、".join(_session_label(s) for s in sorted(set(strong_affected.values())))
+                    if _notify_exhausted(st,
+                                         f"会话 {_labels_su or '?'} 因额度不足中断，但当前账号额度未显示耗尽，工具未自动切号或续跑；若会话仍停在额度不足，请手动切换账号或在会话里继续，工具检测到切号后会自动续跑未完成的会话。",
+                                         key="last_quota_warn", throttle_sec=6 * 3600):
+                        save_state(st)
             return bool(panes)
         handle_exhausted(st, affected, cfg)
         save_state(st)
@@ -4884,6 +5068,11 @@ def cycle(st, cfg, from_start=False):
         save_state(st)
         cur = current_provider_id()
         q = cc_quota(cur) if cur else None
+        if q and not q.get("ok"):
+            if _notify_exhausted(st,
+                                 f"当前账号额度暂时查不到（{q.get('error') or 'unknown error'}），工具暂时无法自动切号，会继续重试查询，不用你现在处理。",
+                                 key="last_quota_query_warn", throttle_sec=3600):
+                save_state(st)
         if q and q.get("ok") and ((q.get("five") or 0) >= 100 or (q.get("seven") or 0) >= 100):
             # Proactive switch: the current account is exhausted even
             # though no session interruption was detected this cycle.
@@ -5007,6 +5196,9 @@ def main():
             save_state(st)
         except Exception as e:
             log(f"ERROR cycle: {type(e).__name__}: {e}")
+            # Persist offsets/throttle keys advanced before the failure so
+            # the next cycle does not replay the same event/outcome.
+            save_state(st)
             present = True  # never idle-exit on error
         if args.once:
             break
