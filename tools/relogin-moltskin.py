@@ -1010,13 +1010,18 @@ def login_chatgpt_web(mk, pid, email, password, totp_secret, manual_timeout=600,
     # Reuse an existing ChatGPT page on resume instead of piling up a new
     # tab every attempt (pause-on-error keeps the previous page open).
     tid = None
-    for _pg in mk.list_pages(pid):
+    _pages = mk.list_pages(pid)
+    # Prefer an in-progress auth page (password/MFA steps) over a home
+    # page: resuming mid-flow beats restarting from the home screen.
+    _ordered = sorted(_pages, key=lambda p: 0 if "auth.openai.com" in (p.get("url") or "") else 1)
+    for _pg in _ordered:
         _cand = _pg.get("target_id") or ""
-        if _cand and str(_pg.get("url") or "").startswith("https://chatgpt.com"):
+        _u = str(_pg.get("url") or "")
+        if _cand and (_u.startswith("https://chatgpt.com") or "auth.openai.com" in _u):
             try:
                 mk.js(pid, _cand, "1+1")
                 tid = _cand
-                log("  复用已有的 ChatGPT 页面继续登录")
+                log("  复用已有的登录页面继续登录")
                 break
             except Exception:
                 continue
@@ -1053,6 +1058,16 @@ def login_chatgpt_web(mk, pid, email, password, totp_secret, manual_timeout=600,
                     f"Moltskin 浏览器未运行或页面不可用（{_err}），已暂停。"
                     "重新运行同一命令将重新拉起浏览器后继续。")
             time.sleep(0.5)
+            continue
+        if url.startswith("chrome-error://"):
+            # Dead-connection error page (proxy reset etc.): reload and
+            # let the next poll re-read the recovered page.
+            log("  WARN 页面连接失败（chrome-error），重新加载…")
+            try:
+                mk.js(pid, tid, "location.reload()")
+            except Exception:
+                pass
+            time.sleep(2.0)
             continue
         # Already logged in: on chatgpt.com, no login/email/password prompt.
         if (url.startswith("https://chatgpt.com") and not st.get("login_btn")
