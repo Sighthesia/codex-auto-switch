@@ -366,6 +366,11 @@ _STR = {
         "add_cancelled": "已取消新增账号",
         "add_pending": "新增中",
         "pending_hint": "新增进行中，稍后再操作",
+        "pend_paused": "已暂停，待继续",
+        "pend_resume_hint": "Enter 继续 · x 删除占位",
+        "pend_removed": "已删除占位: {email}",
+        "pend_no_cred": "占位记录缺少凭据，请删除后重新新增",
+        "pend_resuming": "正在继续新增 {email}…",
         "confirm_delete": "确认删除账号 {email}？将删除 CC Switch 卡片与登录记录（Moltskin 配置保留）y 确认 · n/Esc 取消",
         "delete_running": "正在删除账号 {email}…",
         "delete_done": "已删除账号：{summary}",
@@ -456,6 +461,11 @@ _STR = {
         "add_cancelled": "Add account cancelled",
         "add_pending": "Adding",
         "pending_hint": "Add in progress — please wait",
+        "pend_paused": "Paused — Enter to resume",
+        "pend_resume_hint": "Enter resume · x remove placeholder",
+        "pend_removed": "Placeholder removed: {email}",
+        "pend_no_cred": "Placeholder has no stored credential — remove it and add again",
+        "pend_resuming": "Resuming add for {email}…",
         "confirm_delete": "Delete account {email}? Removes CC Switch card and login record (Moltskin profile kept). y confirm · n/Esc cancel",
         "delete_running": "Deleting account {email}…",
         "delete_done": "Deleted account: {summary}",
@@ -3666,6 +3676,52 @@ def _single_quota_worker(holder, provider_id):
     except Exception as e:  # noqa: BLE001
         holder["error"] = str(e)[:160]
 
+def _pending_adds_path():
+    return STATE_DIR / "pending-adds.json"
+
+def _load_pending_adds():
+    try:
+        d = json.loads(_pending_adds_path().read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+def _save_pending_adds(d):
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    p = _pending_adds_path()
+    tmp = p.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(d, ensure_ascii=False, indent=1), encoding="utf-8")
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp, p)
+    try:
+        os.chmod(p, 0o600)
+    except OSError:
+        pass
+
+def _pending_add_put(email, credential, status="running", stage=""):
+    d = _load_pending_adds()
+    d[str(email).strip().lower()] = {
+        "email": str(email).strip(), "credential": str(credential).strip(),
+        "status": status, "stage": stage, "updated": time.time()}
+    _save_pending_adds(d)
+
+def _pending_add_update(email, **kw):
+    d = _load_pending_adds()
+    rec = d.get(str(email).strip().lower())
+    if rec is None:
+        return
+    rec.update(kw)
+    rec["updated"] = time.time()
+    _save_pending_adds(d)
+
+def _pending_add_remove(email):
+    d = _load_pending_adds()
+    if d.pop(str(email).strip().lower(), None) is not None:
+        _save_pending_adds(d)
+
 def _add_account_worker(holder, script, credential):
     try:
         rc = _run_streaming(holder, [sys.executable, str(script), "--add", "-"],
@@ -3830,11 +3886,22 @@ def run_tui():
 
         def build_rows():
             rows = [{"kind": "account", "q": q} for q in results]
-            if add_worker["thread"] is not None and add_worker.get("email"):
-                _em = add_worker["email"]
+            # Persistent placeholders: one per credential ever entered whose
+            # account has not been created yet (running or paused-on-error).
+            _real_emails = {(q.get("email") or "").lower() for q in results}
+            _pend_all = _load_pending_adds()
+            for _k in sorted(_pend_all):
+                _rec = _pend_all[_k]
+                _em = _rec.get("email") or _k
+                if _em.lower() in _real_emails:
+                    continue
+                _running = (add_worker["thread"] is not None
+                            and (add_worker.get("email") or "").lower() == _em.lower())
                 rows.append({"kind": "account", "q": {
-                    "id": "__pending_add__", "name": _em, "email": _em, "ok": False,
-                    "_pending": True, "five": None, "seven": None, "plan": "",
+                    "id": f"__pending_add__:{_em.lower()}", "name": _em, "email": _em,
+                    "ok": False, "_pending": True, "_running": _running,
+                    "_stage": _rec.get("stage") or "",
+                    "five": None, "seven": None, "plan": "",
                     "login_at": None, "providers": None, "queried_at": None}})
             rows.append({"kind": "section", "key": "sec_actions"})
             rows.append({"kind": "action", "key": "check_update", "label": s("row_check_update", cfg),
@@ -3866,7 +3933,9 @@ def run_tui():
 
         def account_state(q, cfg_now, cand_ids, cur):
             if q.get("_pending"):
-                return (add_worker.get("stage") or s("add_running", cfg_now)), pair(3)
+                if q.get("_running"):
+                    return (add_worker.get("stage") or s("add_running", cfg_now)), pair(3)
+                return (q.get("_stage") or s("pend_paused", cfg_now)), pair(3)
             if q.get("_loading"):
                 return s("st_loading", cfg_now), pair(3)
             _sk = q.get("snap_state")
@@ -4014,10 +4083,14 @@ def run_tui():
                             cx += _disp_width(txt)
 
                     if q.get("_pending"):
-                        _elapsed = time.time() - (add_worker.get("started_at") or time.time())
-                        _stage = (add_worker.get("stage") or s("add_running", cfg))[:52]
-                        right1 = [(spin + " " + _stage, pair(3))]
-                        right2 = [(f"{int(_elapsed // 60)}:{int(_elapsed % 60):02d} · {s('add_pending', cfg)}", pair(3))]
+                        if q.get("_running"):
+                            _elapsed = time.time() - (add_worker.get("started_at") or time.time())
+                            _stage = (add_worker.get("stage") or s("add_running", cfg))[:52]
+                            right1 = [(spin + " " + _stage, pair(3))]
+                            right2 = [(f"{int(_elapsed // 60)}:{int(_elapsed % 60):02d} · {s('add_pending', cfg)}", pair(3))]
+                        else:
+                            right1 = [((q.get("_stage") or s("pend_paused", cfg))[:52], pair(3))]
+                            right2 = [(s("pend_resume_hint", cfg), pair(3))]
                     elif loading:
                         right1 = [(spin + " " + s("st_loading", cfg), pair(3))]
                         right2 = [(f"{spin} {s('loading_hint', cfg)}", pair(3))]
@@ -4213,10 +4286,15 @@ def run_tui():
                 status, detail = add_worker["result"] or ("err", "")
                 cfg_now = load_config()
                 if status == "ok":
+                    if add_worker.get("email"):
+                        _pending_add_remove(add_worker["email"])
                     message = s("add_done", cfg_now).format(summary=detail)
                     after_load_msg = message
                     start_load(initial=False, force=True)
                 else:
+                    if add_worker.get("email"):
+                        _pending_add_update(add_worker["email"], status="paused",
+                                            stage=(detail or "")[:120])
                     message = s("add_failed", cfg_now).format(err=detail)
             if delete_worker["thread"] is not None and not delete_worker["thread"].is_alive():
                 delete_worker["thread"].join()
@@ -4348,6 +4426,11 @@ def run_tui():
                 if ch in (ord("y"), ord("Y")):
                     q = pending_del
                     pending_del = None
+                    if q.get("_pending"):
+                        _pending_add_remove(q.get("email") or q.get("name", ""))
+                        message = s("pend_removed", load_config()).format(
+                            email=q.get("email") or q.get("name", ""))
+                        continue
                     _email = account_email(q['id'], q.get('name', ''))
                     script = _relogin_script_path()
                     if script is None:
@@ -4454,8 +4537,33 @@ def run_tui():
                 q = row["q"]
                 acfg = account_cfg_for(q, cfg)
                 if q.get("_pending"):
-                    if ch in (32, ord("e"), ord("p"), ord("x"), curses.KEY_ENTER, 10, 13,
-                              curses.KEY_LEFT, ord("h"), curses.KEY_RIGHT, ord("l")):
+                    if ch == ord("x"):
+                        pending_del = q
+                    elif ch in (32, curses.KEY_ENTER, 10, 13):
+                        if q.get("_running") or add_worker["thread"] is not None:
+                            message = s("add_running", cfg)
+                        else:
+                            script = _relogin_script_path()
+                            _em = q.get("email") or q.get("name", "")
+                            _cred = (_load_pending_adds().get(_em.lower()) or {}).get("credential") or ""
+                            if script is None:
+                                message = s("relogin_missing", cfg)
+                            elif not _cred:
+                                message = s("pend_no_cred", cfg)
+                            else:
+                                import threading as _th
+                                add_worker["result"] = None
+                                add_worker["lines"] = []
+                                add_worker["stage"] = ""
+                                add_worker["email"] = _em
+                                _pending_add_put(_em, _cred, status="running", stage="")
+                                t = _th.Thread(target=_add_account_worker,
+                                               args=(add_worker, script, _cred), daemon=True)
+                                add_worker["thread"] = t
+                                t.start()
+                                message = s("pend_resuming", cfg).format(email=_em)
+                    elif ch in (ord("e"), ord("p"), curses.KEY_LEFT, ord("h"),
+                                curses.KEY_RIGHT, ord("l")):
                         message = s("pending_hint", cfg)
                 elif ch == ord("x"):
                     if q["id"] == current_provider_id():
@@ -4577,6 +4685,8 @@ def run_tui():
                             add_worker["stage"] = ""
                             add_worker["email"] = (cred.strip().split("---")[0].strip()
                                                    or account_email("", ""))
+                            _pending_add_put(add_worker["email"], cred.strip(),
+                                             status="running", stage="")
                             t = _th.Thread(target=_add_account_worker,
                                            args=(add_worker, script, cred.strip()), daemon=True)
                             add_worker["thread"] = t

@@ -1314,6 +1314,21 @@ def delete_account_flow(args, selector):
     return aid
 
 
+def _pending_credential(email):
+    """Credential saved by the TUI placeholder record (pending-adds.json,
+    mode 0600, written when the credential was first entered). Moltskin's
+    API only exposes has_account_password/has_totp, never the secrets."""
+    state_dir = Path(os.environ.get(
+        "CODEX_AUTO_SWITCH_STATE_DIR",
+        Path.home() / ".local/state/codex-auto-switch"))
+    try:
+        d = json.loads((state_dir / "pending-adds.json").read_text(encoding="utf-8"))
+        rec = d.get(str(email).strip().lower()) or {}
+        return rec.get("credential") or ""
+    except Exception:
+        return ""
+
+
 def add_account_flow(args, raw):
     parts = str(raw or "").strip().split("---")
     if len(parts) != 3:
@@ -1344,7 +1359,7 @@ def add_account_flow(args, raw):
     log(f"  Moltskin 配置{'已创建' if created else '已存在，已更新凭据'}: {name} ({pid})")
     started = mk.ensure_profile(pid, background=False)
     login_tid = None
-    keep_profile = False
+    succeeded = False
     try:
         login_tid = login_chatgpt_web(mk, pid, email, password, totp_secret,
                                       manual_timeout=args.manual_timeout,
@@ -1356,24 +1371,31 @@ def add_account_flow(args, raw):
         cb = CallbackServer(state)
         cb.start()
         oauth_tid = None
+        oauth_done = False
         try:
             oauth_tid, _ = drive_browser_login(mk, pid, url, email, "", "", timeout=90)
             code = cb.wait(15)
             tokens = exchange_code(code, verifier)
+            oauth_done = True
         finally:
             cb.stop()
-            if oauth_tid:
+            if oauth_done and oauth_tid:
                 mk.close_page(pid, oauth_tid)
         new_id, ws, plan = commit_new_account(args, email, tokens)
         log(f"  ✓ 新账号已添加到 CC Switch: {email} ({plan or '-'}, workspace={ws[:8]})")
-    except ManualVerificationRequired:
-        keep_profile = True
-        raise
+        succeeded = True
     finally:
-        if login_tid:
-            mk.close_page(pid, login_tid)
-        if started and not keep_profile and not args.keep_profile:
-            mk.stop_profile(pid)
+        if succeeded:
+            if login_tid:
+                mk.close_page(pid, login_tid)
+            if started and not args.keep_profile:
+                mk.stop_profile(pid)
+        elif started:
+            # Pause, don't close: leave the browser window and page open
+            # for inspection (phone/CAPTCHA verification, wrong step...).
+            # The TUI placeholder (or --add-resume) continues from here.
+            log("  ⏸ 已暂停：保留 Moltskin 浏览器窗口与页面供检查（未关闭）。"
+                "在 TUI 账号列表选中该占位账号回车，或运行 --add-resume <邮箱> 继续。")
 
 
 def relogin_one(args, meta):
@@ -1406,6 +1428,7 @@ def relogin_one(args, meta):
     before_id = meta.get("id_token") or ""
     before_ms = meta.get("token_updated_at_ms") or 0
     tid = None
+    succeeded = False
     try:
         tid, _ = drive_browser_login(mk, pid, url, email,
                                      meta.get("chatgpt_account_id") or "",
@@ -1419,6 +1442,7 @@ def relogin_one(args, meta):
             if new_email and new_email != email.lower():
                 raise ReloginError(f"登录的账号变成了 {new_email}，与目标 {email} 不一致")
             log(f"  ✓ 已自动重新登录 {email}（token_updated_at_ms {before_ms} -> {new_meta['token_updated_at_ms']}）")
+            succeeded = True
             return True
         log("  浏览器侧已到达 localhost:1455 回调，等待 CC Switch 完成 token 交换…")
         new_meta = wait_store_commit(args.oauth_store, meta["id"], before_ms, before_id)
@@ -1426,14 +1450,18 @@ def relogin_one(args, meta):
         if new_email and new_email != email.lower():
             raise ReloginError(f"登录的账号变成了 {new_email}，与目标 {email} 不一致")
         log(f"  ✓ 已重新登录 {email}（token_updated_at_ms {before_ms} -> {new_meta['token_updated_at_ms']}）")
+        succeeded = True
         return True
     finally:
         if cb is not None:
             cb.stop()
-        if tid:
-            mk.close_page(pid, tid)
-        if started and not args.keep_profile:
-            mk.stop_profile(pid)
+        if succeeded:
+            if tid:
+                mk.close_page(pid, tid)
+            if started and not args.keep_profile:
+                mk.stop_profile(pid)
+        elif started:
+            log("  ⏸ 已暂停：保留 Moltskin 浏览器窗口与页面供检查（未关闭）。")
 
 
 def main(argv=None):
@@ -1446,6 +1474,8 @@ def main(argv=None):
     ap.add_argument("--no-restart-gui", action="store_true", help="--auto 写入时若 CC Switch GUI 在运行则拒绝写入（不临时关闭/重启 GUI）")
     ap.add_argument("--add", nargs="?", const="-", metavar="EMAIL---PASSWORD---TOTP",
                     help="一键创建 Moltskin 配置并登录新增账号；格式 email---password---2FA密钥；省略值或写 - 从 stdin 读取")
+    ap.add_argument("--add-resume", metavar="EMAIL",
+                    help="用 TUI 占位记录中保存的凭据继续新增该账号（出错暂停后手动续跑）")
     ap.add_argument("--delete", metavar="EMAIL_OR_ACCOUNT_ID",
                     help="删除该 CC Switch OAuth 账号及其绑定官方卡片（需备份+临时重启 GUI；Moltskin 配置保留；当前在用账号拒绝删除）")
     ap.add_argument("--email-profile", help="Moltskin 接码邮箱配置 id/名称（自动填充邮箱验证码）")
@@ -1459,6 +1489,13 @@ def main(argv=None):
     ap.add_argument("--quota-cache", default=str(DEFAULT_QUOTA_CACHE))
     args = ap.parse_args(argv)
     args.seen_links = set()
+
+    if args.add_resume is not None:
+        cred = _pending_credential(args.add_resume)
+        if not cred:
+            raise ReloginError(f"未找到 {args.add_resume} 的占位凭据记录；请用 --add 重新输入 email---password---2FA密钥")
+        add_account_flow(args, cred)
+        return 0
 
     if args.add is not None:
         raw = args.add
