@@ -981,7 +981,10 @@ def _fill_input(mk, pid, tid, selector, value):
     return mk.js(pid, tid, expr)
 
 
-def _click_continue(mk, pid, tid, patterns="^Continue$|^继续$|^Log in$|^登录$|^Verify$|^验证$"):
+def _click_continue(mk, pid, tid, patterns="^Continue$|^继续$|^Verify$|^验证$"):
+    # NOTE: the default must NOT include ^Log in$: on the chatgpt.com home
+    # page the header Log in buttons precede the login modal in DOM order,
+    # so a combined pattern clicks the wrong button after the email fill.
     expr = """(()=>{const re = new RegExp(%s);
       const bs=[...document.querySelectorAll('button,[role=button],input[type=submit]')].filter(b=>b.offsetParent!==null && !b.disabled);
       const b=bs.find(x=>re.test((x.innerText||x.value||'').trim()));
