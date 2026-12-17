@@ -4829,7 +4829,7 @@ def run_tui():
                             add_worker["result"] = None
                             add_worker["lines"] = []
                             add_worker["stage"] = ""
-                            add_worker["email"] = (cred.strip().split("---")[0].strip()
+                            add_worker["email"] = (re.split(r"-{3,}", cred.strip(), maxsplit=1)[0].strip()
                                                    or account_email("", ""))
                             _pending_add_put(add_worker["email"], cred.strip(),
                                              status="running", stage="")

@@ -1404,7 +1404,9 @@ def _pending_credential(email):
 
 
 def add_account_flow(args, raw):
-    parts = str(raw or "").strip().split("---")
+    # Separator is a run of 3+ dashes: accepting 4+ prevents a stray '-'
+    # from being glued onto the front of the password (and the TOTP field).
+    parts = re.split(r"-{3,}", str(raw or "").strip(), maxsplit=2)
     if len(parts) != 3:
         raise ReloginError("凭据格式应为 email---password---2FA密钥")
     email, password, totp_secret = parts[0].strip(), parts[1].strip(), parts[2].strip()
