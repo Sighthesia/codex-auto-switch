@@ -4886,20 +4886,20 @@ def run_tui():
                     "login_at": None, "providers": None, "queried_at": None}})
             rows.append({"kind": "section", "key": "sec_actions"})
             rows.append({"kind": "action", "key": "check_update", "label": s("row_check_update", cfg),
-                         "value": sys_state["check"] or s("check_now", cfg)})
+                         "value": sys_state["check"] or ""})
             rows.append({"kind": "action", "key": "service_toggle", "label": s("row_service_toggle", cfg),
                          "value": s("running", cfg) if sys_state["active"] else s("stopped", cfg)})
             rows.append({"kind": "action", "key": "relogin", "label": s("row_relogin", cfg),
                          "value": s("relogin_running", cfg) if relogin_worker["thread"] is not None
-                         else s("relogin_hint", cfg)})
+                         else ""})
             rows.append({"kind": "action", "key": "add_account", "label": s("row_add_account", cfg),
                          "value": s("add_running", cfg) if add_worker["thread"] is not None
-                         else s("add_hint", cfg)})
+                         else ""})
             rows.append({"kind": "action", "key": "degrade_check", "label": s("row_degrade_check", cfg),
                          "value": s("degrade_running", cfg) if degrade_worker["thread"] is not None
-                         else s("degrade_hint", cfg)})
+                         else ""})
             rows.append({"kind": "action", "key": "degrade_result", "label": s("row_degrade_result", cfg),
-                         "value": s("degrade_result_hint", cfg)})
+                         "value": ""})
             rows.append({"kind": "section", "key": "sec_info"})
             rows.append({"kind": "info", "key": "version", "label": s("row_version", cfg), "value": f"v{VERSION}"})
             rows.append({"kind": "autostart", "label": s("row_autostart", cfg),
