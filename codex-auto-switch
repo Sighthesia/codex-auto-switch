@@ -452,14 +452,20 @@ _STR = {
         "tip_merge_off": "提示：开启「自动合并会话」可跨账号显示会话（或按 S 查找）。",
         "merge_on_msg": "自动合并已开启：下次切号后自动合并已关闭的会话（打开中的跳过）。",
         "pool_avail_meta": "{avail}/{total} 可用",
+        "pool_next_meta": "下选 {email}",
         "hdr_current": "当前",
-        "keys_account": [("Enter", "切换"), ("Space", "启停"), ("p", "置顶"), ("←→", "优先级"),
+        "tab_accounts": "账号", "tab_actions": "操作", "tab_settings": "设置",
+        "sec_settings_core": "切号与续跑", "sec_settings_degrade": "降智检测",
+        "banner_waiting": "⏳ {n} 个会话等待额度恢复 · 最早 {when}",
+        "banner_waiting_simple": "⏳ {n} 个会话等待额度恢复",
+        "banner_resuming": "↻ {n} 个会话正在自动续跑",
+        "keys_account": [("Tab/1-3", "切页"), ("Enter", "切换"), ("Space", "启停"), ("p", "置顶"), ("←→", "优先级"),
                          ("r/R", "刷新"), ("x", "删除"), ("d/v", "检测"), ("S", "会话"), ("q", "退出")],
-        "keys_pending": [("Enter", "继续"), ("x", "删占位"), ("q", "退出")],
-        "keys_setting": [("Space/Enter", "切换"), ("←→", "调整"), ("r/R", "刷新"),
+        "keys_pending": [("Tab/1-3", "切页"), ("Enter", "继续"), ("x", "删占位"), ("q", "退出")],
+        "keys_setting": [("Tab/1-3", "切页"), ("Space/Enter", "切换"), ("←→", "调整"), ("r/R", "刷新"),
                          ("d/v", "检测"), ("S", "会话"), ("q", "退出")],
-        "keys_action": [("Enter", "执行"), ("r/R", "刷新"), ("d/v", "检测"), ("S", "会话"), ("q", "退出")],
-        "keys_info": [("↑↓", "选择"), ("r/R", "刷新"), ("d/v", "检测"), ("S", "会话"), ("q", "退出")],
+        "keys_action": [("Tab/1-3", "切页"), ("Enter", "执行"), ("r/R", "刷新"), ("d/v", "检测"), ("S", "会话"), ("q", "退出")],
+        "keys_info": [("Tab/1-3", "切页"), ("↑↓", "选择"), ("r/R", "刷新"), ("d/v", "检测"), ("S", "会话"), ("q", "退出")],
         "keys_overlay_result": [("↑↓/jk", "滚动"), ("PgUp/PgDn", "翻页"), ("Home/End", "首尾"), ("Esc", "返回")],
         "keys_overlay_sess": [("↑↓/jk", "选择"), ("Enter", "续聊"), ("Esc", "返回")],
     },
@@ -573,14 +579,20 @@ _STR = {
         "tip_merge_off": "Tip: enable Auto-merge sessions to share sessions across accounts (or press S).",
         "merge_on_msg": "Auto-merge on: closed sessions will merge after the next switch (open ones skipped).",
         "pool_avail_meta": "{avail}/{total} available",
+        "pool_next_meta": "next {email}",
         "hdr_current": "Current",
-        "keys_account": [("Enter", "switch"), ("Space", "toggle"), ("p", "pin"), ("←→", "priority"),
+        "tab_accounts": "Accounts", "tab_actions": "Actions", "tab_settings": "Settings",
+        "sec_settings_core": "Switch & Resume", "sec_settings_degrade": "Degrade Check",
+        "banner_waiting": "⏳ {n} session(s) waiting for quota · earliest {when}",
+        "banner_waiting_simple": "⏳ {n} session(s) waiting for quota",
+        "banner_resuming": "↻ {n} session(s) auto-resuming",
+        "keys_account": [("Tab/1-3", "tabs"), ("Enter", "switch"), ("Space", "toggle"), ("p", "pin"), ("←→", "priority"),
                          ("r/R", "refresh"), ("x", "delete"), ("d/v", "check"), ("S", "sessions"), ("q", "quit")],
-        "keys_pending": [("Enter", "resume"), ("x", "remove"), ("q", "quit")],
-        "keys_setting": [("Space/Enter", "toggle"), ("←→", "adjust"), ("r/R", "refresh"),
+        "keys_pending": [("Tab/1-3", "tabs"), ("Enter", "resume"), ("x", "remove"), ("q", "quit")],
+        "keys_setting": [("Tab/1-3", "tabs"), ("Space/Enter", "toggle"), ("←→", "adjust"), ("r/R", "refresh"),
                          ("d/v", "check"), ("S", "sessions"), ("q", "quit")],
-        "keys_action": [("Enter", "run"), ("r/R", "refresh"), ("d/v", "check"), ("S", "sessions"), ("q", "quit")],
-        "keys_info": [("↑↓", "select"), ("r/R", "refresh"), ("d/v", "check"), ("S", "sessions"), ("q", "quit")],
+        "keys_action": [("Tab/1-3", "tabs"), ("Enter", "run"), ("r/R", "refresh"), ("d/v", "check"), ("S", "sessions"), ("q", "quit")],
+        "keys_info": [("Tab/1-3", "tabs"), ("↑↓", "select"), ("r/R", "refresh"), ("d/v", "check"), ("S", "sessions"), ("q", "quit")],
         "keys_overlay_result": [("↑↓/jk", "scroll"), ("PgUp/PgDn", "page"), ("Home/End", "top/end"), ("Esc", "back")],
         "keys_overlay_sess": [("↑↓/jk", "select"), ("Enter", "resume"), ("Esc", "back")],
     },
@@ -4967,6 +4979,41 @@ class _TuiCanvas:
             self.safe(ry, w - 1, "┃" if in_thumb else "│",
                       self.theme.accent if in_thumb else self.theme.muted)
 
+    def tabbar(self, tabs, active_idx, right_segs, brand="codex-auto-switch"):
+        """Render Row 0 horizontal tab bar + Row 1 hairline with active underline.
+
+        Returns a list of (x_start, x_end, tab_idx) click hitboxes.
+        """
+        _h, w = self.stdscr.getmaxyx()
+        cx = self.safe(0, 0, brand, self.theme.primary)
+        cx += self.safe(0, cx, "  ", self.theme.muted)
+        hitboxes = []
+        active_span = None
+        for idx, label in enumerate(tabs):
+            if idx > 0:
+                cx += self.safe(0, cx, "  ", self.theme.muted)
+            x0 = cx
+            is_act = (idx == active_idx)
+            attr = self.theme.accent_bold if is_act else self.theme.muted
+            adv = self.safe(0, cx, label, attr)
+            x1 = x0 + adv
+            hitboxes.append((max(0, x0 - 1), x1 + 1, idx))
+            if is_act:
+                active_span = (x0, x1)
+            cx = x1
+        right_w = sum(_disp_width(t) for t, _a in right_segs)
+        if cx + 2 + right_w <= w:
+            self.segs(0, w - right_w, right_segs)
+        elif cx + 2 < w:
+            self.segs(0, cx + 2, right_segs)
+        # Row 1: muted hairline with thick cyan underline directly beneath active tab
+        self.hline(1, 0)
+        if active_span and active_span[1] > active_span[0]:
+            u0 = max(0, active_span[0] - 1)
+            u1 = min(w, active_span[1] + 1)
+            self.safe(1, u0, "━" * max(1, u1 - u0), self.theme.accent_bold)
+        return hitboxes
+
 
 def run_tui():
     global _QUIET_LOG
@@ -5052,8 +5099,93 @@ def run_tui():
             stdscr.timeout(250)
         except Exception:
             pass
-        sel = 0
-        scroll = 0
+        TABS = ("accounts", "actions", "settings")
+        active_tab = 0
+        tab_sel = [0, 0, 0]
+        tab_scroll = [0, 0, 0]
+        tab_hitboxes = []
+        row_hitboxes = []  # list of (screen_y0, screen_y1, sel_idx)
+        _state_cache = {"mtime": -1.0, "data": {}}
+        _check_cache = {"key": None, "summary": None}
+
+        def _read_state_cached():
+            try:
+                mt = STATE_FILE.stat().st_mtime
+                if mt != _state_cache["mtime"]:
+                    _state_cache["data"] = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+                    _state_cache["mtime"] = mt
+            except Exception:
+                _state_cache["mtime"] = -1.0
+                _state_cache["data"] = {}
+            return _state_cache["data"] if isinstance(_state_cache["data"], dict) else {}
+
+        def _watcher_banner(cfg_now):
+            st_d = _read_state_cached()
+            waiting = st_d.get("waiting")
+            if isinstance(waiting, dict) and (waiting.get("sessions") or waiting.get("panes")):
+                n = len(waiting.get("sessions") or waiting.get("panes") or [])
+                er = waiting.get("earliest_reset")
+                if er:
+                    when = short_reset(er, cfg_now)
+                    return s("banner_waiting", cfg_now).format(n=n, when=when), theme.warn_bold
+                return s("banner_waiting_simple", cfg_now).format(n=n), theme.warn_bold
+            rw = st_d.get("resume_watch") or {}
+            er_run = st_d.get("exec_running") or {}
+            active_n = (len(rw) if isinstance(rw, dict) else 0) + (len(er_run) if isinstance(er_run, dict) else 0)
+            if active_n > 0:
+                return s("banner_resuming", cfg_now).format(n=active_n), theme.accent
+            return None
+
+        def _latest_check_summary(cfg_now):
+            try:
+                files = sorted(CHECKS_DIR.glob("check-*.json"),
+                               key=lambda p: p.stat().st_mtime, reverse=True)
+            except OSError:
+                files = []
+            if not files:
+                _check_cache["key"] = None
+                _check_cache["summary"] = None
+                return None
+            top = files[0]
+            try:
+                key = (str(top), top.stat().st_mtime)
+            except OSError:
+                return None
+            if key != _check_cache["key"]:
+                _check_cache["key"] = key
+                _check_cache["summary"] = None
+                try:
+                    ev = json.loads(top.read_text(encoding="utf-8"))
+                    if isinstance(ev, dict) and "verdict" in ev:
+                        ts = str(ev.get("ts") or "")
+                        hhmm = f"{ts[9:11]}:{ts[11:13]}" if len(ts) >= 13 and "-" in ts else ""
+                        _check_cache["summary"] = {
+                            "verdict": ev.get("verdict"),
+                            "hhmm": hhmm,
+                            "email": (ev.get("account_email") or "").lower(),
+                        }
+                except Exception:
+                    pass
+            info = _check_cache["summary"]
+            if not info:
+                return None
+            zh = ui_lang(cfg_now) != "en"
+            v = info["verdict"]
+            label = (VERDICT_LABELS if zh else VERDICT_LABELS_EN).get(v, str(v or ""))
+            icon, attr = (("●", theme.ok) if v == "normal"
+                          else (("▲", theme.warn) if v == "suspicious"
+                                else (("✕", theme.err) if v == "degraded" else ("·", theme.muted))))
+            short_lbl = ({"normal": "正常", "suspicious": "▲可疑", "degraded": "✕降智"} if zh
+                         else {"normal": "OK", "suspicious": "▲Suspect", "degraded": "✕Degraded"}).get(v, label)
+            txt = f"{icon} {label}" + (f" · {info['hhmm']}" if info["hhmm"] else "")
+            return {"verdict": v, "text": txt, "attr": attr, "email": info["email"],
+                    "label": label, "short": short_lbl}
+
+        def _sync_local_view():
+            nonlocal cands
+            cfg_now = load_config()
+            cands = rebuild_quota_view(results, cfg_now)
+
         message = s("loaded" if _snap_fresh else "loading_hint", cfg)
         pending = None  # account dict awaiting switch confirmation
         pending_del = None  # account dict awaiting delete confirmation
@@ -5076,46 +5208,53 @@ def run_tui():
             sys_state["autostart"] = autostart_state()
             sys_state["active"] = service_active()
 
-        def build_rows():
-            rows = [{"kind": "account", "q": q} for q in results]
-            # Persistent placeholders: one per credential ever entered whose
-            # account has not been created yet (running or paused-on-error).
-            _real_emails = {(q.get("email") or "").lower() for q in results}
-            _pend_all = _load_pending_adds()
-            for _k in sorted(_pend_all):
-                _rec = _pend_all[_k]
-                _em = _rec.get("email") or _k
-                if _em.lower() in _real_emails:
-                    continue
-                _running = (add_worker["thread"] is not None
-                            and (add_worker.get("email") or "").lower() == _em.lower())
-                rows.append({"kind": "account", "q": {
-                    "id": f"__pending_add__:{_em.lower()}", "name": _em, "email": _em,
-                    "ok": False, "_pending": True, "_running": _running,
-                    "_stage": _rec.get("stage") or "",
-                    "five": None, "seven": None, "plan": "",
-                    "login_at": None, "providers": None, "queried_at": None}})
-            rows.append({"kind": "section", "key": "sec_actions"})
-            rows.append({"kind": "action", "key": "check_update", "label": s("row_check_update", cfg),
-                         "value": sys_state["check"] or ""})
-            rows.append({"kind": "action", "key": "service_toggle", "label": s("row_service_toggle", cfg),
-                         "value": s("running", cfg) if sys_state["active"] else s("stopped", cfg)})
-            rows.append({"kind": "action", "key": "relogin", "label": s("row_relogin", cfg),
-                         "value": s("relogin_running", cfg) if relogin_worker["thread"] is not None
-                         else ""})
-            rows.append({"kind": "action", "key": "add_account", "label": s("row_add_account", cfg),
-                         "value": s("add_running", cfg) if add_worker["thread"] is not None
-                         else ""})
-            rows.append({"kind": "action", "key": "degrade_check", "label": s("row_degrade_check", cfg),
-                         "value": s("degrade_running", cfg) if degrade_worker["thread"] is not None
-                         else ""})
-            rows.append({"kind": "action", "key": "degrade_result", "label": s("row_degrade_result", cfg),
-                         "value": ""})
-            rows.append({"kind": "section", "key": "sec_info"})
-            rows.append({"kind": "info", "key": "version", "label": s("row_version", cfg), "value": f"v{VERSION}"})
-            rows.append({"kind": "autostart", "label": s("row_autostart", cfg),
-                         "value": s("scheme_" + sys_state["autostart"], cfg)})
-            rows.append({"kind": "section", "key": "sec_settings"})
+        def build_rows(tab_idx=None):
+            t_idx = active_tab if tab_idx is None else tab_idx
+            t_key = TABS[t_idx]
+            rows = []
+            if t_key == "accounts":
+                rows = [{"kind": "account", "q": q} for q in results]
+                # Persistent placeholders: one per credential ever entered whose
+                # account has not been created yet (running or paused-on-error).
+                _real_emails = {(q.get("email") or "").lower() for q in results}
+                _pend_all = _load_pending_adds()
+                for _k in sorted(_pend_all):
+                    _rec = _pend_all[_k]
+                    _em = _rec.get("email") or _k
+                    if _em.lower() in _real_emails:
+                        continue
+                    _running = (add_worker["thread"] is not None
+                                and (add_worker.get("email") or "").lower() == _em.lower())
+                    rows.append({"kind": "account", "q": {
+                        "id": f"__pending_add__:{_em.lower()}", "name": _em, "email": _em,
+                        "ok": False, "_pending": True, "_running": _running,
+                        "_stage": _rec.get("stage") or "",
+                        "five": None, "seven": None, "plan": "",
+                        "login_at": None, "providers": None, "queried_at": None}})
+                return rows
+            if t_key == "actions":
+                chk_sum = _latest_check_summary(cfg)
+                rows.append({"kind": "section", "key": "sec_actions"})
+                rows.append({"kind": "action", "key": "service_toggle", "label": s("row_service_toggle", cfg),
+                             "value": s("running", cfg) if sys_state["active"] else s("stopped", cfg)})
+                rows.append({"kind": "action", "key": "degrade_check", "label": s("row_degrade_check", cfg),
+                             "value": s("degrade_running", cfg) if degrade_worker["thread"] is not None else ""})
+                rows.append({"kind": "action", "key": "degrade_result", "label": s("row_degrade_result", cfg),
+                             "value": chk_sum["text"] if chk_sum else "",
+                             "value_attr": chk_sum["attr"] if chk_sum else theme.muted})
+                rows.append({"kind": "action", "key": "relogin", "label": s("row_relogin", cfg),
+                             "value": s("relogin_running", cfg) if relogin_worker["thread"] is not None else ""})
+                rows.append({"kind": "action", "key": "add_account", "label": s("row_add_account", cfg),
+                             "value": s("add_running", cfg) if add_worker["thread"] is not None else ""})
+                rows.append({"kind": "action", "key": "check_update", "label": s("row_check_update", cfg),
+                             "value": sys_state["check"] or ""})
+                rows.append({"kind": "section", "key": "sec_info"})
+                rows.append({"kind": "info", "key": "version", "label": s("row_version", cfg), "value": f"v{VERSION}"})
+                rows.append({"kind": "autostart", "label": s("row_autostart", cfg),
+                             "value": s("scheme_" + sys_state["autostart"], cfg)})
+                return rows
+            # settings tab: cleanly grouped into two logical subsections
+            rows.append({"kind": "section", "key": "sec_settings_core"})
             for key, lkey in (("auto_switch", "pol_auto_switch"), ("auto_continue", "pol_auto_continue"),
                               ("restart_daemon", "pol_restart_daemon"),
                               ("merge_sessions_on_switch", "pol_merge_sessions"), ("notify", "pol_notify")):
@@ -5126,6 +5265,7 @@ def run_tui():
             rows.append({"kind": "int", "key": "min_weekly_remaining", "label": s("pol_weekly_floor", cfg)})
             rows.append({"kind": "text", "key": "continue_prompt", "label": s("pol_continue_prompt", cfg)})
             rows.append({"kind": "enum", "key": "language", "label": s("pol_language", cfg), "options": [None, "zh", "en"]})
+            rows.append({"kind": "section", "key": "sec_settings_degrade"})
             rows.append({"kind": "bool", "key": "degrade_check_on_switch", "label": s("pol_degrade_on_switch", cfg)})
             rows.append({"kind": "enum", "key": "degrade_check_level", "label": s("pol_degrade_level", cfg), "options": DEGRADE_LEVELS})
             rows.append({"kind": "enum", "key": "degrade_check_runs", "label": s("pol_degrade_runs", cfg), "options": [1, 2, 3]})
@@ -5186,10 +5326,11 @@ def run_tui():
             return s("keys_info", cfg_now)
 
         def draw():
-            nonlocal cfg, scroll
+            nonlocal cfg, tab_hitboxes, row_hitboxes
             cfg = load_config()
             h, w = stdscr.getmaxyx()
             stdscr.erase()
+            wide = w >= 104
             cand_ids = {c["id"] for c in cands}
             _cur_q = next((qq for qq in results if qq.get("current")), None)
             if _cur_q is None:
@@ -5199,43 +5340,40 @@ def run_tui():
                 cur = _cur_q["id"]
                 cur_email = _cur_q.get("email") or account_email(cur, _cur_q.get("name", ""))
             _qt = [q["queried_at"] for q in results if q.get("queried_at")]
-            _qwhen = time.strftime("%H:%M:%S", time.localtime(max(_qt))) if _qt else "--:--:--"
+            _qwhen = time.strftime("%H:%M", time.localtime(max(_qt))) if _qt else "--:--"
 
-            # Row 0: restrained two-part header (identity + service dot | current account + freshness)
+            # Row 0-1: horizontal tab bar + active underline hairline
+            tab_labels = [s("tab_accounts", cfg), s("tab_actions", cfg), s("tab_settings", cfg)]
             svc_dot = ("● " + s("running", cfg), theme.ok) if sys_state["active"] else ("○ " + s("stopped", cfg), theme.muted)
-            hdr_left = [
-                ("codex-auto-switch", theme.primary),
-                (f" v{VERSION}  ", theme.muted),
-                svc_dot,
-            ]
-            hdr_right = [
-                (f"{s('hdr_current', cfg)}: ", theme.muted),
-                (cur_email or cur or "?", theme.accent_bold),
-                (f" · {_qwhen}", theme.muted),
-            ]
-            if _SNAP_META.get("from_cache") and _SNAP_META.get("valid_until"):
-                hdr_right.append((" · " + s("snap_valid", cfg).format(
-                    valid=time.strftime("%H:%M", time.localtime(_SNAP_META["valid_until"]))), theme.muted))
-            left_end = cv.segs(0, 0, hdr_left)
-            right_w = sum(_disp_width(t) for t, _a in hdr_right)
-            if left_end + 2 + right_w <= w:
-                cv.segs(0, w - right_w, hdr_right)
-            elif left_end + 2 < w:
-                cv.segs(0, left_end + 2, hdr_right)
-            cv.hline(1, 0)
+            cur_max = 32 if wide else 20
+            cur_short = trunc_disp(cur_email or cur or "?", cur_max)
+            if wide:
+                hdr_right = [svc_dot, (" · ", theme.muted), (cur_short, theme.accent_bold), (f" · {_qwhen}", theme.muted)]
+                if _SNAP_META.get("from_cache") and _SNAP_META.get("valid_until"):
+                    hdr_right.append((" · " + s("snap_valid", cfg).format(
+                        valid=time.strftime("%H:%M", time.localtime(_SNAP_META["valid_until"]))), theme.muted))
+            else:
+                dot_only = ("● ", theme.ok) if sys_state["active"] else ("○ ", theme.muted)
+                hdr_right = [dot_only, (cur_short, theme.accent_bold), (f" · {_qwhen}", theme.muted)]
+            tab_hitboxes = cv.tabbar(tab_labels, active_tab, hdr_right)
 
-            wide = w >= 104
-            rows_list = build_rows()
+            t_key = TABS[active_tab]
+            rows_list = build_rows(active_tab)
             selectable_rows = [r for r in rows_list if r["kind"] not in ("sep", "section")]
-            focused_row = selectable_rows[sel] if 0 <= sel < len(selectable_rows) else None
+            sel_cur = max(0, min(tab_sel[active_tab], len(selectable_rows) - 1)) if selectable_rows else 0
+            tab_sel[active_tab] = sel_cur
+            focused_row = selectable_rows[sel_cur] if 0 <= sel_cur < len(selectable_rows) else None
 
-            body_top = 2
+            banner = _watcher_banner(cfg) if t_key == "accounts" else None
+            body_top = 3 if banner else 2
+            if banner:
+                safe(2, 0, banner[0], banner[1])
             show_tip = not cfg.get("merge_sessions_on_switch")
             body_limit = h - (3 if show_tip else 2)
             view_h = max(1, body_limit - body_top)
 
             span_by_si = {}
-            ly = body_top + 1  # accounts section header drawn above rows
+            ly = body_top + (1 if t_key == "accounts" else 0)
             si = 0
             for r in rows_list:
                 if r["kind"] in ("sep", "section"):
@@ -5246,22 +5384,32 @@ def run_tui():
                 si += 1
                 ly += hgt
             total_h = max(0, ly - body_top)
-            if sel in span_by_si:
-                s_start, s_end = span_by_si[sel]
+            scr = tab_scroll[active_tab]
+            if sel_cur in span_by_si:
+                s_start, s_end = span_by_si[sel_cur]
                 rel_start, rel_end = s_start - body_top, s_end - body_top
-                if rel_start < scroll:
-                    scroll = rel_start
-                elif rel_end >= scroll + view_h:
-                    scroll = rel_end - view_h + 1
-            scroll = max(0, min(scroll, max(0, total_h - view_h)))
+                if rel_start < scr:
+                    scr = rel_start
+                elif rel_end >= scr + view_h:
+                    scr = rel_end - view_h + 1
+            scr = max(0, min(scr, max(0, total_h - view_h)))
+            tab_scroll[active_tab] = scr
 
             rpad = 2 if total_h > view_h else 0
-            avail_cnt = sum(1 for qq in results if qq.get("ok") and usable(qq, cfg))
-            acct_meta = s("pool_avail_meta", cfg).format(avail=avail_cnt, total=len(results)) if results else ""
+            chk_sum = _latest_check_summary(cfg) if t_key == "accounts" else None
+            acct_meta = ""
+            if t_key == "accounts" and results:
+                avail_cnt = sum(1 for qq in results if qq.get("ok") and usable(qq, cfg))
+                acct_meta = s("pool_avail_meta", cfg).format(avail=avail_cnt, total=len(results))
+                if wide and cands:
+                    nxt = cands[0].get("email") or account_email(cands[0]["id"], cands[0].get("name", ""))
+                    acct_meta += " · " + s("pool_next_meta", cfg).format(email=trunc_disp(nxt, 22))
 
+            row_hitboxes = []
             cv.clip_bounds = (body_top, body_limit)
-            y = body_top - scroll
-            y = cv.section(y, s("sec_accounts", cfg), meta=acct_meta, right_pad=rpad)
+            y = body_top - scr
+            if t_key == "accounts":
+                y = cv.section(y, s("sec_accounts", cfg), meta=acct_meta, right_pad=rpad)
             si = -1
             for row in rows_list:
                 if row["kind"] in ("sep", "section"):
@@ -5269,9 +5417,11 @@ def run_tui():
                         y = cv.section(y, s(row["key"], cfg), right_pad=rpad)
                     continue
                 si += 1
-                is_sel = (si == sel)
+                is_sel = (si == sel_cur)
                 rail = ("▌ ", theme.sel_rail) if is_sel else ("  ", theme.text)
                 if row["kind"] == "account":
+                    if y + 2 >= body_top and y < body_limit:
+                        row_hitboxes.append((max(body_top, y), min(body_limit - 1, y + 2), si))
                     q = row["q"]
                     acfg = account_cfg_for(q, cfg)
                     prio = acfg.get("priority", 0)
@@ -5307,6 +5457,8 @@ def run_tui():
                         meta3.append((state, sattr))
                     if not q.get("_pending"):
                         meta3.append((f"  p{prio}", theme.accent if prio > 0 else theme.muted))
+                    if chk_sum and chk_sum["verdict"] in ("degraded", "suspicious") and chk_sum["email"] == email.lower():
+                        meta3.append(("  " + chk_sum["short"], chk_sum["attr"]))
                     left3.append(("  ", theme.text))
                     left3.extend(meta3)
 
@@ -5370,6 +5522,8 @@ def run_tui():
                     y += 3
                     continue
 
+                if body_top <= y < body_limit:
+                    row_hitboxes.append((y, y, si))
                 label_col = pad_disp(row["label"], 16)
                 lbl_attr = theme.sel_pill if is_sel else theme.text
                 if row["kind"] == "bool":
@@ -5389,7 +5543,7 @@ def run_tui():
                                    (val_s, v_attr), (" ›", theme.muted)], right_pad=rpad)
                 elif row["kind"] == "text":
                     _tv = cfg.get(row["key"])
-                    _disp = ("(" + s("lang_auto", cfg) + ")" if row["key"] == "degrade_check_model"
+                    _disp = (s("lang_auto", cfg) if row["key"] == "degrade_check_model"
                              else "—") if _tv is None else repr(_tv)
                     v_attr = theme.muted if _tv is None else (theme.primary if is_sel else theme.text)
                     cv.segs(y, 0, [rail, (label_col, lbl_attr), ("  ", theme.text), (_disp, v_attr)], right_pad=rpad)
@@ -5402,7 +5556,7 @@ def run_tui():
                     if row.get("key") == "service_toggle":
                         val_seg = ("● " + val, theme.ok) if sys_state["active"] else ("○ " + val, theme.muted)
                     elif val:
-                        val_seg = (val, theme.msg_attr(val))
+                        val_seg = (val, row.get("value_attr", theme.msg_attr(val)))
                     else:
                         val_seg = ("", theme.muted)
                     parts = [rail, (label_col, lbl_attr)]
@@ -5415,7 +5569,7 @@ def run_tui():
                 y += 1
 
             cv.clip_bounds = None
-            cv.scrollbar(body_top, body_limit, scroll, view_h, total_h)
+            cv.scrollbar(body_top, body_limit, scr, view_h, total_h)
             if show_tip:
                 safe(h - 3, 0, s("tip_merge_off", cfg), theme.muted)
             if pending_del is not None:
@@ -5775,23 +5929,35 @@ def run_tui():
                 elif ch in (curses.KEY_ENTER, 10, 13) and sess_rows:
                     return ("resume", sess_rows[sess_sel]["id"])
                 continue
-            rows = build_rows()
+            rows = build_rows(active_tab)
             selectable = [r for r in rows if r["kind"] not in ("sep", "section")]
-            sel = max(0, min(sel, len(selectable) - 1))
+            sel = max(0, min(tab_sel[active_tab], len(selectable) - 1)) if selectable else 0
+            tab_sel[active_tab] = sel
             draw()
             ch = stdscr.getch()
             if ch == -1:  # getch timeout: redraw (also keeps pending confirm alive)
                 continue
             if ch == curses.KEY_MOUSE:
-                if pending is None and pending_del is None and selectable:
+                if pending is None and pending_del is None:
                     try:
                         _mid, _mx, _my, _mz, _mb = curses.getmouse()
                     except Exception:
-                        _mb = 0
-                    if _mb & curses.BUTTON4_PRESSED:
-                        sel = max(0, sel - 3)
-                    elif _mb & curses.BUTTON5_PRESSED:
-                        sel = min(len(selectable) - 1, sel + 3)
+                        _mx = _my = _mb = 0
+                    if _mb & curses.BUTTON4_PRESSED and selectable:
+                        tab_sel[active_tab] = max(0, sel - 3)
+                    elif _mb & curses.BUTTON5_PRESSED and selectable:
+                        tab_sel[active_tab] = min(len(selectable) - 1, sel + 3)
+                    elif _mb & (getattr(curses, "BUTTON1_CLICKED", 0) | getattr(curses, "BUTTON1_PRESSED", 0)):
+                        if _my in (0, 1):
+                            for _x0, _x1, _ti in tab_hitboxes:
+                                if _x0 <= _mx < _x1:
+                                    active_tab = _ti
+                                    break
+                        else:
+                            for _y0, _y1, _si in row_hitboxes:
+                                if _y0 <= _my <= _y1:
+                                    tab_sel[active_tab] = _si
+                                    break
                 continue
             if pending_del is not None:
                 if ch in (ord("y"), ord("Y")):
@@ -5834,6 +6000,7 @@ def run_tui():
                             restart_daemon_verified()
                         notify_switch(q, load_config())
                         _schedule_degrade_check(load_config())
+                        _sync_local_view()
                         message = s("switched", load_config()).format(email=account_email(q['id'], q.get('name','')))
                     else:
                         message = s("switch_failed", load_config()).format(rc=r.returncode)
@@ -5843,25 +6010,39 @@ def run_tui():
                 continue
             if ch in (ord("q"), 27):
                 return 0
+            if ch == 9:  # Tab: next horizontal tab
+                active_tab = (active_tab + 1) % len(TABS)
+                continue
+            if ch == getattr(curses, "KEY_BTAB", -999):  # Shift+Tab: previous tab
+                active_tab = (active_tab - 1) % len(TABS)
+                continue
+            if ch in (ord("1"), ord("2"), ord("3")):
+                active_tab = ch - ord("1")
+                continue
             if ch in (curses.KEY_DOWN, ord("j")):
-                sel = min(len(selectable) - 1, sel + 1)
+                if selectable:
+                    tab_sel[active_tab] = min(len(selectable) - 1, sel + 1)
                 continue
             if ch in (curses.KEY_UP, ord("k")):
-                sel = max(0, sel - 1)
+                if selectable:
+                    tab_sel[active_tab] = max(0, sel - 1)
                 continue
             if ch == curses.KEY_NPAGE:
-                _hh, _ww = stdscr.getmaxyx()
-                sel = min(len(selectable) - 1, sel + max(1, (_hh - 6) // 2))
+                if selectable:
+                    _hh, _ww = stdscr.getmaxyx()
+                    tab_sel[active_tab] = min(len(selectable) - 1, sel + max(1, (_hh - 6) // 2))
                 continue
             if ch == curses.KEY_PPAGE:
-                _hh, _ww = stdscr.getmaxyx()
-                sel = max(0, sel - max(1, (_hh - 6) // 2))
+                if selectable:
+                    _hh, _ww = stdscr.getmaxyx()
+                    tab_sel[active_tab] = max(0, sel - max(1, (_hh - 6) // 2))
                 continue
             if ch == curses.KEY_HOME:
-                sel = 0
+                tab_sel[active_tab] = 0
                 continue
             if ch == curses.KEY_END:
-                sel = len(selectable) - 1
+                if selectable:
+                    tab_sel[active_tab] = len(selectable) - 1
                 continue
             if ch == ord("r"):
                 refresh_sys_state()
@@ -5909,6 +6090,8 @@ def run_tui():
             if ch == ord("v"):
                 open_result_panel()
                 continue
+            if not selectable:
+                continue
             row = selectable[sel]
             cfg = load_config()
             if row["kind"] == "account":
@@ -5953,19 +6136,23 @@ def run_tui():
                         pending_del = q
                 elif ch in (32, ord("e")):  # space / e: toggle enabled
                     save_account_cfg(q["id"], {"enabled": not acfg.get("enabled", True)})
+                    _sync_local_view()
                     message = s("disabled_done" if acfg.get("enabled", True) else "enabled_done", cfg).format(
                         email=account_email(q['id'], q.get('name','')))
                 elif ch == ord("p"):
                     raw = load_raw_config()
                     raw["pinned_account"] = None if (cfg.get("pinned_account") and matches_selector(q, cfg.get("pinned_account"))) else q["id"]
                     save_raw_config(raw)
+                    _sync_local_view()
                     message = s("pin_updated", cfg)
                 elif ch in (curses.KEY_ENTER, 10, 13):
                     pending = q
                 elif ch in (curses.KEY_LEFT, ord("h")):
                     save_account_cfg(q["id"], {"priority": max(0, acfg.get("priority", 0) - 1)})
+                    _sync_local_view()
                 elif ch in (curses.KEY_RIGHT, ord("l")):
                     save_account_cfg(q["id"], {"priority": acfg.get("priority", 0) + 1})
+                    _sync_local_view()
             elif row["kind"] == "bool":
                 if ch in (32, curses.KEY_ENTER, 10, 13, curses.KEY_LEFT, ord("h"), curses.KEY_RIGHT, ord("l")):
                     new_val = not cfg.get(row["key"])
@@ -5982,12 +6169,15 @@ def run_tui():
                     step = -1 if ch in (curses.KEY_LEFT, ord("h")) else 1
                     newv = opts[(i + step) % len(opts)]
                     save_top(row["key"], newv)
+                    if row["key"] == "selection":
+                        _sync_local_view()
                     message = s("updated", cfg).format(label=row['label'])
             elif row["kind"] == "int":
                 if ch in (curses.KEY_LEFT, ord("h"), curses.KEY_RIGHT, ord("l")):
                     step = -1 if ch in (curses.KEY_LEFT, ord("h")) else 1
                     newv = cycle_floor(cfg.get(row["key"]), step)
                     save_top(row["key"], newv)
+                    _sync_local_view()
                     message = f"{row['label']} = {fmt_floor(newv, cfg)}"
             elif row["kind"] == "text":
                 if ch in (curses.KEY_ENTER, 10, 13, 32):
@@ -6076,7 +6266,8 @@ def run_tui():
                                            args=(add_worker, script, cred.strip()), daemon=True)
                             add_worker["thread"] = t
                             t.start()
-                            sel = len(results)  # jump to the pending placeholder row
+                            active_tab = 0
+                            tab_sel[0] = len(results)  # jump to the pending placeholder row on Accounts tab
                             message = s("add_running", cfg)
             elif row["kind"] == "action" and row.get("key") == "degrade_check":
                 if ch in (curses.KEY_ENTER, 10, 13, 32):
