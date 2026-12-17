@@ -357,24 +357,19 @@ locale). Keys:
 
 | Key | Action |
 |---|---|
-| `↑`/`↓` or `j`/`k` | select account, action row or setting |
-| `Enter` | account: open the **action menu** · bool: toggle · enum/floor: cycle/step · text: edit (blank = auto/none) · action rows (check updates / service / **Re-login expired** / **Add account** / **Degrade check** / **Check results**) run |
-| `Space` | bool setting: toggle · account row: enable/disable |
-| `←`/`→` or `h`/`l` | adjust priority (account) · cycle strategy/option · step quota floor (includes `off`) |
-| `?` or `F1` | open/close the full **quick-start help panel** (scrollable; the footer keeps only the most common keys) |
+| `↑`/`↓` or `j`/`k` | select account or setting |
+| `Space` | account: enable/disable · bool setting: toggle |
+| `Enter` | account: manual switch (with confirmation) · bool: toggle · enum/int: cycle · prompt text: edit (blank = auto/none) · action rows (check updates / service / **Re-login expired** / **Add account** / **Degrade check**) run |
+| `r` | query the selected account (or current account when a non-account row is selected); spinner shows on that row |
+| `R` | query all accounts (spinner on every row) |
+| `p` | pin/unpin selected account |
+| `x` | delete selected account (confirmation; removes CC Switch card + login record, Moltskin profile kept; refuses the in-use account) |
+| `PgUp`/`PgDn`/`Home`/`End`, mouse wheel | page through rows (scrollbar shown when content overflows) |
+| `←`/`→` or `h`/`l` | adjust priority (account) · cycle strategy · step quota floor (includes `off`) |
+| `S` | open cross-account sessions list (Enter resumes there, Esc back) |
 | `d` | run a degrade check now on the current account (flagship + luna control, three layers, background serial; opens the result panel on completion) |
 | `v` | open the latest degrade-check result panel (↑↓/PgUp/PgDn/Home/End/wheel scroll, Esc back) |
-| `r` / `R` | query the selected account / query all accounts (spinner on the queried rows) |
-| `S` | open cross-account sessions list (Enter resumes there, Esc back) |
-| `p` / `x` | shortcuts: pin/unpin account · delete account (both also in the account menu) |
-| `q` | quit (closes an overlay first) |
-
-**Account action menu**: press `Enter` on a selected account; `↑↓` move, `Enter`
-confirm, number keys `1-7` pick directly, `Esc` cancel. Items: 1 Switch to this
-account · 2 Degrade check (current account only) · 3 Pin/unpin · 4 Enable/disable
-(auto-switch candidate) · 5 Refresh quota · 6 Delete account (not the current one)
-· 7 Cancel. The header shows plan, 5h/7d usage and candidate state; unavailable
-items are dimmed with the reason.
+| `q` | quit |
 
 Each account row follows CC Switch's layout in three compact lines: an
 initial avatar + email, then `Plan · login date`, then provider count (with
@@ -390,7 +385,7 @@ verdict, reasons, per-model latency, fingerprint prediction/top3/luna rank/sampl
 stats, and per-question capability passes (wrong answers shown). Press `v` or the
 **Check results** action any time to reopen the latest result; it shares the
 single-flight flag with the after-switch auto check, so they never overlap.
-Press `?` any time for the full shortcut reference. Quota data loads asynchronously: the screen renders immediately, a braille
+Quota data loads asynchronously: the screen renders immediately, a braille
 spinner marks every row being queried, and `r`/`R` never freeze input. All
 changes write the config file immediately (the watcher hot-reloads it); a
 manual switch from the TUI goes through `cc-switch provider switch` plus the
