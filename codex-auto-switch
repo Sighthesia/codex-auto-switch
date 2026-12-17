@@ -364,7 +364,7 @@ _STR = {
         "refreshing_one": "正在查询 {email}…", "refreshed_one": "已查询 {email}",
         "refreshing_all": "正在查询全部账号…", "refreshed_all": "全部账号已刷新",
         "load_failed": "额度查询失败: {err}",
-        "accounts_hint": "账号（↑↓选择 · 空格启用/停用 · p置顶 · Enter手动切换 · ←→调优先级 · x删除）",
+        "accounts_hint": "账号（Enter 打开操作菜单 · 空格 启用/停用 · ? 帮助）",
         "pol_auto_switch": "自动切换", "pol_auto_continue": "自动续跑",
         "pol_restart_daemon": "重启daemon", "pol_notify": "通知",
         "pol_selection": "选择策略", "pol_resume_backend": "续跑后端", "pol_five_floor": "5h剩门槛",
@@ -421,7 +421,57 @@ _STR = {
         "executing": "执行中：切换到 {email} …",
         "switched": "已切换到 {email}", "switch_failed": "切换失败 rc={rc}",
         "switch_cancelled": "已取消切换",
-        "footer_help": "↑↓ 选择 · PgUp/PgDn 翻页 · 空格 开关/启用 · Enter 编辑/切换 · p 置顶 · x 删除账号 · ←→ 调节 · S 会话 · d 降智检测 · v 检测结果 · r 查询选中 · R 全部查询 · q 退出",
+        "footer_help": "↑↓ 选择 · Enter 执行 · 空格 开关 · ? 帮助 · q 退出",
+        "help_title": "快速上手 · codex-auto-switch",
+        "help_hint": "↑↓/PgUp/PgDn 滚动 · Esc/q/? 返回",
+        "help_body": """主界面（↑↓ / j k 移动选择，Enter 执行当前项）
+  Enter      账号 → 打开操作菜单
+             开关 → 切换开/关
+             选项/门槛 → 循环或步进
+             文本 → 编辑（留空 = 自动/无）
+             操作行 → 执行（检查更新/服务/重登录/新增账号/降智检测/检测结果）
+  空格       开关：切换；账号行：启用/停用
+  ← → / h l  账号行：调整优先级；设置行：切换选项/步进
+  r / R      刷新选中账号额度 / 刷新全部账号额度
+  S          跨账号会话列表（回车续聊）
+  d          立即检测当前账号是否降智（完成后自动打开结果面板）
+  v          查看最近一次降智检测结果详情
+  ?          打开/关闭本帮助
+  q / Esc    关闭弹层或退出
+
+账号操作菜单（选中账号按 Enter）
+  ↑↓ 移动 · Enter 确认 · 数字键 1-7 直选 · Esc 取消
+  1 切换到此账号          2 降智检测（仅当前账号可用）
+  3 置顶/取消置顶          4 启用/停用（是否参与自动切换）
+  5 刷新额度              6 删除账号（当前账号不可删）
+  7 取消
+
+检测结果面板
+  ↑↓ / j k 滚动 · PgUp/PgDn/空格 翻页 · Home/End 首尾 · Esc/v 返回
+
+说明
+  · 记住三个就够用：Enter 执行、d 降智检测、? 帮助。
+  · 所有设置修改立即保存，看门狗下一轮自动生效。
+  · 自动切号、自动续跑、切号后自动降智检测都在「设置」区开关。""",
+        "menu_title": "账号操作 · {email}",
+        "menu_hint": "↑↓ 选择 · Enter 确认 · 数字键直选 · Esc 取消",
+        "menu_candidate": "自动切换候选",
+        "menu_switch": "切换到此账号",
+        "menu_switch_hint": "手动激活并重启 daemon",
+        "menu_switch_current": "当前正在使用，无需切换",
+        "menu_degrade": "降智检测",
+        "menu_degrade_hint": "检测当前账号（旗舰 + luna 对照）并查看结果",
+        "menu_degrade_disabled": "仅当前 Codex 账号可检测",
+        "menu_pin": "置顶账号",
+        "menu_unpin": "取消置顶",
+        "menu_disable": "停用（不参与自动切换）",
+        "menu_enable": "启用（参与自动切换）",
+        "menu_refresh": "刷新额度",
+        "menu_refresh_hint": "实时查询该账号用量",
+        "menu_delete": "删除账号",
+        "menu_delete_hint": "删除 CC Switch 卡片与登录记录",
+        "menu_delete_current": "当前账号不可删除",
+        "menu_cancel": "取消",
         "saved": "{label} 已保存", "edit_cancelled": "已取消编辑", "updated": "{label} 已更新",
         "enabled_done": "{email} 已启用", "disabled_done": "{email} 已停用",
         "pin_updated": "置顶已更新",
@@ -474,7 +524,7 @@ _STR = {
         "refreshing_one": "Querying {email}…", "refreshed_one": "Queried {email}",
         "refreshing_all": "Querying all accounts…", "refreshed_all": "All accounts refreshed",
         "load_failed": "Quota load failed: {err}",
-        "accounts_hint": "Accounts (↑↓ select · Space enable/disable · p pin · Enter switch manually · ←→ priority · x delete)",
+        "accounts_hint": "Accounts (Enter action menu · Space enable/disable · ? help)",
         "pol_auto_switch": "Auto-switch", "pol_auto_continue": "Auto-continue",
         "pol_restart_daemon": "Restart daemon", "pol_notify": "Notify",
         "pol_selection": "Selection", "pol_resume_backend": "Resume backend", "pol_five_floor": "5h floor",
@@ -531,7 +581,57 @@ _STR = {
         "executing": "Switching to {email}…",
         "switched": "Switched to {email}", "switch_failed": "Switch failed rc={rc}",
         "switch_cancelled": "Switch cancelled",
-        "footer_help": "↑↓ select · PgUp/PgDn page · Space toggle · Enter edit/switch · p pin · x delete account · ←→ adjust · S sessions · d degrade check · v check result · r query selected · R query all · q quit",
+        "footer_help": "↑↓ select · Enter action · Space toggle · ? help · q quit",
+        "help_title": "Quick start · codex-auto-switch",
+        "help_hint": "↑↓/PgUp/PgDn scroll · Esc/q/? back",
+        "help_body": """Main screen (↑↓ / j k move, Enter acts on the selected row)
+  Enter      account → open action menu
+             bool → toggle on/off
+             enum/floor → cycle or step
+             text → edit (blank = auto/none)
+             action row → run (updates/service/re-login/add/degrade check/results)
+  Space      bool: toggle; account: enable/disable
+  ← → / h l  account: adjust priority; setting: cycle option/step floor
+  r / R      refresh selected account quota / refresh all accounts
+  S          cross-account sessions list (Enter resumes)
+  d          check the current account for degradation now (result panel opens when done)
+  v          view the latest degrade-check result details
+  ?          open/close this help
+  q / Esc    close overlay or quit
+
+Account action menu (Enter on a selected account)
+  ↑↓ move · Enter confirm · number keys 1-7 direct · Esc cancel
+  1 Switch to this account    2 Degrade check (current account only)
+  3 Pin/unpin account         4 Enable/disable (auto-switch candidate)
+  5 Refresh quota             6 Delete account (not the current one)
+  7 Cancel
+
+Result panel
+  ↑↓ / j k scroll · PgUp/PgDn/Space page · Home/End · Esc/v back
+
+Notes
+  · Three keys cover most use: Enter action, d degrade check, ? help.
+  · Every setting saves immediately; the watcher hot-reloads next cycle.
+  · Auto-switch, auto-continue and after-switch degrade check live under Settings.""",
+        "menu_title": "Account actions · {email}",
+        "menu_hint": "↑↓ select · Enter confirm · number key direct · Esc cancel",
+        "menu_candidate": "auto-switch candidate",
+        "menu_switch": "Switch to this account",
+        "menu_switch_hint": "activate manually and restart daemon",
+        "menu_switch_current": "already in use — no switch needed",
+        "menu_degrade": "Degrade check",
+        "menu_degrade_hint": "check current account (flagship + luna) and show results",
+        "menu_degrade_disabled": "current Codex account only",
+        "menu_pin": "Pin account",
+        "menu_unpin": "Unpin account",
+        "menu_disable": "Disable (exclude from auto-switch)",
+        "menu_enable": "Enable (auto-switch candidate)",
+        "menu_refresh": "Refresh quota",
+        "menu_refresh_hint": "query this account's usage live",
+        "menu_delete": "Delete account",
+        "menu_delete_hint": "remove CC Switch card and login record",
+        "menu_delete_current": "the current account cannot be deleted",
+        "menu_cancel": "Cancel",
         "saved": "{label} saved", "edit_cancelled": "Edit cancelled", "updated": "{label} updated",
         "enabled_done": "{email} enabled", "disabled_done": "{email} disabled",
         "pin_updated": "Pin updated",
@@ -4854,6 +4954,10 @@ def run_tui():
         result_overlay = False
         result_lines = []
         result_scroll = 0
+        help_overlay = False
+        help_scroll = 0
+        account_menu = None
+        menu_sel = 0
         sys_state = {"autostart": autostart_state(), "active": service_active(), "check": None}
         update_worker = {"thread": None, "result": None}
         relogin_worker = {"thread": None, "result": None}
@@ -5225,6 +5329,100 @@ def run_tui():
             safe(h - 1, 0, f"{pos} · {s('degrade_panel_hint', cfg_l)}", pair(4))
             stdscr.refresh()
 
+        def draw_help_overlay():
+            nonlocal help_scroll
+            h, w = stdscr.getmaxyx()
+            stdscr.erase()
+            cfg_l = load_config()
+            safe(0, 0, s("help_title", cfg_l), pair(4))
+            lines = s("help_body", cfg_l).splitlines()
+            view_h = max(1, h - 2)
+            max_scroll = max(0, len(lines) - view_h)
+            help_scroll = max(0, min(help_scroll, max_scroll))
+            for i, line in enumerate(lines[help_scroll:help_scroll + view_h]):
+                safe(1 + i, 0, trunc_disp(line, max(4, w - 2)))
+            pos = f"{min(len(lines), help_scroll + view_h)}/{len(lines)}" if lines else "0/0"
+            safe(h - 1, 0, f"{pos} · {s('help_hint', cfg_l)}", pair(4))
+            stdscr.refresh()
+
+        def menu_items_for(q):
+            cfg_now = load_config()
+            cur_id = current_provider_id()
+            is_cur = q["id"] == cur_id
+            acfg = account_cfg_for(q, cfg_now)
+            enabled = acfg.get("enabled", True)
+            pinned = bool(cfg_now.get("pinned_account")
+                          and matches_selector(q, cfg_now.get("pinned_account")))
+            items = []
+            if is_cur:
+                items.append({"key": "switch", "label": s("menu_switch", cfg_now),
+                              "hint": s("menu_switch_current", cfg_now), "enabled": False})
+            else:
+                items.append({"key": "switch", "label": s("menu_switch", cfg_now),
+                              "hint": s("menu_switch_hint", cfg_now), "enabled": True})
+            if is_cur:
+                items.append({"key": "degrade", "label": s("menu_degrade", cfg_now),
+                              "hint": s("menu_degrade_hint", cfg_now), "enabled": True})
+            else:
+                items.append({"key": "degrade", "label": s("menu_degrade", cfg_now),
+                              "hint": s("menu_degrade_disabled", cfg_now), "enabled": False})
+            items.append({"key": "pin",
+                          "label": s("menu_unpin" if pinned else "menu_pin", cfg_now),
+                          "hint": "", "enabled": True})
+            items.append({"key": "toggle",
+                          "label": s("menu_disable" if enabled else "menu_enable", cfg_now),
+                          "hint": "", "enabled": True})
+            items.append({"key": "refresh", "label": s("menu_refresh", cfg_now),
+                          "hint": s("menu_refresh_hint", cfg_now), "enabled": True})
+            if is_cur:
+                items.append({"key": "delete", "label": s("menu_delete", cfg_now),
+                              "hint": s("menu_delete_current", cfg_now), "enabled": False})
+            else:
+                items.append({"key": "delete", "label": s("menu_delete", cfg_now),
+                              "hint": s("menu_delete_hint", cfg_now), "enabled": True})
+            items.append({"key": "cancel", "label": s("menu_cancel", cfg_now),
+                          "hint": "", "enabled": True})
+            return items
+
+        def draw_account_menu():
+            h, w = stdscr.getmaxyx()
+            stdscr.erase()
+            cfg_l = load_config()
+            q = account_menu
+            email = (q.get("email") or q.get("name")
+                     or account_email(q.get("id", ""), q.get("name", "")))
+            safe(0, 0, s("menu_title", cfg_l).format(email=email), pair(4))
+            acfg = account_cfg_for(q, cfg_l)
+            parts = []
+            if q.get("plan"):
+                parts.append(str(q["plan"]))
+            if q.get("_pending"):
+                parts.append(s("add_pending", cfg_l))
+            elif q.get("ok"):
+                if q.get("five") is not None:
+                    parts.append(f"{s('col_five_label', cfg_l)} {q['five']:.0f}%")
+                if q.get("seven") is not None:
+                    parts.append(f"{s('col_seven_label', cfg_l)} {q['seven']:.0f}%")
+            else:
+                parts.append(s("st_unavail", cfg_l))
+            parts.append(f"{s('menu_candidate', cfg_l)}: "
+                         f"{s('on' if acfg.get('enabled', True) else 'off', cfg_l)}")
+            safe(1, 0, trunc_disp(" · ".join(parts), max(4, w - 2)), pair(3))
+            items = menu_items_for(q)
+            for i, it in enumerate(items):
+                sel = (i == menu_sel)
+                cur_mark = "› " if sel else "  "
+                txt = f"{cur_mark}{i + 1}  {pad_disp(it['label'], 30)} {it.get('hint', '')}"
+                if not it["enabled"]:
+                    attr = pair(3) | curses.A_DIM
+                elif sel:
+                    attr = curses.A_REVERSE
+                else:
+                    attr = 0
+                safe(3 + i, 0, trunc_disp(txt, max(4, w - 2)), attr)
+            safe(h - 1, 0, s("menu_hint", cfg_l), pair(4))
+            stdscr.refresh()
+
         def draw_sessions():
             nonlocal sess_start
             h, w = stdscr.getmaxyx()
@@ -5431,6 +5629,104 @@ def run_tui():
                         message = s("refreshed", load_config())
                 worker["results"] = worker["cands"] = None
                 last_load_at = time.time()
+            if help_overlay:
+                draw_help_overlay()
+                ch = stdscr.getch()
+                if ch == -1:
+                    continue
+                _hh, _ww = stdscr.getmaxyx()
+                _lines = s("help_body", load_config()).splitlines()
+                _maxs = max(0, len(_lines) - max(1, _hh - 2))
+                if ch in (27, ord("q"), ord("?")):
+                    help_overlay = False
+                    continue
+                if ch in (curses.KEY_DOWN, ord("j")):
+                    help_scroll = min(_maxs, help_scroll + 1)
+                elif ch in (curses.KEY_UP, ord("k")):
+                    help_scroll = max(0, help_scroll - 1)
+                elif ch in (curses.KEY_NPAGE, ord(" ")):
+                    help_scroll = min(_maxs, help_scroll + max(1, _hh - 3))
+                elif ch == curses.KEY_PPAGE:
+                    help_scroll = max(0, help_scroll - max(1, _hh - 3))
+                elif ch == curses.KEY_HOME:
+                    help_scroll = 0
+                elif ch == curses.KEY_END:
+                    help_scroll = _maxs
+                continue
+            if account_menu is not None:
+                draw_account_menu()
+                ch = stdscr.getch()
+                if ch == -1:
+                    continue
+                cfg_now = load_config()
+                q = account_menu
+                _items = menu_items_for(q)
+                if ch in (27, ord("q")):
+                    account_menu = None
+                    continue
+                if ch in (curses.KEY_UP, ord("k")):
+                    menu_sel = max(0, menu_sel - 1)
+                    continue
+                if ch in (curses.KEY_DOWN, ord("j")):
+                    menu_sel = min(len(_items) - 1, menu_sel + 1)
+                    continue
+                idx = menu_sel
+                if ord("1") <= ch <= ord("9"):
+                    k = ch - ord("0") - 1
+                    if not (0 <= k < len(_items)):
+                        continue
+                    idx = k
+                elif ch not in (curses.KEY_ENTER, 10, 13, 32):
+                    continue
+                item = _items[idx]
+                if not item["enabled"]:
+                    message = item.get("hint") or ""
+                    account_menu = None
+                    continue
+                key = item["key"]
+                account_menu = None
+                if key == "switch":
+                    pending = q
+                elif key == "degrade":
+                    start_degrade_check()
+                elif key == "pin":
+                    raw = load_raw_config()
+                    raw["pinned_account"] = (
+                        None if (cfg_now.get("pinned_account")
+                                 and matches_selector(q, cfg_now.get("pinned_account")))
+                        else q["id"])
+                    save_raw_config(raw)
+                    message = s("pin_updated", cfg_now)
+                elif key == "toggle":
+                    acfg = account_cfg_for(q, cfg_now)
+                    save_account_cfg(q["id"], {"enabled": not acfg.get("enabled", True)})
+                    message = s("disabled_done" if acfg.get("enabled", True) else "enabled_done",
+                                cfg_now).format(email=account_email(q["id"], q.get("name", "")))
+                elif key == "refresh":
+                    if q.get("_pending"):
+                        message = s("pending_hint", cfg_now)
+                    elif (worker["thread"] is not None or q["id"] in single_jobs
+                          or q["id"] in loading_ids):
+                        message = s("loading_hint", cfg_now)
+                    else:
+                        loading_ids.add(q["id"])
+                        holder = {"result": None, "error": None}
+                        t = threading.Thread(target=_single_quota_worker,
+                                             args=(holder, q["id"]), daemon=True)
+                        holder["thread"] = t
+                        single_jobs[q["id"]] = holder
+                        t.start()
+                        email = q.get("email") or account_email(q["id"], q.get("name", ""))
+                        message = s("refreshing_one", cfg_now).format(email=email or q["id"])
+                elif key == "delete":
+                    if q["id"] == current_provider_id():
+                        message = s("delete_current", cfg_now)
+                    elif delete_worker["thread"] is not None:
+                        message = s("delete_running", cfg_now).format(
+                            email=account_email(q["id"], q.get("name", "")))
+                    else:
+                        pending_del = q
+                continue
             if result_overlay:
                 draw_result_overlay()
                 ch = stdscr.getch()
@@ -5628,6 +5924,10 @@ def run_tui():
             if ch == ord("v"):
                 open_result_panel()
                 continue
+            if ch in (ord("?"), curses.KEY_F1):
+                help_overlay = True
+                help_scroll = 0
+                continue
             row = selectable[sel]
             cfg = load_config()
             if row["kind"] == "account":
@@ -5680,7 +5980,9 @@ def run_tui():
                     save_raw_config(raw)
                     message = s("pin_updated", cfg)
                 elif ch in (curses.KEY_ENTER, 10, 13):
-                    pending = q
+                    account_menu = q
+                    menu_sel = 0
+                    continue
                 elif ch in (curses.KEY_LEFT, ord("h")):
                     save_account_cfg(q["id"], {"priority": max(0, acfg.get("priority", 0) - 1)})
                 elif ch in (curses.KEY_RIGHT, ord("l")):
