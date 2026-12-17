@@ -193,7 +193,7 @@ the detached watcher only while Codex is running).
 ## Usage
 
 ```bash
-codex-auto-switch status            # all official accounts: 5h/7d usage + reset times
+codex-auto-switch status            # all official accounts: 5h/7d remaining + reset times
 codex-auto-switch status --watch    # refresh every 30s in place
 codex-auto-switch status --json     # machine-readable
 codex-auto-switch check             # degrade check, all three layers (serial, manual)
@@ -309,7 +309,7 @@ prefix), account email, or provider name.
 | `exec_resume_window_sec` | `600` | Recency window for DB-scan detection of pane-less sessions (fresh limit events in threads updated within this window). |
 | `quota_cache_ttl_sec` | `120` | Fallback TTL for the on-disk quota snapshot used by `status`/TUI display. The snapshot actually stays valid until the next quota reset (earliest upcoming 5h/7d reset at query time); this value only applies when no future reset is known. Reopening before that boundary performs no query (and no token rotation); the watcher forces one fresh check on every service start to update this snapshot, and its WAITING recheck fires at the reset boundary instead of polling. `0` = disable snapshot (always query live). |
 | `quota_rescan_min_sec` | `60` | Reuse the last live quota scan for switch decisions within this window, collapsing repeated limit-dialog triggers into one query. `0` = every decision re-queries all cards. |
-| `notify` | `true` | Desktop notifications (6 terminal types: switched, switch failed/paused, quota exhausted, headless resume done, resume failed, resume stalled). |
+| `notify` | `true` | Desktop notifications: `"all"` (everything), `"important"` (critical only: pool exhausted, switch failure, degraded verdict), or `"off"`. Legacy booleans still work (`true` → `all`, `false` → `off`). Bodies stay within 2 compact lines; Linux uses replace-in-place by category and a 5s timeout for non-critical toasts. |
 | `selection` | `"lowest_five_hour"` | Candidate ranking: `lowest_five_hour`, `lowest_weekly`, `earliest_reset`, `combined` (0.7·5h+0.3·7d), `pool_order` (per-account `priority`, lower first). |
 | `language` | `null` (auto) | UI language for `status`/TUI: `"zh"`, `"en"`, or `null` = auto-detect from locale (`en_*` → en, else zh). Switchable on the TUI Language row. Logs and desktop notifications remain Chinese. |
 | `pinned_account` | `null` | Account (id/email/name) tried first whenever usable. Set via `pool pin` or `switch --pin`. |
@@ -366,9 +366,10 @@ locale). Keys:
 | `x` | delete selected account (confirmation; removes CC Switch card + login record, Moltskin profile kept; refuses the in-use account) |
 | `PgUp`/`PgDn`/`Home`/`End`, mouse wheel | page through rows (scrollbar shown when content overflows) |
 | `←`/`→` or `h`/`l` | adjust priority (account) · cycle strategy · step quota floor (includes `off`) |
-| `S` | open cross-account sessions list (Enter resumes there, Esc back) |
+| `S` | open cross-account sessions list (Enter resumes there; `/` filters live by title/account/ID; Esc clears filter, then exits) |
 | `d` | run a degrade check now on the current account (flagship + luna control, three layers, background serial; opens the result panel on completion) |
 | `v` | open the latest degrade-check result panel (↑↓/PgUp/PgDn/Home/End/wheel scroll, Esc back) |
+| `L` | open the event log panel (latest 30 switch/resume/degrade/alert entries, collapsible accordion, Esc back) |
 | `q` | quit |
 
 Each account row follows CC Switch's layout in three compact lines: an
@@ -392,8 +393,9 @@ manual switch from the TUI goes through `cc-switch provider switch` plus the
 configured daemon restart. The **Re-login expired** action runs
 `codex-auto-switch-relogin --auto --all` in a background thread, so the UI
 stays responsive and reports the completion/failure summary at the bottom.
-The **Add account** action opens a masked input line for
-`email---password---2FA`, runs `--add` in the background, and resumes
+The **Add account** action opens a semi-masked input line for
+`email---password---2FA` (email stays plaintext; password and 2FA show `*`;
+Ctrl+U clears, Ctrl+A/Ctrl+E jump to start/end), runs `--add` in the background, and resumes
 automatically after any manual browser verification. While add/re-login runs,
 the bottom message line streams the latest stage log (with elapsed time),
 and a placeholder card (email + current stage) appears at the end of the
