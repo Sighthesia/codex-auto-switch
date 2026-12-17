@@ -958,7 +958,8 @@ def _wait_js_state(mk, pid, tid, timeout=25, poll=0.5, exc_out=None):
               login_btn:[...document.querySelectorAll('button,a')].some(b=>b.offsetParent!==null && /^Log in$|^登录$/i.test((b.innerText||'').trim())),
               email:!![...document.querySelectorAll('input[type=email]')].find(e=>e.offsetParent!==null),
               password:!![...document.querySelectorAll('input[type=password]')].find(e=>e.offsetParent!==null),
-              code_input:!![...document.querySelectorAll('input')].find(e=>(e.offsetParent!==null)&&(e.maxLength===6||/code|验证码/i.test((e.placeholder||'')+(e.getAttribute('aria-label')||''))))
+              code_input:!![...document.querySelectorAll('input')].find(e=>(e.offsetParent!==null)&&(e.maxLength===6||/code|验证码/i.test((e.placeholder||'')+(e.getAttribute('aria-label')||'')))),
+              code_val:([...document.querySelectorAll('input')].find(e=>(e.offsetParent!==null)&&(e.maxLength===6||/code|验证码/i.test((e.placeholder||'')+(e.getAttribute('aria-label')||''))))?.value||'')
             })""")
             st = json.loads(raw or "{}")
             url, text = st.get("url") or "", st.get("text") or ""
@@ -1018,6 +1019,19 @@ def login_chatgpt_web(mk, pid, email, password, totp_secret, manual_timeout=600,
     last_action = 0.0
     last_url = ""
     _exc = {}
+    _CODE_SEL = ("input[autocomplete='one-time-code'], input[maxlength='6'], "
+                 "input[placeholder='Code'], input[type='tel'], input[type='text']")
+    invalid_attempts = 0
+    last_manual_clicked = ""
+
+    def _click_submit_poll():
+        # The submit button often enables only after React processes the
+        # filled value; poll briefly instead of clicking once too early.
+        for _ in range(6):
+            if _click_continue(mk, pid, tid) != "none":
+                return True
+            time.sleep(0.5)
+        return False
     while time.time() < deadline:
         url, text, st = _wait_js_state(mk, pid, tid, timeout=15, exc_out=_exc)
         low = text.lower()
@@ -1075,6 +1089,17 @@ def login_chatgpt_web(mk, pid, email, password, totp_secret, manual_timeout=600,
             if manual_deadline is not None and time.time() > manual_deadline:
                 raise ManualVerificationRequired(
                     f"等待人工完成「{reason}」超时（{manual_timeout}s），已在 Moltskin 窗口中保留页面。完成后重新运行同一命令即可继续。")
+            _cv = st.get("code_val") or ""
+            if len(_cv) >= 6 and _cv != last_manual_clicked:
+                # User typed the code manually: click Continue/Verify for
+                # them instead of waiting for a submit that never comes.
+                last_manual_clicked = _cv
+                try:
+                    _clicked = _click_continue(mk, pid, tid)
+                    log(f"  检测到验证码已输入，自动点击继续: {_clicked!r}")
+                except Exception as e:
+                    log(f"  WARN 自动点击继续失败（下一轮重试）: {e}")
+                    last_manual_clicked = ""
             time.sleep(1.0)
             continue
         manual_prompted = False
@@ -1090,24 +1115,37 @@ def login_chatgpt_web(mk, pid, email, password, totp_secret, manual_timeout=600,
             # login modal): otherwise we'd re-click Log in forever and
             # never fill the modal. _wait_js_state now reports only
             # *visible* inputs.
-            if "incorrect" in low or "wrong password" in low or "invalid code" in low or "密码错误" in text:
-                raise ReloginError(f"ChatGPT 登录失败（凭据/验证码错误）: {text[:200]}")
+            if "wrong password" in low or "密码错误" in text:
+                raise ReloginError(f"ChatGPT 登录失败（密码错误）: {text[:200]}")
+            elif "invalid code" in low or "incorrect" in low:
+                # A rejected TOTP is often just a 30s-window boundary
+                # miss: clear, refill with the fresh code, resubmit.
+                # Only give up after repeated rejections.
+                invalid_attempts += 1
+                if invalid_attempts > 3:
+                    raise ReloginError(f"ChatGPT 登录失败（验证码错误，已重试3次）: {text[:200]}")
+                log(f"  WARN 验证码被拒绝（第{invalid_attempts}次），清空后重新填入新验证码并提交")
+                _fill_input(mk, pid, tid, _CODE_SEL, "")
+                time.sleep(0.25)
+                _fill_input(mk, pid, tid, _CODE_SEL, totp_code(totp_secret))
+                time.sleep(0.25)
+                _click_submit_poll()
+                acted = True
             elif st.get("email"):
                 _fill_input(mk, pid, tid, "input[type=email][name=login_hint], input[type=email]", email)
                 time.sleep(0.25)
-                _click_continue(mk, pid, tid)
+                _click_submit_poll()
                 acted = True
             elif st.get("password") or "/log-in/password" in url:
                 _fill_input(mk, pid, tid, "input[type=password]", password)
                 time.sleep(0.25)
-                _click_continue(mk, pid, tid)
+                _click_submit_poll()
                 acted = True
             elif "mfa-challenge" in url or "authenticator" in low or st.get("code_input"):
-                code = totp_code(totp_secret)
-                filled = _fill_input(mk, pid, tid,
-                                     "input[autocomplete='one-time-code'], input[maxlength='6'], input[placeholder='Code'], input[type='tel'], input[type='text']", code)
-                time.sleep(0.25)
-                _click_continue(mk, pid, tid)
+                if not (st.get("code_val") or ""):
+                    _fill_input(mk, pid, tid, _CODE_SEL, totp_code(totp_secret))
+                    time.sleep(0.25)
+                _click_submit_poll()
                 acted = True
             elif st.get("login_btn"):
                 _click_continue(mk, pid, tid, "^Log in$|^登录$")
