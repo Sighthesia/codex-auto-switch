@@ -802,9 +802,9 @@ def _page_state(mk, pid, tid):
 
 
 def _click_account(mk, pid, tid, email):
-    expr = ("(()=>{const bs=[...document.querySelectorAll('button')];"
-            f"const b=bs.find(x=>(x.innerText||'').toLowerCase().includes({json.dumps(email.lower())}));"
-            "if(b){b.click();return 'ok';}return 'none';})()")
+    expr = ("(()=>{const els=[...document.querySelectorAll('button,[role=button],a,li')];"
+            f"const b=els.find(x=>(x.innerText||'').toLowerCase().includes({json.dumps(email.lower())}));"
+            "if(b){const t=b.closest('button,[role=button],a')||b;t.click();return 'ok';}return 'none';})()")
     return mk.js(pid, tid, expr)
 
 
@@ -852,12 +852,15 @@ def _select_workspace_and_continue(mk, pid, tid, expected_ws, plan_type):
     return {"value": val, "label": chosen.get("label") or "", "picked": picked, "clicked": clicked}
 
 
-def drive_browser_login(mk, pid, url, email, expected_ws, plan_type, timeout=90):
+def drive_browser_login(mk, pid, url, email, expected_ws, plan_type, timeout=90, manual_timeout=600):
     tid = mk.new_page(pid, url)
     deadline = time.time() + timeout
     last_sig = ""
     last_action_at = 0.0
     last_action_url = ""
+    choose_misses = 0
+    phone_deadline = None
+    phone_clicked_val = ""
     while time.time() < deadline:
         u, text = _page_state(mk, pid, tid)
         low = text.lower()
@@ -885,9 +888,43 @@ def drive_browser_login(mk, pid, url, email, expected_ws, plan_type, timeout=90)
                 r = _click_account(mk, pid, tid, email)
                 if r == "ok":
                     _mark_action()
-                elif "use another account" in low or "使用其他账户" in text:
-                    raise ReloginError(f"Moltskin 配置未登录 {email}（出现“使用其他账户”）")
+                else:
+                    choose_misses += 1
+                    if choose_misses >= 6:
+                        if email.lower() not in low:
+                            raise ReloginError(f"Moltskin 配置未登录 {email}（出现“使用其他账户”）")
+                        raise ReloginError(f"点击账号 {email} 失败（授权页未找到可点击的账号元素）")
             time.sleep(0.8)
+            continue
+        if "add-phone" in u or "phone-verification" in u or "add your phone number" in low:
+            # Phone-number / SMS step: only the user can supply these in
+            # the visible window. Wait here (keeping the OAuth callback
+            # listener alive) and auto-click Continue once a number/code
+            # has been entered; the flow resumes by itself afterwards.
+            if phone_deadline is None:
+                phone_deadline = time.time() + manual_timeout
+                deadline = max(deadline, phone_deadline)
+                log(f"  ⚠ 需要你在 Moltskin 浏览器窗口完成手机验证（填手机号并输入短信验证码）。"
+                    f"完成后脚本会自动继续（最多等待 {manual_timeout}s，页面会保留）。")
+            if time.time() > phone_deadline:
+                raise ManualVerificationRequired(
+                    f"等待人工完成手机验证超时（{manual_timeout}s），已在 Moltskin 窗口中保留页面。完成后重新运行同一命令即可继续。")
+            try:
+                _raw = mk.js(pid, tid, "JSON.stringify({tel:(document.querySelector('input[type=tel]')?.value||''),code:([...document.querySelectorAll('input')].find(e=>e.maxLength===6)?.value||'')})")
+                _vals = json.loads(_raw or "{}")
+            except Exception:
+                _vals = {}
+            _tel, _code = _vals.get("tel") or "", _vals.get("code") or ""
+            _entered = _code if len(_code) >= 6 else (_tel if len(_tel) >= 7 else "")
+            if _entered and _entered != phone_clicked_val:
+                phone_clicked_val = _entered
+                try:
+                    _clicked = _click_continue(mk, pid, tid)
+                    log(f"  检测到手机验证信息已输入，自动点击继续: {_clicked!r}")
+                except Exception as e:
+                    log(f"  WARN 自动点击继续失败（下一轮重试）: {e}")
+                    phone_clicked_val = ""
+            time.sleep(1.0)
             continue
         if "log-in" in u or "log-in-or-create-account" in u or "type=\"password\"" in text:
             raise ReloginError(f"Moltskin 配置 {email} 的 ChatGPT 登录已失效，需要先手动登录该浏览器配置一次")
@@ -1533,7 +1570,8 @@ def add_account_flow(args, raw):
         oauth_tid = None
         oauth_done = False
         try:
-            oauth_tid, _ = drive_browser_login(mk, pid, url, email, "", "", timeout=90)
+            oauth_tid, _ = drive_browser_login(mk, pid, url, email, "", "", timeout=90,
+                                               manual_timeout=args.manual_timeout)
             code = cb.wait(15)
             tokens = exchange_code(code, verifier)
             oauth_done = True
@@ -1592,7 +1630,8 @@ def relogin_one(args, meta):
     try:
         tid, _ = drive_browser_login(mk, pid, url, email,
                                      meta.get("chatgpt_account_id") or "",
-                                     meta.get("plan_type") or "", timeout=args.login_timeout)
+                                     meta.get("plan_type") or "", timeout=args.login_timeout,
+                                     manual_timeout=args.manual_timeout)
         if args.auto:
             log("  浏览器侧已到达回调，交换 OAuth token 并写入 CC Switch…")
             code = cb.wait(15)
