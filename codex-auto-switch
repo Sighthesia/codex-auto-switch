@@ -451,6 +451,17 @@ _STR = {
         "plan_business_lite": "Business Lite", "plan_business": "Business", "plan_enterprise": "Enterprise",
         "tip_merge_off": "提示：开启「自动合并会话」可跨账号显示会话（或按 S 查找）。",
         "merge_on_msg": "自动合并已开启：下次切号后自动合并已关闭的会话（打开中的跳过）。",
+        "pool_avail_meta": "{avail}/{total} 可用",
+        "hdr_current": "当前",
+        "keys_account": [("Enter", "切换"), ("Space", "启停"), ("p", "置顶"), ("←→", "优先级"),
+                         ("r/R", "刷新"), ("x", "删除"), ("d/v", "检测"), ("S", "会话"), ("q", "退出")],
+        "keys_pending": [("Enter", "继续"), ("x", "删占位"), ("q", "退出")],
+        "keys_setting": [("Space/Enter", "切换"), ("←→", "调整"), ("r/R", "刷新"),
+                         ("d/v", "检测"), ("S", "会话"), ("q", "退出")],
+        "keys_action": [("Enter", "执行"), ("r/R", "刷新"), ("d/v", "检测"), ("S", "会话"), ("q", "退出")],
+        "keys_info": [("↑↓", "选择"), ("r/R", "刷新"), ("d/v", "检测"), ("S", "会话"), ("q", "退出")],
+        "keys_overlay_result": [("↑↓/jk", "滚动"), ("PgUp/PgDn", "翻页"), ("Home/End", "首尾"), ("Esc", "返回")],
+        "keys_overlay_sess": [("↑↓/jk", "选择"), ("Enter", "续聊"), ("Esc", "返回")],
     },
     "en": {
         "status_title": "CC Switch official accounts quota",
@@ -561,6 +572,17 @@ _STR = {
         "plan_business_lite": "Business Lite", "plan_business": "Business", "plan_enterprise": "Enterprise",
         "tip_merge_off": "Tip: enable Auto-merge sessions to share sessions across accounts (or press S).",
         "merge_on_msg": "Auto-merge on: closed sessions will merge after the next switch (open ones skipped).",
+        "pool_avail_meta": "{avail}/{total} available",
+        "hdr_current": "Current",
+        "keys_account": [("Enter", "switch"), ("Space", "toggle"), ("p", "pin"), ("←→", "priority"),
+                         ("r/R", "refresh"), ("x", "delete"), ("d/v", "check"), ("S", "sessions"), ("q", "quit")],
+        "keys_pending": [("Enter", "resume"), ("x", "remove"), ("q", "quit")],
+        "keys_setting": [("Space/Enter", "toggle"), ("←→", "adjust"), ("r/R", "refresh"),
+                         ("d/v", "check"), ("S", "sessions"), ("q", "quit")],
+        "keys_action": [("Enter", "run"), ("r/R", "refresh"), ("d/v", "check"), ("S", "sessions"), ("q", "quit")],
+        "keys_info": [("↑↓", "select"), ("r/R", "refresh"), ("d/v", "check"), ("S", "sessions"), ("q", "quit")],
+        "keys_overlay_result": [("↑↓/jk", "scroll"), ("PgUp/PgDn", "page"), ("Home/End", "top/end"), ("Esc", "back")],
+        "keys_overlay_sess": [("↑↓/jk", "select"), ("Enter", "resume"), ("Esc", "back")],
     },
 }
 
@@ -4732,6 +4754,220 @@ def _delete_account_worker(holder, script, selector):
         holder["result"] = ("err", str(e)[:180])
 
 
+class _TuiTheme:
+    """Foundational TUI visual tokens built on portable ANSI colors + A_BOLD/A_DIM.
+
+    Semantic roles (do not bypass with ad-hoc color_pair numbers):
+      primary     - bold default foreground (app name, active emails, keycaps)
+      text        - default foreground (body labels, normal values)
+      muted       - dim default foreground (tracks, timestamps, metadata, hairlines)
+      accent      - cyan (active chrome, section titles, current account, healthy 5h bar)
+      ok          - green (available, service running, healthy 7d bar, pass)
+      warn        - yellow (caution ONLY: <=20% quota, loading/busy, confirm, suspicious)
+      err         - red (danger ONLY: <=5%/below-floor/full, unavailable, failed, degraded)
+      sel_rail    - left vertical focus gutter ('▌') spanning all lines of focused item
+      sel_pill    - compact focus highlight on focused item's identity/label only
+    """
+
+    def __init__(self, curses_mod):
+        self._c = curses_mod
+        try:
+            curses_mod.start_color()
+            curses_mod.use_default_colors()
+            curses_mod.init_pair(1, curses_mod.COLOR_GREEN, -1)
+            curses_mod.init_pair(2, curses_mod.COLOR_RED, -1)
+            curses_mod.init_pair(3, curses_mod.COLOR_YELLOW, -1)
+            curses_mod.init_pair(4, curses_mod.COLOR_CYAN, -1)
+        except Exception:
+            pass
+        bold = getattr(curses_mod, "A_BOLD", 0)
+        dim = getattr(curses_mod, "A_DIM", 0)
+        rev = getattr(curses_mod, "A_REVERSE", 0)
+        self.ok = self._pair(1)
+        self.ok_bold = self.ok | bold
+        self.err = self._pair(2)
+        self.err_bold = self.err | bold
+        self.warn = self._pair(3)
+        self.warn_bold = self.warn | bold
+        self.accent = self._pair(4)
+        self.accent_bold = self.accent | bold
+        self.primary = bold
+        self.text = 0
+        self.muted = dim
+        self.sel_rail = self.accent_bold
+        self.sel_pill = rev | bold
+        self.sel_row = rev
+        self.keycap = bold
+
+    def _pair(self, n):
+        try:
+            return self._c.color_pair(n)
+        except Exception:
+            return 0
+
+    def quota_attr(self, rem, floor=None, window="5h"):
+        if rem is None:
+            return self.muted
+        if (floor is not None and rem < floor) or rem <= 5:
+            return self.err
+        if rem <= 20:
+            return self.warn
+        return self.accent if window == "5h" else self.ok
+
+    def state_attr(self, state_key):
+        if state_key == "st_current":
+            return self.accent_bold
+        if state_key in ("st_usable", "st_pinned"):
+            return self.ok
+        if state_key == "st_disabled":
+            return self.muted
+        if state_key == "st_loading":
+            return self.warn
+        return self.err
+
+    def msg_attr(self, text):
+        t = str(text or "")
+        low = t.lower()
+        if any(k in t for k in ("失败", "错误", "未找到", "缺少", "无法", "正在使用中")) or \
+           any(k in low for k in ("failed", "error", "not found", "in use")):
+            return self.err
+        if any(k in t for k in ("正在", "进行中", "确认", "已暂停", "请先")) or \
+           any(k in low for k in ("loading", "running", "refreshing", "querying", "checking", "switching", "deleting", "adding", "busy")):
+            return self.warn
+        if any(k in t for k in ("已切换", "已保存", "已更新", "已启用", "已刷新", "已查询", "已完成", "完成：", "已启动", "已删除", "已应用", "已加载")) or \
+           any(k in low for k in ("switched", "saved", "updated", "enabled", "refreshed", "queried", "finished", "started", "deleted", "applied", "loaded", "added")):
+            return self.ok
+        return self.text
+
+    def result_line_attr(self, line):
+        s_line = str(line or "")
+        stripped = s_line.strip()
+        if stripped.startswith("──"):
+            return self.accent_bold
+        if stripped.startswith(("结论:", "Verdict:")):
+            if any(k in stripped for k in ("判降智", "降智", "degraded", "Degraded")):
+                return self.err_bold
+            if any(k in stripped for k in ("可疑", "suspicious", "Suspicious")):
+                return self.warn_bold
+            if any(k in stripped for k in ("正常", "normal", "Normal")):
+                return self.ok_bold
+            return self.primary
+        if "[OVERLOADED]" in s_line or stripped.startswith("✗"):
+            return self.err
+        if stripped.startswith("✓"):
+            return self.ok
+        if stripped.startswith(("边界:", "Boundary:", "input:")):
+            return self.muted
+        if stripped.startswith(("时间:", "Time:", "账号:", "Account:")):
+            return self.primary
+        return self.text
+
+
+class _TuiCanvas:
+    """Display-width-safe curses drawing primitives shared by all TUI views."""
+
+    def __init__(self, stdscr, theme):
+        self.stdscr = stdscr
+        self.theme = theme
+        self.clip_bounds = None  # (top, bottom) inclusive-exclusive
+
+    def size(self):
+        return self.stdscr.getmaxyx()
+
+    def safe(self, y, x, text, attr=0, right_pad=0):
+        h, w = self.stdscr.getmaxyx()
+        if y < 0 or y >= h or x < 0 or x >= w:
+            return 0
+        if self.clip_bounds is not None and not (self.clip_bounds[0] <= y < self.clip_bounds[1]):
+            return 0
+        # Never write into bottom-right corner cell (curses raises ERR there).
+        limit_w = (w - 1 if y == h - 1 else w) - right_pad
+        max_cols = limit_w - x
+        if max_cols <= 0:
+            return 0
+        clipped = trunc_disp(str(text), max_cols)
+        if not clipped:
+            return 0
+        try:
+            self.stdscr.addstr(y, x, clipped, attr)
+        except Exception:
+            pass
+        return _disp_width(clipped)
+
+    def segs(self, y, x, parts, right_pad=0):
+        cx = x
+        for txt, attr in parts:
+            if not txt:
+                continue
+            adv = self.safe(y, cx, txt, attr, right_pad=right_pad)
+            if adv <= 0:
+                break
+            cx += adv
+        return cx
+
+    def hline(self, y, x=0, width=None, attr=None, right_pad=0):
+        h, w = self.stdscr.getmaxyx()
+        avail = (w - 1 if y == h - 1 else w) - right_pad - x
+        cols = avail if width is None else min(avail, width)
+        if cols > 0:
+            self.safe(y, x, "─" * cols, self.theme.muted if attr is None else attr, right_pad=right_pad)
+
+    def section(self, y, title, meta="", right_pad=2):
+        _h, w = self.stdscr.getmaxyx()
+        usable_w = max(0, w - right_pad)
+        head = f"{title} "
+        meta_s = f" {meta}" if meta else ""
+        head_w = _disp_width(head)
+        meta_w = _disp_width(meta_s)
+        bar_w = max(0, usable_w - head_w - meta_w)
+        parts = [(head, self.theme.accent_bold)]
+        if bar_w > 0:
+            parts.append(("─" * bar_w, self.theme.muted))
+        if meta_s and head_w + meta_w <= usable_w:
+            parts.append((meta_s, self.theme.muted))
+        self.segs(y, 0, parts, right_pad=right_pad)
+        return y + 1
+
+    def keybar(self, y, items, pin_last=True):
+        """Render contextual key-caps; right-align & guarantee the final exit/back key."""
+        _h, w = self.stdscr.getmaxyx()
+        max_w = max(0, w - 1)
+        if not items or max_w <= 0:
+            return
+        pinned = items[-1] if (pin_last and len(items) > 1) else None
+        body = items[:-1] if pinned else items
+        pin_w = (_disp_width(pinned[0]) + 1 + _disp_width(pinned[1])) if pinned else 0
+        left_limit = max(0, max_w - (pin_w + 2 if pinned and pin_w + 2 <= max_w else 0))
+        cx = 0
+        for idx, (k, desc) in enumerate(body):
+            sep = "  " if idx > 0 else ""
+            item_w = _disp_width(sep) + _disp_width(k) + 1 + _disp_width(desc)
+            if cx + item_w > left_limit:
+                break
+            if sep:
+                cx += self.safe(y, cx, sep, self.theme.muted)
+            cx += self.safe(y, cx, k, self.theme.keycap)
+            cx += self.safe(y, cx, " " + desc, self.theme.muted)
+        if pinned and pin_w <= max_w:
+            px = max(cx + (2 if cx > 0 else 0), max_w - pin_w)
+            if px + pin_w <= max_w:
+                px += self.safe(y, px, pinned[0], self.theme.keycap)
+                self.safe(y, px, " " + pinned[1], self.theme.muted)
+
+    def scrollbar(self, top, bottom, scroll, view_h, total_h):
+        _h, w = self.stdscr.getmaxyx()
+        if total_h <= view_h or w <= 4:
+            return
+        track_h = max(1, bottom - top)
+        thumb_len = max(1, int(round(track_h * view_h / total_h)))
+        max_off = max(1, total_h - view_h)
+        thumb_start = top + int(round(scroll * (track_h - thumb_len) / max_off))
+        for ry in range(top, bottom):
+            in_thumb = thumb_start <= ry < thumb_start + thumb_len
+            self.safe(ry, w - 1, "┃" if in_thumb else "│",
+                      self.theme.accent if in_thumb else self.theme.muted)
+
+
 def run_tui():
     global _QUIET_LOG
     if not sys.stdout.isatty() or not sys.stdin.isatty():
@@ -4752,34 +4988,9 @@ def run_tui():
             stdscr.clearok(True)  # full redraw each frame: avoids fragile diff optimizations
         except Exception:
             pass
-        try:
-            curses.start_color()
-            curses.use_default_colors()
-            curses.init_pair(1, curses.COLOR_GREEN, -1)
-            curses.init_pair(2, curses.COLOR_RED, -1)
-            curses.init_pair(3, curses.COLOR_YELLOW, -1)
-            curses.init_pair(4, curses.COLOR_CYAN, -1)
-        except Exception:
-            pass
-
-        clip_bounds = [None]
-
-        def safe(y, x, text, attr=0):
-            h, w = stdscr.getmaxyx()
-            if y < 0 or y >= h or x >= w:
-                return
-            if clip_bounds[0] is not None and not (clip_bounds[0][0] <= y < clip_bounds[0][1]):
-                return
-            try:
-                stdscr.addstr(y, x, str(text)[:max(0, w - x)], attr)
-            except Exception:
-                pass
-
-        def pair(n):
-            try:
-                return curses.color_pair(n)
-            except Exception:
-                return 0
+        theme = _TuiTheme(curses)
+        cv = _TuiCanvas(stdscr, theme)
+        safe = cv.safe
 
         cfg = load_config()
         # Async quota loading: render immediately with placeholder rows and
@@ -4926,25 +5137,53 @@ def run_tui():
             if q.get("_pending"):
                 # Card right side already shows live stage / paused reason;
                 # keep line-3 state empty so the same text is not repeated.
-                return "", pair(3)
+                return "", "", theme.warn
             if q.get("_loading"):
-                return s("st_loading", cfg_now), pair(3)
+                return "st_loading", s("st_loading", cfg_now), theme.warn
             _sk = q.get("snap_state")
             if _sk:
-                _pairn = 1 if _sk in ("st_usable", "st_pinned") else (3 if _sk in ("st_current", "st_disabled") else 2)
-                return s(_sk, cfg_now), pair(_pairn)
+                return _sk, s(_sk, cfg_now), theme.state_attr(_sk)
             acfg = account_cfg_for(q, cfg_now)
             if not q.get("ok"):
-                return _unavail_label(q, cfg_now), pair(2)
+                _uk = _unavail_key(q)
+                return _uk, s(_uk, cfg_now), theme.state_attr(_uk)
             if not acfg.get("enabled", True):
-                return s("st_disabled", cfg_now), pair(3)
+                return "st_disabled", s("st_disabled", cfg_now), theme.state_attr("st_disabled")
             if q["id"] == cur and usable(q, cfg_now):
-                return s("st_current", cfg_now), pair(3)
+                return "st_current", s("st_current", cfg_now), theme.state_attr("st_current")
             if q["id"] in cand_ids:
                 if cfg_now.get("pinned_account") and matches_selector(q, cfg_now.get("pinned_account")):
-                    return s("st_pinned", cfg_now), pair(1)
-                return s("st_usable", cfg_now), pair(1)
-            return _ineligible_reason(q, cfg_now), pair(2)
+                    return "st_pinned", s("st_pinned", cfg_now), theme.state_attr("st_pinned")
+                return "st_usable", s("st_usable", cfg_now), theme.state_attr("st_usable")
+            _ik = _ineligible_key(q, cfg_now)
+            return _ik, s(_ik, cfg_now), theme.state_attr(_ik)
+
+        def _account_glyph(q, state_key, loading, spin):
+            if loading:
+                return spin, theme.warn
+            if state_key == "st_current":
+                return "▶", theme.accent_bold
+            if state_key == "st_pinned":
+                return "★", theme.ok_bold
+            if state_key == "st_usable":
+                return "●", theme.ok
+            if state_key == "st_disabled":
+                return "○", theme.muted
+            return "✕", theme.err
+
+        def _context_keys(focused_row, cfg_now):
+            if not focused_row:
+                return s("keys_info", cfg_now)
+            kind = focused_row["kind"]
+            if kind == "account":
+                if focused_row["q"].get("_pending"):
+                    return s("keys_pending", cfg_now)
+                return s("keys_account", cfg_now)
+            if kind in ("bool", "enum", "int", "text", "autostart"):
+                return s("keys_setting", cfg_now)
+            if kind == "action":
+                return s("keys_action", cfg_now)
+            return s("keys_info", cfg_now)
 
         def draw():
             nonlocal cfg, scroll
@@ -4961,46 +5200,51 @@ def run_tui():
                 cur_email = _cur_q.get("email") or account_email(cur, _cur_q.get("name", ""))
             _qt = [q["queried_at"] for q in results if q.get("queried_at")]
             _qwhen = time.strftime("%H:%M:%S", time.localtime(max(_qt))) if _qt else "--:--:--"
-            _title = s("tui_title", cfg).format(ver=VERSION, cur=cur_email or cur or "?") + f" · {_qwhen}"
+
+            # Row 0: restrained two-part header (identity + service dot | current account + freshness)
+            svc_dot = ("● " + s("running", cfg), theme.ok) if sys_state["active"] else ("○ " + s("stopped", cfg), theme.muted)
+            hdr_left = [
+                ("codex-auto-switch", theme.primary),
+                (f" v{VERSION}  ", theme.muted),
+                svc_dot,
+            ]
+            hdr_right = [
+                (f"{s('hdr_current', cfg)}: ", theme.muted),
+                (cur_email or cur or "?", theme.accent_bold),
+                (f" · {_qwhen}", theme.muted),
+            ]
             if _SNAP_META.get("from_cache") and _SNAP_META.get("valid_until"):
-                _title += " · " + s("snap_valid", cfg).format(
-                    valid=time.strftime("%H:%M", time.localtime(_SNAP_META["valid_until"])))
-            safe(0, 0, _title, pair(4))
+                hdr_right.append((" · " + s("snap_valid", cfg).format(
+                    valid=time.strftime("%H:%M", time.localtime(_SNAP_META["valid_until"]))), theme.muted))
+            left_end = cv.segs(0, 0, hdr_left)
+            right_w = sum(_disp_width(t) for t, _a in hdr_right)
+            if left_end + 2 + right_w <= w:
+                cv.segs(0, w - right_w, hdr_right)
+            elif left_end + 2 < w:
+                cv.segs(0, left_end + 2, hdr_right)
+            cv.hline(1, 0)
 
-            def section(y, label_key):
-                txt = f"── {s(label_key, cfg)} "
-                safe(y, 0, txt + "─" * max(0, w - 1 - _disp_width(txt)), pair(4))
-                return y + 1
-
-            wide = w >= 108
+            wide = w >= 104
             rows_list = build_rows()
+            selectable_rows = [r for r in rows_list if r["kind"] not in ("sep", "section")]
+            focused_row = selectable_rows[sel] if 0 <= sel < len(selectable_rows) else None
+
             body_top = 2
             show_tip = not cfg.get("merge_sessions_on_switch")
             body_limit = h - (3 if show_tip else 2)
             view_h = max(1, body_limit - body_top)
+
             span_by_si = {}
-            ly = body_top + 1  # the accounts section header drawn above the rows
+            ly = body_top + 1  # accounts section header drawn above rows
             si = 0
-            ii = 0
-            while ii < len(rows_list):
-                r = rows_list[ii]
+            for r in rows_list:
                 if r["kind"] in ("sep", "section"):
                     ly += 1
-                    ii += 1
-                    continue
-                if r["kind"] == "bool":
-                    cnt = 2 if ii + 1 < len(rows_list) and rows_list[ii + 1]["kind"] == "bool" else 1
-                    for _k in range(cnt):
-                        span_by_si[si] = (ly, ly)
-                        si += 1
-                    ly += 1
-                    ii += cnt
                     continue
                 hgt = 3 if r["kind"] == "account" else 1
                 span_by_si[si] = (ly, ly + hgt - 1)
                 si += 1
                 ly += hgt
-                ii += 1
             total_h = max(0, ly - body_top)
             if sel in span_by_si:
                 s_start, s_end = span_by_si[sel]
@@ -5010,158 +5254,177 @@ def run_tui():
                 elif rel_end >= scroll + view_h:
                     scroll = rel_end - view_h + 1
             scroll = max(0, min(scroll, max(0, total_h - view_h)))
-            clip_bounds[0] = (body_top, body_limit)
+
+            rpad = 2 if total_h > view_h else 0
+            avail_cnt = sum(1 for qq in results if qq.get("ok") and usable(qq, cfg))
+            acct_meta = s("pool_avail_meta", cfg).format(avail=avail_cnt, total=len(results)) if results else ""
+
+            cv.clip_bounds = (body_top, body_limit)
             y = body_top - scroll
-            y = section(y, "sec_accounts")
+            y = cv.section(y, s("sec_accounts", cfg), meta=acct_meta, right_pad=rpad)
             si = -1
-            i = 0
-            while i < len(rows_list):
-                row = rows_list[i]
+            for row in rows_list:
                 if row["kind"] in ("sep", "section"):
                     if row["kind"] == "section":
-                        y = section(y, row["key"])
-                    i += 1
-                    continue
-                if row["kind"] == "bool":
-                    cells = [row]
-                    if i + 1 < len(rows_list) and rows_list[i + 1]["kind"] == "bool":
-                        cells.append(rows_list[i + 1])
-                    cellw = max(24, (w - 2) // 2) if len(cells) == 2 else w
-                    for ci, crow in enumerate(cells):
-                        si += 1
-                        cattr = curses.A_REVERSE if si == sel else 0
-                        cur_mark = "› " if si == sel else "  "
-                        val = s("on", cfg) if cfg.get(crow["key"]) else s("off", cfg)
-                        safe(y, ci * cellw, f"{cur_mark}{pad_disp(crow['label'], 14)} {val}", cattr)
-                    y += 1
-                    i += len(cells)
+                        y = cv.section(y, s(row["key"], cfg), right_pad=rpad)
                     continue
                 si += 1
-                attr = curses.A_REVERSE if si == sel else 0
-                cursor = "› " if si == sel else "  "
+                is_sel = (si == sel)
+                rail = ("▌ ", theme.sel_rail) if is_sel else ("  ", theme.text)
                 if row["kind"] == "account":
                     q = row["q"]
                     acfg = account_cfg_for(q, cfg)
-                    en = acfg.get("enabled", True)
                     prio = acfg.get("priority", 0)
-                    state, sattr = account_state(q, cfg, cand_ids, cur)
+                    state_key, state, sattr = account_state(q, cfg, cand_ids, cur)
                     email = q.get("email") or account_email(q["id"], q.get("name", ""))
                     loading = q["id"] in loading_ids or bool(q.get("_loading")) or bool(q.get("_pending"))
                     spin = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[int(time.time() * 8) % 10] if loading else ""
-                    initial = spin if loading else ((email[:1] or "?").upper())
-                    avatar = f"({initial})"
+                    glyph, gattr = _account_glyph(q, state_key, loading, spin)
                     plan = q.get("plan") or ""
                     login_date = _fmt_login_date(q.get("login_at"), cfg)
                     sub2 = " · ".join(x for x in (plan, login_date) if x)
                     nprov = q.get("providers")
                     sub3 = _providers_text(nprov, cfg) if nprov is not None else ""
                     age = _fmt_rel_age(q.get("queried_at"), cfg)
-                    right_start = max(34, w - (62 if wide else 44))
-                    left_w = max(16, right_start - 2)
-                    left1 = f"{cursor}{avatar} {trunc_disp(email, max(12, left_w - 8))}"
-                    left2 = f"      {trunc_disp(sub2, max(12, left_w - 6))}"
-                    left3 = f"      {trunc_disp(sub3, max(12, left_w - 6))}"
+                    five_min, seven_min = effective_thresholds(q, cfg)
 
-                    def draw_acct_line(ry, left, right_segs):
-                        if si == sel:
-                            txt = pad_disp(left, right_start) + "".join(t for t, _a in right_segs)
-                            safe(ry, 0, txt, attr)
-                            return
-                        safe(ry, 0, left)
-                        cx = right_start
-                        for txt, a in right_segs:
-                            safe(ry, cx, txt, a)
-                            cx += _disp_width(txt)
+                    right_w = 50 if wide else 37
+                    right_start = max(28, w - rpad - right_w)
+                    left_w = max(14, right_start - 2)
+                    email_disp = trunc_disp(email, max(10, left_w - 5))
+                    email_attr = (theme.sel_pill if is_sel
+                                  else (theme.primary if state_key == "st_current"
+                                        else (theme.muted if state_key == "st_disabled" else theme.text)))
+                    left1 = [rail, (glyph, gattr), (" ", theme.text), (email_disp, email_attr)]
+                    left2 = [rail, ("  " + trunc_disp(sub2, max(10, left_w - 4)), theme.muted)]
+                    left3 = [rail]
+                    meta3 = []
+                    if sub3:
+                        meta3.append((trunc_disp(sub3, max(8, left_w - 18)), theme.muted))
+                        if state:
+                            meta3.append((" · ", theme.muted))
+                    if state:
+                        meta3.append((state, sattr))
+                    if not q.get("_pending"):
+                        meta3.append((f"  p{prio}", theme.accent if prio > 0 else theme.muted))
+                    left3.append(("  ", theme.text))
+                    left3.extend(meta3)
 
                     if q.get("_pending"):
                         if q.get("_running"):
                             _elapsed = time.time() - (add_worker.get("started_at") or time.time())
-                            _stage = (add_worker.get("stage") or s("add_running", cfg))[:52]
-                            right1 = [(spin + " " + _stage, pair(3))]
-                            right2 = [(f"{int(_elapsed // 60)}:{int(_elapsed % 60):02d} · {s('add_pending', cfg)}", pair(3))]
+                            _stage = trunc_disp(add_worker.get("stage") or s("add_running", cfg), right_w - 3)
+                            right1 = [(spin + " " + _stage, theme.warn)]
+                            right2 = [(f"{int(_elapsed // 60)}:{int(_elapsed % 60):02d} · {s('add_pending', cfg)}", theme.muted)]
                         else:
                             _rs = _short_stage(q.get("_stage") or "")
                             _rp = s("pend_paused", cfg) + (f" · {_rs}" if _rs else "")
-                            right1 = [(_rp[:52], pair(3))]
-                            right2 = [(s("pend_resume_hint", cfg), pair(3))]
+                            right1 = [(trunc_disp(_rp, right_w), theme.warn)]
+                            right2 = [(s("pend_resume_hint", cfg), theme.muted)]
                     elif loading:
-                        right1 = [(spin + " " + s("st_loading", cfg), pair(3))]
-                        right2 = [(f"{spin} {s('loading_hint', cfg)}", pair(3))]
+                        right1 = [(spin + " " + s("st_loading", cfg), theme.warn)]
+                        right2 = [(s("loading_hint", cfg), theme.muted)]
                     elif not q.get("ok"):
-                        right1 = [(s("col_five_label", cfg), pair(3)), ("  —", 0)]
-                        right2 = [(s("col_seven_label", cfg), pair(3)), ("  —", 0)]
+                        lbl5 = pad_disp(s("col_five_label", cfg) if wide else "5h", 5 if wide else 2)
+                        lbl7 = pad_disp(s("col_seven_label", cfg) if wide else "7d", 5 if wide else 2)
+                        right1 = [(lbl5, theme.muted), ("  —", theme.muted)]
+                        right2 = [(lbl7, theme.muted), ("  —", theme.muted)]
                     else:
-                        def _bar_pair(rem, color_attr):
-                            width = 10
-                            filled = int(round(max(0.0, min(100.0, rem)) / 100.0 * width))
-                            return [("━" * filled, color_attr), ("─" * (width - filled), pair(3))]
+                        def _bar_pair(rem, bar_attr):
+                            bw = 10
+                            filled = int(round(max(0.0, min(100.0, rem)) / 100.0 * bw))
+                            return [("━" * filled, bar_attr), ("─" * (bw - filled), theme.muted)]
+
                         rem5 = max(0, 100 - (q.get("five") or 0))
-                        pct5 = f"{rem5:.0f}%"
-                        remt5 = s("left_remaining", cfg).format(pct=pct5)
+                        bar5_attr = theme.quota_attr(rem5, floor=five_min, window="5h")
                         rst5 = reset_countdown(q.get("resets5"), q.get("queried_at"), cfg)
-                        right1 = [(pad_disp(s("col_five_label", cfg), 6 if wide else 4), pair(3)),
-                                  (" ", 0)] + _bar_pair(rem5, pair(4)) + [
-                                      ("  " + remt5, 0),
-                                      ("  " + rst5, pair(3))]
-                        if wide:
-                            right1.append(("   " + age, pair(3)))
+                        lbl5 = pad_disp(s("col_five_label", cfg) if wide else "5h", 5 if wide else 2)
+                        pct5_s = f"{rem5:>3.0f}%"
+                        pct5_txt = (s("left_remaining", cfg).format(pct=pct5_s) if wide else pct5_s)
+                        pct5_attr = theme.primary if (is_sel or state_key == "st_current") else theme.text
+                        right1 = [(lbl5 + " ", theme.muted)] + _bar_pair(rem5, bar5_attr) + [
+                            ("  " + pct5_txt, pct5_attr),
+                            ("  " + pad_disp(rst5, 6), theme.muted),
+                            (("  " if wide else " ") + age, theme.muted),
+                        ]
                         if q.get("seven") is not None:
                             rem7 = max(0, 100 - q["seven"])
-                            remt7 = s("left_remaining", cfg).format(pct=f"{rem7:.0f}%")
-                            rst = reset_countdown(q.get("resets7"), q.get("queried_at"), cfg)
-                            bar_attr = pair(1) if rem7 > 20 else (pair(3) if rem7 > 5 else pair(2))
-                            right2 = [(pad_disp(s("col_seven_label", cfg), 6 if wide else 4), pair(3)),
-                                      (" ", 0)] + _bar_pair(rem7, bar_attr) + [
-                                          ("  " + remt7, 0),
-                                          ("  " + rst, pair(3))]
+                            bar7_attr = theme.quota_attr(rem7, floor=seven_min, window="7d")
+                            rst7 = reset_countdown(q.get("resets7"), q.get("queried_at"), cfg)
+                            lbl7 = pad_disp(s("col_seven_label", cfg) if wide else "7d", 5 if wide else 2)
+                            pct7_s = f"{rem7:>3.0f}%"
+                            pct7_txt = (s("left_remaining", cfg).format(pct=pct7_s) if wide else pct7_s)
+                            pct7_attr = theme.primary if (is_sel or state_key == "st_current") else theme.text
+                            right2 = [(lbl7 + " ", theme.muted)] + _bar_pair(rem7, bar7_attr) + [
+                                ("  " + pct7_txt, pct7_attr),
+                                ("  " + pad_disp(rst7, 6), theme.muted),
+                            ]
                         else:
-                            right2 = [("", 0)]
-                    if not wide:
-                        right1.append(("  " + age, pair(3)))
-                    draw_acct_line(y, left1, right1)
-                    draw_acct_line(y + 1, left2, right2)
-                    _state_txt = state if q.get("_pending") else f"{state} p{prio}"
-                    if si == sel:
-                        safe(y + 2, 0, left3 + "  " + _state_txt, attr)
-                    else:
-                        safe(y + 2, 0, left3)
-                        safe(y + 2, _disp_width(left3) + 2, _state_txt, sattr)
-                    y += 2  # account occupies three lines (plus loop increment)
+                            right2 = []
 
+                    cv.segs(y, 0, left1, right_pad=max(rpad, w - right_start + 1))
+                    cv.segs(y, right_start, right1, right_pad=rpad)
+                    cv.segs(y + 1, 0, left2, right_pad=max(rpad, w - right_start + 1))
+                    cv.segs(y + 1, right_start, right2, right_pad=rpad)
+                    cv.segs(y + 2, 0, left3, right_pad=rpad)
+                    y += 3
+                    continue
+
+                label_col = pad_disp(row["label"], 16)
+                lbl_attr = theme.sel_pill if is_sel else theme.text
+                if row["kind"] == "bool":
+                    is_on = bool(cfg.get(row["key"]))
+                    val_seg = ("● " + s("on", cfg), theme.ok) if is_on else ("○ " + s("off", cfg), theme.muted)
+                    cv.segs(y, 0, [rail, (label_col, lbl_attr), ("  ", theme.text), val_seg], right_pad=rpad)
                 elif row["kind"] == "enum":
                     v = cfg.get(row["key"])
                     disp = (s("lang_auto", cfg) if v is None else str(v).upper()) \
                         if row["key"] == "language" else str(v)
-                    safe(y, 0, f"{cursor}{pad_disp(row['label'], 14)} {disp}", attr)
+                    cv.segs(y, 0, [rail, (label_col, lbl_attr), ("  ‹ ", theme.muted),
+                                   (disp, theme.primary if is_sel else theme.text), (" ›", theme.muted)], right_pad=rpad)
                 elif row["kind"] == "int":
-                    safe(y, 0, f"{cursor}{pad_disp(row['label'], 14)} {fmt_floor(cfg.get(row['key']), cfg)}", attr)
+                    val_s = fmt_floor(cfg.get(row["key"]), cfg)
+                    v_attr = theme.muted if cfg.get(row["key"]) is None else (theme.primary if is_sel else theme.text)
+                    cv.segs(y, 0, [rail, (label_col, lbl_attr), ("  ‹ ", theme.muted),
+                                   (val_s, v_attr), (" ›", theme.muted)], right_pad=rpad)
                 elif row["kind"] == "text":
                     _tv = cfg.get(row["key"])
                     _disp = ("(" + s("lang_auto", cfg) + ")" if row["key"] == "degrade_check_model"
                              else "—") if _tv is None else repr(_tv)
-                    safe(y, 0, f"{cursor}{pad_disp(row['label'], 14)} {_disp}", attr)
-                elif row["kind"] in ("info", "autostart", "action"):
-                    safe(y, 0, f"{cursor}{pad_disp(row['label'], 14)} {row.get('value','')}", attr)
+                    v_attr = theme.muted if _tv is None else (theme.primary if is_sel else theme.text)
+                    cv.segs(y, 0, [rail, (label_col, lbl_attr), ("  ", theme.text), (_disp, v_attr)], right_pad=rpad)
+                elif row["kind"] == "autostart":
+                    cv.segs(y, 0, [rail, (label_col, lbl_attr), ("  ‹ ", theme.muted),
+                                   (row.get("value", ""), theme.primary if is_sel else theme.text),
+                                   (" ›", theme.muted)], right_pad=rpad)
+                elif row["kind"] == "action":
+                    val = row.get("value", "")
+                    if row.get("key") == "service_toggle":
+                        val_seg = ("● " + val, theme.ok) if sys_state["active"] else ("○ " + val, theme.muted)
+                    elif val:
+                        val_seg = (val, theme.msg_attr(val))
+                    else:
+                        val_seg = ("", theme.muted)
+                    parts = [rail, (label_col, lbl_attr)]
+                    if val_seg[0]:
+                        parts.extend([("  ", theme.text), val_seg])
+                    cv.segs(y, 0, parts, right_pad=rpad)
+                elif row["kind"] == "info":
+                    cv.segs(y, 0, [rail, (label_col, lbl_attr), ("  ", theme.text),
+                                   (row.get("value", ""), theme.muted)], right_pad=rpad)
                 y += 1
-                i += 1
-            clip_bounds[0] = None
-            if total_h > view_h and w > 4:
-                _track_h = max(1, body_limit - body_top)
-                _thumb_len = max(1, int(round(_track_h * view_h / total_h)))
-                _max_off = max(1, total_h - view_h)
-                _thumb_start = body_top + int(round(scroll * (_track_h - _thumb_len) / _max_off))
-                for _ry in range(body_top, body_limit):
-                    _in_thumb = _thumb_start <= _ry < _thumb_start + _thumb_len
-                    safe(_ry, w - 1, "█" if _in_thumb else "│", pair(4) if _in_thumb else pair(3))
-            if not cfg.get("merge_sessions_on_switch"):
-                safe(h - 3, 0, s("tip_merge_off", cfg), pair(3))
+
+            cv.clip_bounds = None
+            cv.scrollbar(body_top, body_limit, scroll, view_h, total_h)
+            if show_tip:
+                safe(h - 3, 0, s("tip_merge_off", cfg), theme.muted)
             if pending_del is not None:
-                safe(h - 2, 0, s("confirm_delete", cfg).format(email=account_email(pending_del['id'], pending_del.get('name',''))), pair(3))
+                safe(h - 2, 0, s("confirm_delete", cfg).format(email=account_email(pending_del['id'], pending_del.get('name', ''))), theme.warn_bold)
             elif pending is not None:
-                safe(h - 2, 0, s("confirm_switch", cfg).format(email=account_email(pending['id'], pending.get('name',''))), pair(3))
+                safe(h - 2, 0, s("confirm_switch", cfg).format(email=account_email(pending['id'], pending.get('name', ''))), theme.warn_bold)
             elif message:
-                safe(h - 2, 0, message)
-            safe(h - 1, 0, s("footer_help", cfg))
+                safe(h - 2, 0, message, theme.msg_attr(message))
+            cv.keybar(h - 1, _context_keys(focused_row, cfg))
             stdscr.refresh()
 
         def save_top(key, value):
@@ -5212,42 +5475,60 @@ def run_tui():
             h, w = stdscr.getmaxyx()
             stdscr.erase()
             cfg_l = load_config()
-            safe(0, 0, s("degrade_panel_title", cfg_l), pair(4))
-            view_h = max(1, h - 2)
             total = len(result_lines)
+            view_h = max(1, h - 3)
             max_scroll = max(0, total - view_h)
             result_scroll = max(0, min(result_scroll, max_scroll))
-            for i, line in enumerate(result_lines[result_scroll:result_scroll + view_h]):
-                safe(1 + i, 0, trunc_disp(line, max(4, w - 2)))
-            if total == 0:
-                safe(1, 0, s("degrade_panel_empty", cfg_l))
             pos = f"{min(total, result_scroll + view_h)}/{total}" if total else "0/0"
-            safe(h - 1, 0, f"{pos} · {s('degrade_panel_hint', cfg_l)}", pair(4))
+            cv.segs(0, 0, [(s("degrade_panel_title", cfg_l), theme.accent_bold),
+                           ("  " + pos, theme.muted)])
+            cv.hline(1, 0)
+            rpad = 2 if total > view_h else 0
+            for i, line in enumerate(result_lines[result_scroll:result_scroll + view_h]):
+                safe(2 + i, 0, line, theme.result_line_attr(line), right_pad=rpad)
+            if total == 0:
+                safe(2, 0, s("degrade_panel_empty", cfg_l), theme.muted)
+            cv.scrollbar(2, h - 1, result_scroll, view_h, total)
+            cv.keybar(h - 1, s("keys_overlay_result", cfg_l))
             stdscr.refresh()
 
         def draw_sessions():
             nonlocal sess_start
             h, w = stdscr.getmaxyx()
             stdscr.erase()
-            safe(0, 0, s("sess_header", cfg), pair(4))
-            safe(1, 0, s("sess_hint", cfg) + ("" if load_config().get("merge_sessions_on_switch")
-                                             else " · " + s("tip_merge_off", cfg)))
-            safe(2, 0, f"{s('sess_updated', cfg):14} {s('sess_account', cfg):34} {s('sess_title', cfg)}")
-            page = max(1, h - 6)
+            cfg_l = load_config()
+            pos = f"{sess_sel + 1}/{len(sess_rows)}" if sess_rows else "0/0"
+            cv.segs(0, 0, [(s("sess_header", cfg_l), theme.accent_bold), ("  " + pos, theme.muted)])
+            cv.hline(1, 0)
+            safe(2, 0, f"  {pad_disp(s('sess_updated', cfg_l), 14)} {pad_disp(s('sess_account', cfg_l), 30)} {s('sess_title', cfg_l)}", theme.muted)
+            show_tip = not cfg_l.get("merge_sessions_on_switch")
+            bottom = h - (2 if show_tip else 1)
+            page = max(1, bottom - 3)
             if sess_sel < sess_start:
                 sess_start = sess_sel
             if sess_sel >= sess_start + page:
                 sess_start = sess_sel - page + 1
+            rpad = 2 if len(sess_rows) > page else 0
             for i, r in enumerate(sess_rows[sess_start:sess_start + page]):
                 try:
                     when = datetime.fromtimestamp(r["updated_ms"] / 1000).strftime("%m-%d %H:%M")
                 except Exception:
                     when = "-"
-                acct = r["account"] if r["account"] is not None else s("sess_merged", cfg)
-                title_w = max(10, w - 14 - 32 - 11)
-                line = f"{when:14} {pad_disp(trunc_disp(acct, 30), 30)} {trunc_disp(r['title'] or '-', title_w)} [{r['id'][:8]}]"
-                safe(3 + i, 0, line, curses.A_REVERSE if (sess_start + i) == sess_sel else 0)
-            safe(h - 1, 0, f"{sess_sel + 1}/{len(sess_rows)}" if sess_rows else "0/0")
+                is_s = (sess_start + i) == sess_sel
+                acct = r["account"] if r["account"] is not None else s("sess_merged", cfg_l)
+                title_w = max(10, w - rpad - 2 - 15 - 31 - 11)
+                rail = ("▌ ", theme.sel_rail) if is_s else ("  ", theme.text)
+                cv.segs(3 + i, 0, [
+                    rail,
+                    (pad_disp(when, 14) + " ", theme.muted),
+                    (pad_disp(trunc_disp(acct, 30), 30) + " ", theme.accent if r["account"] is not None else theme.muted),
+                    (trunc_disp(r["title"] or "-", title_w), theme.sel_pill if is_s else theme.text),
+                    (f" [{r['id'][:8]}]", theme.muted),
+                ], right_pad=rpad)
+            cv.scrollbar(3, bottom, sess_start, page, len(sess_rows))
+            if show_tip:
+                safe(h - 2, 0, s("tip_merge_off", cfg_l), theme.muted)
+            cv.keybar(h - 1, s("keys_overlay_sess", cfg_l))
             stdscr.refresh()
 
         def edit_text_line(y, label, initial, secret=False):
@@ -5437,7 +5718,7 @@ def run_tui():
                 if ch == -1:
                     continue
                 _hh, _ww = stdscr.getmaxyx()
-                _maxs = max(0, len(result_lines) - max(1, _hh - 2))
+                _maxs = max(0, len(result_lines) - max(1, _hh - 3))
                 if ch in (27, ord("q"), ord("v")):
                     result_overlay = False
                     continue
@@ -5686,7 +5967,7 @@ def run_tui():
                 elif ch in (curses.KEY_RIGHT, ord("l")):
                     save_account_cfg(q["id"], {"priority": acfg.get("priority", 0) + 1})
             elif row["kind"] == "bool":
-                if ch in (32, curses.KEY_ENTER, 10, 13):
+                if ch in (32, curses.KEY_ENTER, 10, 13, curses.KEY_LEFT, ord("h"), curses.KEY_RIGHT, ord("l")):
                     new_val = not cfg.get(row["key"])
                     save_top(row["key"], new_val)
                     if row["key"] == "merge_sessions_on_switch" and new_val:
