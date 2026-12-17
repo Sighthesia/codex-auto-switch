@@ -130,6 +130,7 @@ def log(msg):
 
 def _notify_windows(title, body):
     # Best-effort toast via PowerShell (Windows.UI.Notifications), no deps.
+    from xml.sax.saxutils import escape as _xml_escape
     ps = (
         "$t=[Windows.UI.Notifications.ToastNotificationManager,Windows.UI.Notifications,ContentType=WindowsRuntime];"
         "$x=[Windows.Data.Xml.Dom.XmlDocument,Windows.Data.Xml.Dom.XmlDocument,ContentType=WindowsRuntime];"
@@ -143,7 +144,11 @@ def _notify_windows(title, body):
     )
     import base64
     enc = base64.b64encode(ps.encode("utf-16le")).decode()
-    env = dict(os.environ, CAW_NOTIFY_TITLE=str(title), CAW_NOTIFY_BODY=str(body))
+    # Escape XML so '<' / '&' in account names or error text never make
+    # XmlDocument.LoadXml throw and silently drop the toast.
+    env = dict(os.environ,
+               CAW_NOTIFY_TITLE=_xml_escape(str(title)),
+               CAW_NOTIFY_BODY=_xml_escape(str(body)))
     try:
         r = subprocess.run(["powershell", "-NoProfile", "-EncodedCommand", enc],
                            timeout=15, capture_output=True, text=True, env=env)
@@ -155,19 +160,63 @@ def _notify_windows(title, body):
         return False
     return True
 
-def notify(title, body, urgency="critical"):
+NOTIFY_MODES = ("all", "important", "off")
+NOTIFY_LINE_CHARS = 45
+
+def _notify_mode(cfg=None):
+    """Effective notify mode: backward-compatible bool + all/important/off."""
+    v = (cfg if cfg is not None else CFG).get("notify", True)
+    if isinstance(v, bool):
+        return "all" if v else "off"
+    if isinstance(v, str):
+        lv = v.strip().lower()
+        if lv in NOTIFY_MODES:
+            return lv
+        if lv == "true":
+            return "all"
+        if lv == "false":
+            return "off"
+    return "all"
+
+def _notify_allowed(cfg, urgency="normal"):
+    mode = _notify_mode(cfg)
+    if mode == "off":
+        return False
+    if mode == "important":
+        return urgency == "critical"
+    return True
+
+def _notify_compact_body(body):
+    """Normalize notification body to at most 2 lines of <=45 display cols."""
+    lines = []
+    for ln in str(body or "").splitlines():
+        ln = ln.strip()
+        if not ln:
+            continue
+        lines.append(trunc_disp(ln, NOTIFY_LINE_CHARS))
+        if len(lines) >= 2:
+            break
+    return "\n".join(lines)
+
+def notify(title, body, urgency="normal", category=None, cfg=None):
     """Deliver a desktop notification; True only when actually handed to
     the OS (callers use this to avoid starting throttle clocks on a
     notification that never arrived). Failures are logged, not swallowed."""
-    if not CFG.get("notify", True):
+    if not _notify_allowed(cfg if cfg is not None else CFG, urgency):
         return False
     if DRY_RUN:
         return False
+    body = _notify_compact_body(body)
     try:
         exe = shutil.which("notify-send")
         if exe:
-            r = subprocess.run([exe, "-u", urgency, "-a", "codex-auto-switch", title, body],
-                               timeout=10, capture_output=True, text=True)
+            cmd = [exe, "-u", urgency, "-a", "codex-auto-switch"]
+            if category:
+                cmd += ["-h", f"string:x-canonical-private-synchronous:codex-auto-switch-{category}"]
+            if urgency in ("low", "normal"):
+                cmd += ["-t", "5000"]
+            cmd += [title, body]
+            r = subprocess.run(cmd, timeout=10, capture_output=True, text=True)
             if r.returncode != 0:
                 log(f"WARN notify-send rc={r.returncode} err={(r.stderr or '').strip()[:200]}")
                 return False
@@ -190,13 +239,14 @@ def notify(title, body, urgency="critical"):
     return False
 
 def _notify_exhausted(st, body, key="last_quota_warn", throttle_sec=6 * 3600,
-                      title="Codex 额度耗尽，无法自动继续"):
+                      title="Codex 额度耗尽，无法自动继续", urgency="critical",
+                      category="quota"):
     """Merged 'quota exhausted, cannot auto-continue' notice (#3 of 6).
     Throttled via st[key]; the clock advances only on actual delivery."""
     now = time.time()
     if st is not None and now - st.get(key, 0) <= throttle_sec:
         return False
-    if notify(title, body, "critical"):
+    if notify(title, body, urgency, category=category):
         if st is not None:
             st[key] = now
         return True
@@ -215,7 +265,7 @@ def _notify_resume_failed(st, body):
     if st is not None and now - st.get("last_resume_fail_warn", 0) <= 120:
         log(f"resume-failure notice throttled: {body[:60]}")
         return False
-    if notify("Codex 续跑未能完成", body, "normal"):
+    if notify("Codex 续跑未能完成", body, "normal", category="resume"):
         if st is not None:
             st["last_resume_fail_warn"] = now
         return True
@@ -285,6 +335,8 @@ def save_raw_config(raw):
 def _valid_value(key, value):
     if key == "language":
         return value is None or value in ("zh", "en")
+    if key == "notify":
+        return isinstance(value, bool) or (isinstance(value, str) and value in NOTIFY_MODES)
     if key in ("min_five_hour_remaining", "min_weekly_remaining") and value is None:
         return True  # explicitly off
     if key in BOOL_KEYS:
@@ -346,6 +398,7 @@ _STR = {
         "status_title": "CC Switch 官方账号额度",
         "policy_summary": "策略: selection={selection} 门槛 5h剩≥{f5} 周剩≥{f7} 自动切换={sw} 续跑提示词={prompt}",
         "col_account": "账号", "col_reset5": "5h 重置", "col_reset7": "7d 重置", "col_status": "状态",
+        "col_five_rem": "5h 剩余", "col_seven_rem": "7d 剩余",
         "col_five_used": "5h用量", "col_seven_used": "7d用量", "col_updated": "上次更新",
         "st_usable": "可用", "st_pinned": "可用·置顶", "st_current": "当前·可用",
         "st_disabled": "已停用", "st_full": "额度不足",
@@ -353,7 +406,7 @@ _STR = {
         "st_unavail_expired": "登录失效", "st_unavail_nodata": "无数据",
         "reason_five_full": "5h已满", "reason_seven_full": "周已满", "reason_both_full": "5h·周已满",
         "reason_five_floor": "5h低于门槛", "reason_seven_floor": "周低于门槛", "reason_both_floor": "5h·周低于门槛",
-        "best_line": "最佳可切换: {email} (5h {five:.0f}%, 7d {seven:.0f}%)",
+        "best_line": "最佳可切换: {email} (5h 剩 {five:.0f}%, 周 剩 {seven:.0f}%)",
         "best_none": "最佳可切换: 无（所有官方账号额度已满、低于门槛、停用或不可用）",
         "watch_footer": "每 30 秒刷新 · Ctrl-C 退出",
         "on": "开", "off": "关",
@@ -431,8 +484,8 @@ _STR = {
         "svc_failed": "服务启停失败: {err}",
         "autostart_applied": "自启动方案已应用: {scheme}",
         "notify_switch_title": "Codex 已切换账号",
-        "notify_switch_body": "已切换到 {email}（5h {five} · 周 {seven}）{sessions}",
-        "notify_switch_sessions": "\n续跑会话：{sessions}",
+        "notify_switch_body": "已切换到 {email}\n5h 剩 {five} · 周 剩 {seven}{sessions}",
+        "notify_switch_sessions": " · 续跑 {n} 会话",
         "sess_header": "Codex 会话（全部账号）", "sess_updated": "更新",
         "sess_account": "账号", "sess_title": "标题", "sess_merged": "无主/已合并",
         "sess_hint": "↑↓ 选择 · Enter 在此终端续聊 · Esc 返回",
@@ -482,6 +535,7 @@ _STR = {
         "status_title": "CC Switch official accounts quota",
         "policy_summary": "Policy: selection={selection} floors 5h>={f5} weekly>={f7} auto-switch={sw} resume prompt={prompt}",
         "col_account": "Account", "col_reset5": "5h reset", "col_reset7": "7d reset", "col_status": "Status",
+        "col_five_rem": "5h left", "col_seven_rem": "7d left",
         "col_five_used": "5h used", "col_seven_used": "7d used", "col_updated": "Updated",
         "st_usable": "Available", "st_pinned": "Available·pinned", "st_current": "Current·available",
         "st_disabled": "Disabled", "st_full": "Below quota",
@@ -489,7 +543,7 @@ _STR = {
         "st_unavail_expired": "Login expired", "st_unavail_nodata": "No data",
         "reason_five_full": "5h full", "reason_seven_full": "Weekly full", "reason_both_full": "Both full",
         "reason_five_floor": "5h<floor", "reason_seven_floor": "Weekly<floor", "reason_both_floor": "Both<floor",
-        "best_line": "Best candidate: {email} (5h {five:.0f}%, 7d {seven:.0f}%)",
+        "best_line": "Best candidate: {email} (5h left {five:.0f}%, 7d left {seven:.0f}%)",
         "best_none": "Best candidate: none (all official accounts full, below floor, disabled, or unavailable)",
         "watch_footer": "Refreshes every 30s · Ctrl-C to exit",
         "on": "On", "off": "Off",
@@ -567,8 +621,8 @@ _STR = {
         "svc_failed": "Service toggle failed: {err}",
         "autostart_applied": "Autostart applied: {scheme}",
         "notify_switch_title": "Codex account switched",
-        "notify_switch_body": "Switched to {email} (5h {five} · weekly {seven}){sessions}",
-        "notify_switch_sessions": "\nResuming: {sessions}",
+        "notify_switch_body": "Switched to {email}\n5h left {five} · 7d left {seven}{sessions}",
+        "notify_switch_sessions": " · resuming {n}",
         "sess_header": "Codex sessions (all accounts)", "sess_updated": "Updated",
         "sess_account": "Account", "sess_title": "Title", "sess_merged": "merged",
         "sess_hint": "↑↓ select · Enter resume here · Esc back",
@@ -1501,14 +1555,14 @@ def _add_resume_watch(st, kind, pane, sid, email, seen_busy=False,
 
 def _notify_resume_done(w, headless=False):
     sid = w.get("sid") or ""
-    label = _session_label(sid) if sid else (w.get("pane") or "?")
+    label = _session_label(sid, max_title=14) if sid else (w.get("pane") or "?")
     elapsed = _fmt_duration(w.get("started", time.time()))
     email = w.get("email") or ""
     prefix = f"{email} · " if email else ""
     if headless:
-        notify("Codex 无头续跑完成",
-               f"{prefix}会话 {label} 已完成续跑（耗时 {elapsed}）；运行 codex resume {sid} 查看。",
-               "normal")
+        line1 = f"无头续跑完成：{prefix}{label}（{elapsed}）"
+        line2 = f"运行 codex resume {sid[:8]} 查看" if sid else "会话已完成，可查看日志"
+        notify("Codex 无头续跑完成", f"{line1}\n{line2}", "low", category="resume")
     # Pane (herdr) completion is visible in the pane itself: no popup.
 
 def check_resume_watch(st, cfg):
@@ -1534,7 +1588,7 @@ def check_resume_watch(st, cfg):
             changed = True
         elif now - p.get("ts", now) >= 90:
             _notify_resume_failed(st,
-                                  f"会话 {_session_label(psid)} 续跑时再次触发限额（{p.get('code', '')}），工具未能自动恢复，请检查 pane {p.get('pane', '?')} 后手动继续。")
+                                  f"会话 {_session_label(psid, 14)} 续跑再次触发限额\n未能自动恢复，请检查 pane {p.get('pane', '?')}")
             del pending[pkey]
             changed = True
     if pending:
@@ -1569,7 +1623,7 @@ def check_resume_watch(st, cfg):
                 log(f"resume limit re-hit pending pane={pane} session={(w.get('sid') or '')[:8]} code={code}")
             elif code:
                 _notify_resume_failed(st,
-                                      f"会话 {_session_label(w.get('sid'))} 续跑以错误结束（{code}），请检查 pane {pane} 后手动继续。")
+                                      f"会话 {_session_label(w.get('sid'), 14)} 续跑以错误结束（{code}）\n请检查 pane {pane} 后手动继续")
             else:
                 _notify_resume_done(w)
             del watch[key]
@@ -1620,13 +1674,13 @@ def check_resume_watch(st, cfg):
             elif now - w.get("silence_since", now) >= 300:
                 log(f"WARN resume not started pane={pane} status={status} after resend")
                 _notify_resume_failed(st,
-                                      f"会话 {_session_label(w.get('sid'))} 未检测到续跑开始（重发后仍无活动），请检查 pane {pane} 后手动继续。")
+                                      f"会话 {_session_label(w.get('sid'), 14)} 续跑未开始（重发无活动）\n请检查 pane {pane} 后手动继续")
                 del watch[key]
                 changed = True
         elif now - started > 4 * 3600:
             notify("Codex 续跑长时间无进展",
-                   f"会话 {_session_label(w.get('sid'))} 已运行超过 4 小时仍未完成，请检查 pane {pane}。",
-                   "normal")
+                   f"会话 {_session_label(w.get('sid'), 14)} 已运行超过 4 小时\n请检查 pane {pane}",
+                   "low", category="resume")
             del watch[key]
             changed = True
     if changed:
@@ -1647,8 +1701,8 @@ def cleanup_exec_running(st):
         log(f"exec resume finished session={sid[:8]} pid={pid} log={info.get('log', '')} dt={time.time()-started:.0f}s")
         if alive:
             notify("Codex 续跑长时间无进展",
-                   f"会话 {_session_label(sid)} 已运行超过 6 小时，已停止跟踪；日志 {info.get('log', '')}",
-                   "normal")
+                   f"会话 {_session_label(sid, 14)} 运行超过 6 小时\n已停止跟踪，日志 {info.get('log', '')}",
+                   "low", category="resume")
         else:
             # A turn that ended on a usage limit again is not a completed
             # resume: suppress the done notice and let the main detection
@@ -2217,22 +2271,23 @@ def cmd_sessions(args):
 
 # ---------------- Actions ----------------
 
-def notify_switch(candidate, cfg, sessions=None):
-    """Desktop notification showing the account switched to (quota + resumed sessions)."""
-    if not cfg or not cfg.get("notify", True):
+def notify_switch(candidate, cfg, sessions=None, urgency="normal"):
+    """Desktop notification showing the account switched to (remaining% + resumed sessions)."""
+    if not cfg or not _notify_allowed(cfg, urgency):
         return
     email = account_email(candidate["id"], candidate.get("name", ""))
     def pct(v):
-        return f"{v:.0f}%" if isinstance(v, (int, float)) else "-"
-    sess_txt = ""
-    labels = _format_session_list(sessions or [])
-    if labels:
-        sess_txt = s("notify_switch_sessions", cfg).format(sessions=labels)
+        if not isinstance(v, (int, float)) or isinstance(v, bool):
+            return "-"
+        rem = max(0.0, min(100.0, 100.0 - float(v)))
+        return f"{rem:.0f}%"
+    sess_n = len({sid for sid in (sessions or []) if sid})
+    sess_txt = s("notify_switch_sessions", cfg).format(n=sess_n) if sess_n else ""
     notify(s("notify_switch_title", cfg),
            s("notify_switch_body", cfg).format(
-               email=email, five=pct(candidate.get("five")),
+               email=trunc_disp(email, 32), five=pct(candidate.get("five")),
                seven=pct(candidate.get("seven")), sessions=sess_txt),
-           "normal")
+           urgency, category="switch", cfg=cfg)
 
 def render_prompt(template, candidate, previous_email, pane):
     text = template or ""
@@ -2472,7 +2527,7 @@ def process_exec_pending(st, cfg):
                 # the regular waiting flow covers pane sessions.
                 log(f"ERROR exec resume dropped (account limit) session={sid[:8]} log={e.get('log', '')}")
                 _notify_resume_failed(st,
-                                      f"会话 {_session_label(sid)} 续跑时账号额度已满，未能自动续跑；工具将持续检测，长时间未恢复请手动运行 codex resume {sid}。")
+                                      f"会话 {_session_label(sid, 14)} 续跑时账号额度已满\n将持续检测，久未恢复请手动 codex resume {sid[:8]}")
                 del pending[sid]
                 changed = True
                 continue
@@ -2485,8 +2540,7 @@ def process_exec_pending(st, cfg):
                 log(f"ERROR exec resume dropped (non-retryable) session={sid[:8]} fatal={fatal[:40]} log={e.get('log', '')}")
                 if "sub-agent" not in fatal:
                     _notify_resume_failed(st,
-                                          f"会话 {_session_label(sid)} 无头续跑失败（谱系偏移损坏，重试无效），"
-                                          f"请手动运行 codex resume {sid} 检查。")
+                                          f"会话 {_session_label(sid, 14)} 无头续跑失败（谱系偏移）\n请手动运行 codex resume {sid[:8]} 检查")
                 # Sub-agent drops stay silent: the parent session's own
                 # resume (or completion) covers them; alerting per
                 # sub-agent only cried wolf while parents finished fine.
@@ -2496,7 +2550,7 @@ def process_exec_pending(st, cfg):
             if e.get("attempts", 0) >= 12 or time.time() - (e.get("first_try") or time.time()) > 600:
                 log(f"ERROR exec resume gave up session={sid[:8]} attempts={e.get('attempts')} log={e.get('log', '')}")
                 _notify_resume_failed(st,
-                                      f"会话 {_session_label(sid)} 自动续跑多次失败，请手动运行 codex resume {sid}。")
+                                      f"会话 {_session_label(sid, 14)} 自动续跑多次失败\n请手动运行 codex resume {sid[:8]}")
                 del pending[sid]
             else:
                 e["pid"] = None
@@ -2518,7 +2572,7 @@ def process_exec_pending(st, cfg):
             if e.get("attempts", 0) >= 12 or (e.get("first_try") and time.time() - e["first_try"] > 600):
                 log(f"ERROR exec resume gave up before spawn session={sid[:8]} attempts={e.get('attempts')} log={e.get('log', '')}")
                 _notify_resume_failed(st,
-                                      f"会话 {_session_label(sid)} 自动续跑多次失败，请手动运行 codex resume {sid}。")
+                                      f"会话 {_session_label(sid, 14)} 自动续跑多次失败\n请手动运行 codex resume {sid[:8]}")
                 del pending[sid]
                 changed = True
                 continue
@@ -2544,7 +2598,7 @@ def exec_resume_session(sid, candidate, previous_email, st, cfg):
     if not info:
         log(f"WARN exec resume: unknown session {sid[:8]}")
         _notify_resume_failed(st,
-                              f"会话 {_session_label(sid)} 未找到对应的 thread 记录，无法自动续跑；请检查后手动运行 codex resume {sid}。")
+                              f"会话 {_session_label(sid, 14)} 未找到 thread 记录\n无法自动续跑，请手动 codex resume {sid[:8]}")
         return False
     rollout, cwd = info
     _last = _last_completion_code(rollout)
@@ -2558,7 +2612,7 @@ def exec_resume_session(sid, candidate, previous_email, st, cfg):
     if not prompt:
         log(f"SKIP exec resume session={sid[:8]} (empty continue_prompt)")
         _notify_resume_failed(st,
-                              f"会话 {_session_label(sid)} 因 continue_prompt 为空被跳过续跑；请配置提示词后手动运行 codex resume {sid}。")
+                              f"会话 {_session_label(sid, 14)} 因提示词为空跳过续跑\n请配置 continue_prompt 后手动继续")
         return False
     if DRY_RUN:
         log(f"DRY-RUN would terminate holder + queue exec-resume session={sid[:8]} cwd={cwd}")
@@ -2623,7 +2677,7 @@ def _resume_herdr_panes(pane_ids, candidate, previous_email, cfg, st=None, pane_
         if status not in ("idle", "done", None):
             log(f"SKIP continue pane={pane} status={status}")
             _notify_resume_failed(st,
-                                  f"会话 {_session_label((pane_sessions or {}).get(pane, ''))} 在等待后 pane 仍非空闲（status={status}），续跑提示未发送；工具将继续检测重试，长时间无进展请检查 pane {pane} 后手动继续。")
+                                  f"会话 {_session_label((pane_sessions or {}).get(pane, ''), 14)} 等待后 pane 仍非空闲\n提示未发送，将重试；请检查 pane {pane}")
             continue
         text = render_prompt(str(prompt_template), candidate, previous_email, pane)
         sid_for_watch = (pane_sessions or {}).get(pane, "")
@@ -2652,7 +2706,7 @@ def _resume_herdr_panes(pane_ids, candidate, previous_email, cfg, st=None, pane_
             if r.returncode != 0:
                 log(f"WARN continue pane={pane} rc={r.returncode}")
                 _notify_resume_failed(st,
-                                      f"会话 {_session_label(sid_for_watch)} 续跑提示发送失败（rc={r.returncode}），请检查 pane {pane} 后手动继续。")
+                                      f"会话 {_session_label(sid_for_watch, 14)} 续跑提示发送失败 rc={r.returncode}\n请检查 pane {pane} 后手动继续")
                 continue
             def _rollout_grew():
                 if not rollout_path_watch:
@@ -2694,7 +2748,7 @@ def _resume_herdr_panes(pane_ids, candidate, previous_email, cfg, st=None, pane_
         except Exception as e:
             log(f"WARN continue pane={pane}: {e}")
             _notify_resume_failed(st,
-                                  f"会话 {_session_label((pane_sessions or {}).get(pane, ''))} 续跑提示发送异常（{e}），请检查 pane {pane} 后手动继续。")
+                                  f"会话 {_session_label((pane_sessions or {}).get(pane, ''), 14)} 续跑提示发送异常\n请检查 pane {pane} 后手动继续")
 
 def handle_resume_only(st, affected, cfg):
     """Current account is healthy because a switch just happened, but
@@ -2716,9 +2770,9 @@ def handle_resume_only(st, affected, cfg):
         return True
     if not str(cfg.get("continue_prompt", "continue")).strip():
         log("SKIP resume-only (empty continue_prompt)")
-        labels = "、".join(_session_label(s) for s in sorted(set(affected.values()) if affected else ()))
+        labels = "、".join(_session_label(s, max_title=10) for s in sorted(set(affected.values())) if affected) if affected else ""
         _notify_resume_failed(st,
-                              f"会话 {labels or '?'} 因 continue_prompt 为空被跳过续跑；请配置提示词或手动继续。")
+                              f"会话 {labels or '?'} 因提示词为空跳过续跑\n请配置 continue_prompt 或手动继续")
         return False
     pane_sessions = {pane: sid for pane, sid in affected.items() if not pane.startswith("sess:")}
     _resume_herdr_panes(pane_ids, candidate, "", cfg, st=st, pane_sessions=pane_sessions)
@@ -2740,7 +2794,8 @@ def _notify_switch_guard(st):
     now = time.time()
     if now - st.get("last_switch_guard_warn", 0) > 3600:
         if notify("Codex 切号未能完成",
-                  "一小时内切号次数过多，已暂停自动切换，后续将自动重试；如持续失败请人工检查。"):
+                  "一小时内切号次数过多，已暂停自动切换\n请检查额度与日志，稍后会自动重试",
+                  "critical", category="switch"):
             st["last_switch_guard_warn"] = now
 
 def switch_and_resume(candidate, pane_ids, st, cfg, previous_email="", exec_sessions=(),
@@ -2772,8 +2827,11 @@ def switch_and_resume(candidate, pane_ids, st, cfg, previous_email="", exec_sess
         else:
             log(f"ERROR switch failed ({switch_detail})")
         if now - st.get("last_switch_fail_warn", 0) > 3600:
+            _fail_email = trunc_disp(account_email(candidate['id'], candidate.get('name', '')), 22)
+            _fail_detail = trunc_disp(switch_detail, 20)
             if notify("Codex 切号未能完成",
-                      f"切换到 {account_email(candidate['id'], candidate.get('name', ''))} 失败（{switch_detail}），会话尚未恢复；请人工检查后重试。"):
+                      f"切换到 {_fail_email} 失败（{_fail_detail}）\n会话尚未恢复，请手动检查后重试",
+                      "critical", category="switch"):
                 st["last_switch_fail_warn"] = now
         return False
     recent.append(now)
@@ -2798,7 +2856,7 @@ def switch_and_resume(candidate, pane_ids, st, cfg, previous_email="", exec_sess
     if cfg.get("restart_daemon", True):
         if not restart_daemon_verified() and (herdr_panes or exec_sids):
             _notify_resume_failed(st,
-                                  f"已切换到 {account_email(candidate['id'], candidate.get('name', ''))}，但 Codex daemon 重启未能确认恢复，续跑可能延迟；请检查 daemon 与会话界面，长时间无进展请手动继续。")
+                                  f"已切换到 {trunc_disp(account_email(candidate['id'], candidate.get('name', '')), 22)}，daemon 重启未确认\n续跑可能延迟，长时无进展请手动继续")
     else:
         log("SKIP daemon restart (restart_daemon=false)")
     run_merge_after_switch(cfg)
@@ -2831,7 +2889,7 @@ def handle_exhausted(st, affected, cfg):
     if not cfg.get("auto_switch", True):
         log(f"auto_switch=false: exhausted panes={pane_ids}; not switching (prev={previous_email})")
         _notify_exhausted(st,
-                          "当前账号额度已用完，但你已关闭自动切号，工具不会自动切换。请自己切换到其他账号，再回到会话里继续。",
+                          "当前账号额度已用完，但自动切号已关闭\n请手动切换到其他账号后继续会话",
                           key="last_exhausted_warn", throttle_sec=3600)
         return False
     # Guard pre-check: if the anti-flap guard would trip anyway, skip the
@@ -2865,8 +2923,8 @@ def handle_exhausted(st, affected, cfg):
     if (not st.get("waiting") and not _cache_fresh
             and time.time() - st.get("last_switch_progress_warn", 0) > 300):
         if notify("Codex 额度耗尽，正在切号续跑",
-                  f"已检测到当前账号额度耗尽，正在为 {len(affected or {})} 个会话查找可用账号（约需30秒）。选定后会通知切到的账号；没有可用账号也会说明最早恢复时间，请稍候。",
-                  "normal"):
+                  f"正在为 {len(affected or {})} 个会话查找可用账号（约 30 秒）\n选定后通知结果，无可用会说明最早恢复",
+                  "normal", category="switch"):
             st["last_switch_progress_warn"] = time.time()
     try:
         results, cands = scan_candidates(cfg, fresh=False)
@@ -2923,16 +2981,15 @@ def handle_exhausted(st, affected, cfg):
         usage = _usage_brief(earliest_q) if earliest_q else ""
         log(f"WAITING no usable account; earliest_reset={when} account={who}; panes={pane_ids}")
         if earliest_q:
-            body = (f"所有账号的额度都用完了，没有可切换的账号。最早恢复的是 {who}，时间 {when}"
+            body = (f"所有账号额度已用完，最早恢复 {trunc_disp(who, 18)} {when}"
                     + (f"（{usage}）" if usage else "")
-                    + "。额度一恢复，工具会自动切号并续跑等待中的会话，不用你处理。")
+                    + "\n恢复后会自动切号并续跑，无需处理")
         else:
-            body = ("暂时找不到可用的账号（额度查询失败或没有候选账号），工具会持续重试查找。"
-                    "额度一恢复就会自动切号并续跑等待中的会话，不用你处理。")
+            body = "暂时找不到可用账号（查询失败或无候选）\n将持续重试，恢复后自动切号并续跑"
         # Fire once per waiting episode by construction (the waiting gate
         # above); never let the 1h exhausted throttle swallow a fresh
         # episode's only notice.
-        if notify("Codex 额度耗尽，无法自动继续", body, "critical"):
+        if notify("Codex 额度耗尽，无法自动继续", body, "critical", category="quota"):
             st["last_exhausted_warn"] = time.time()
             save_state(st)
     else:
@@ -3248,7 +3305,15 @@ def short_reset(iso, cfg=None, date_only=False, rel_sec=None):
 def print_status(cfg, json_only=False, force=False):
     results, cands, from_cache = scan_candidates_cached(cfg, force=force)
     if json_only:
-        print(json.dumps({"config": cfg, "results": results, "from_cache": from_cache,
+        out_results = []
+        for q in results:
+            qq = dict(q)
+            for src_key, dst_key in (("five", "five_remaining"), ("seven", "seven_remaining")):
+                v = qq.get(src_key)
+                qq[dst_key] = (max(0.0, 100.0 - float(v))
+                               if isinstance(v, (int, float)) and not isinstance(v, bool) else None)
+            out_results.append(qq)
+        print(json.dumps({"config": cfg, "results": out_results, "from_cache": from_cache,
                           "snapshot_saved_at": _SNAP_META.get("saved_at", 0),
                           "snapshot_queried_at_max": _SNAP_META.get("queried_at_max", 0),
                           "snapshot_valid_until": _SNAP_META.get("valid_until", 0),
@@ -3266,15 +3331,31 @@ def print_status(cfg, json_only=False, force=False):
         _fmt_ts = lambda ts: time.strftime("%m-%d %H:%M:%S", time.localtime(ts)) if ts else "--:--:--"
         print(s("snap_info", cfg).format(queried=_fmt_ts(_SNAP_META.get("queried_at_max")),
                                           valid=_fmt_ts(_SNAP_META.get("valid_until"))))
-    print(f"{'':3} {s('col_account',cfg):38} {'5h':14} {s('col_reset5',cfg):18} {'7d':14} {s('col_reset7',cfg):18} {s('col_status',cfg)}")
+    W_ACCT, W_BAR, W_RST = 38, 15, 20
+    print(" ".join([
+        pad_disp("", 3),
+        pad_disp(s("col_account", cfg), W_ACCT),
+        pad_disp(s("col_five_rem", cfg), W_BAR),
+        pad_disp(s("col_reset5", cfg), W_RST),
+        pad_disp(s("col_seven_rem", cfg), W_BAR),
+        pad_disp(s("col_reset7", cfg), W_RST),
+        s("col_status", cfg),
+    ]))
+    def _rem_pct(used):
+        if not isinstance(used, (int, float)) or isinstance(used, bool):
+            return None
+        return max(0.0, 100.0 - float(used))
     for q in results:
         mark = "✕" if not q.get("ok") else ("▶" if q.get("current") else " ")
         email = q.get("email") or account_email(q["id"], q.get("name", ""))
+        email_col = pad_disp(trunc_disp(email, W_ACCT), W_ACCT)
         acfg = account_cfg_for(q, cfg)
         disabled = not acfg.get("enabled", True)
         if q.get("ok"):
-            five = f"{bar(q['five'])} {q['five']:.0f}%"
-            seven = f"{bar(q['seven'])} {q['seven']:.0f}%" if q.get("seven") is not None else "-"
+            five_rem = _rem_pct(q.get("five"))
+            seven_rem = _rem_pct(q.get("seven"))
+            five = f"{bar(five_rem)} {five_rem:.0f}%" if five_rem is not None else "-"
+            seven = f"{bar(seven_rem)} {seven_rem:.0f}%" if seven_rem is not None else "-"
             if q.get("snap_state"):
                 state = s(q["snap_state"], cfg)
             elif disabled:
@@ -3287,15 +3368,35 @@ def print_status(cfg, json_only=False, force=False):
                     state = s("st_pinned", cfg)
             else:
                 state = _ineligible_reason(q, cfg)
-            print(f"{mark:3} {email:38} {five:14} {fmt_reset(q.get('resets5'), rel_sec=_q_rel_sec(q, 'resets5_rel_sec', 'resets5')):18} "
-                  f"{seven:14} {fmt_reset(q.get('resets7'), rel_sec=_q_rel_sec(q, 'resets7_rel_sec', 'resets7')):18} {state}")
+            r5 = fmt_reset(q.get('resets5'), rel_sec=_q_rel_sec(q, 'resets5_rel_sec', 'resets5'))
+            r7 = fmt_reset(q.get('resets7'), rel_sec=_q_rel_sec(q, 'resets7_rel_sec', 'resets7'))
+            print(" ".join([
+                pad_disp(mark, 3),
+                email_col,
+                pad_disp(trunc_disp(five, W_BAR), W_BAR),
+                pad_disp(trunc_disp(r5, W_RST), W_RST),
+                pad_disp(trunc_disp(seven, W_BAR), W_BAR),
+                pad_disp(trunc_disp(r7, W_RST), W_RST),
+                state,
+            ]))
         else:
             state = s(q["snap_state"], cfg) if q.get("snap_state") else _unavail_label(q, cfg)
-            print(f"{mark:3} {email:38} {'-':14} {'':18} {'-':14} {'':18} {state}")
+            print(" ".join([
+                pad_disp(mark, 3),
+                email_col,
+                pad_disp("-", W_BAR),
+                pad_disp("", W_RST),
+                pad_disp("-", W_BAR),
+                pad_disp("", W_RST),
+                state,
+            ]))
     if cands:
+        c0 = cands[0]
+        f_rem = _rem_pct(c0.get("five")) or 0.0
+        s_rem = _rem_pct(c0.get("seven")) or 0.0
         print(s("best_line", cfg).format(
-            email=cands[0].get('email') or account_email(cands[0]['id'], cands[0].get('name','')),
-            five=cands[0]['five'], seven=cands[0]['seven'] if cands[0].get('seven') is not None else 0))
+            email=c0.get('email') or account_email(c0['id'], c0.get('name', '')),
+            five=f_rem, seven=s_rem))
     else:
         print(s("best_none", cfg))
     if not cfg.get("merge_sessions_on_switch"):
@@ -4174,10 +4275,12 @@ def _auto_degrade_check(cfg, trigger="after-switch"):
         f"account=…{ev['account_suffix']} evidence={path} reasons={ev['reasons']}")
     if v in ("degraded", "suspicious"):
         who = ev.get("account_email") or f"账号尾{ev['account_suffix']}"
-        notify(f"Codex 切号后降智检测：{'判降智' if v == 'degraded' else '可疑'}",
-               f"{who} 单模型 {ev.get('auto_model')} 检测{'判降智' if v == 'degraded' else '可疑'}："
-               + "；".join(ev["reasons"][:3]),
-               "critical" if v == "degraded" else "normal")
+        verdict_txt = "判降智" if v == "degraded" else "可疑"
+        reasons = "；".join(ev["reasons"][:2])
+        body = (f"{trunc_disp(who, 20)} 模型 {ev.get('auto_model')} {verdict_txt}\n"
+                + (f"原因：{reasons}" if reasons else "请查看检测结果详情"))
+        notify(f"Codex 切号后降智检测：{verdict_txt}", body,
+               "critical" if v == "degraded" else "normal", category="degrade")
     return ev
 
 
@@ -4237,7 +4340,11 @@ def cmd_config(args):
         return 0
     if args[0] == "set" and len(args) >= 3:
         key, raw_val = args[1], " ".join(args[2:])
-        value = parse_config_value(raw_val)
+        if key == "notify":
+            lv = raw_val.strip().lower()
+            value = True if lv == "true" else (False if lv == "false" else lv)
+        else:
+            value = parse_config_value(raw_val)
         if key not in DEFAULT_CONFIG:
             print(f"未知配置键: {key}（可选: {', '.join(sorted(DEFAULT_CONFIG))}）", file=sys.stderr)
             return 2
@@ -6688,8 +6795,9 @@ def cycle(st, cfg, from_start=False):
                 cooldowns.pop(pane, None)
             save_state(st)
             _notify_exhausted(st,
-                              f"有会话因额度不足中断了，但暂时查不到当前账号的额度（{err}），还不能确认要不要切号。工具会继续重试查询，不用你现在处理。",
-                              key="last_quota_query_warn", throttle_sec=3600)
+                              f"有会话因额度不足中断，但查不到当前账号额度\n（{trunc_disp(err, 30)}）将继续重试",
+                              key="last_quota_query_warn", throttle_sec=3600,
+                              title="Codex 额度查询失败，继续重试", urgency="low")
             save_state(st)
             return bool(panes)
         save_state(st)
@@ -6720,10 +6828,11 @@ def cycle(st, cfg, from_start=False):
                 # switch re-enables resume-only via marker promotion.
                 if (strong_affected and cfg.get("auto_continue", True)
                         and cfg.get("resume_backend", "auto") != "none"):
-                    _labels_su = "、".join(_session_label(s) for s in sorted(set(strong_affected.values())))
+                    _labels_su = "、".join(_session_label(s, max_title=10) for s in sorted(set(strong_affected.values())))
                     if _notify_exhausted(st,
-                                         f"会话 {_labels_su or '?'} 因额度不足中断，但当前账号额度未显示耗尽，工具未自动切号或续跑；若会话仍停在额度不足，请手动切换账号或在会话里继续，工具检测到切号后会自动续跑未完成的会话。",
-                                         key="last_quota_warn", throttle_sec=6 * 3600):
+                                         f"会话 {_labels_su or '?'} 因额度不足中断\n当前额度未显耗尽，请检查或手动继续",
+                                         key="last_quota_warn", throttle_sec=6 * 3600,
+                                         title="Codex 会话可能额度不足"):
                         save_state(st)
             return bool(panes)
         handle_exhausted(st, affected, cfg)
@@ -6748,8 +6857,9 @@ def cycle(st, cfg, from_start=False):
         q = cc_quota(cur) if cur else None
         if q and not q.get("ok"):
             if _notify_exhausted(st,
-                                 f"当前账号额度暂时查不到（{q.get('error') or 'unknown error'}），工具暂时无法自动切号，会继续重试查询，不用你现在处理。",
-                                 key="last_quota_query_warn", throttle_sec=3600):
+                                 "当前账号额度暂时查不到\n工具会继续重试，无需处理",
+                                 key="last_quota_query_warn", throttle_sec=3600,
+                                 title="Codex 额度查询失败，继续重试", urgency="low"):
                 save_state(st)
         if q and q.get("ok") and ((q.get("five") or 0) >= 100 or (q.get("seven") or 0) >= 100):
             # Proactive switch: the current account is exhausted even
@@ -6777,9 +6887,9 @@ def cycle(st, cfg, from_start=False):
                         st["waiting"] = None
                         save_state(st)
             if not _switched and not _aff:
-                _body = ("当前账号额度已用完，自动切换没有成功，工具会继续检测重试。如果会话界面显示额度不足，请稍等或手动切换账号。"
+                _body = ("当前账号额度已用完，自动切换未成功\n将继续检测重试，或手动切换账号"
                          if _cands else
-                         "当前账号额度已用完，暂时没有其他可用账号可以切换。如果某个会话界面显示额度不足，请等其他账号额度恢复（工具会继续检测并自动切号）。")
+                         "当前账号额度已用完，暂无可用账号\n将继续检测，恢复后自动切号")
                 if _notify_exhausted(st, _body,
                                      key="last_quota_warn", throttle_sec=6 * 3600,
                                      title="Codex 当前账号额度已用完"):
