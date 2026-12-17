@@ -472,6 +472,7 @@ _STR = {
         "lang_auto": "auto(自动)",
         "confirm_switch": "确认手动切换到 {email}？ y 确认 · n/Esc 取消",
         "executing": "执行中：切换到 {email} …",
+        "switching": "切号中…",
         "switched": "已切换到 {email}", "switch_failed": "切换失败 rc={rc}",
         "switch_cancelled": "已取消切换",
         "footer_help": "↑↓ 选择 · PgUp/PgDn 翻页 · 空格 开关/启用 · Enter 编辑/切换 · p 置顶 · x 删除账号 · ←→ 调节 · S 会话 · d 降智检测 · v 检测结果 · r 查询选中 · R 全部查询 · q 退出",
@@ -609,6 +610,7 @@ _STR = {
         "lang_auto": "auto",
         "confirm_switch": "Switch to {email}? y confirm · n/Esc cancel",
         "executing": "Switching to {email}…",
+        "switching": "Switching…",
         "switched": "Switched to {email}", "switch_failed": "Switch failed rc={rc}",
         "switch_cancelled": "Switch cancelled",
         "footer_help": "↑↓ select · PgUp/PgDn page · Space toggle · Enter edit/switch · p pin · x delete account · ←→ adjust · S sessions · d degrade check · v check result · r query selected · R query all · q quit",
@@ -4823,6 +4825,24 @@ def _single_quota_worker(holder, provider_id):
     except Exception as e:  # noqa: BLE001
         holder["error"] = str(e)[:160]
 
+def _tui_switch_worker(holder, provider_id, email):
+    """Manual TUI switch in the background: CLI switch + verified daemon
+    restart + after-switch degrade check. Never touches curses state."""
+    try:
+        holder["stage"] = s("executing", load_config()).format(email=email or provider_id)
+        r = run(["cc-switch", "-a", "codex", "provider", "switch", str(provider_id)], timeout=120)
+        if r.returncode != 0:
+            holder["result"] = ("err", str(r.returncode))
+            return
+        cfg = load_config()
+        if cfg.get("restart_daemon", True):
+            holder["stage"] = "重启 Codex daemon…" if ui_lang(cfg) != "en" else "Restarting Codex daemon…"
+            restart_daemon_verified()
+        _schedule_degrade_check(cfg)
+        holder["result"] = ("ok", email or provider_id)
+    except Exception as e:  # noqa: BLE001
+        holder["result"] = ("err", f"{type(e).__name__}: {e}"[:160])
+
 def _pending_adds_path():
     return STATE_DIR / "pending-adds.json"
 
@@ -5174,15 +5194,48 @@ def run_tui():
             curses.mousemask(curses.ALL_MOUSE_EVENTS)
         except Exception:
             pass
-        try:
-            stdscr.clearok(True)  # full redraw each frame: avoids fragile diff optimizations
-        except Exception:
-            pass
         theme = _TuiTheme(curses)
         cv = _TuiCanvas(stdscr, theme)
         safe = cv.safe
 
         cfg = load_config()
+        _cfg_cache = {"mtime": None, "data": cfg}
+        try:
+            _cfg_cache["mtime"] = CONFIG_FILE.stat().st_mtime_ns
+        except OSError:
+            _cfg_cache["mtime"] = -1
+        clear_pending = {"flag": False}
+
+        def _request_clear():
+            clear_pending["flag"] = True
+
+        def _apply_clear():
+            if clear_pending["flag"]:
+                try:
+                    stdscr.clearok(True)
+                except Exception:
+                    pass
+                clear_pending["flag"] = False
+
+        def _cfg_now():
+            try:
+                mt = CONFIG_FILE.stat().st_mtime_ns
+            except OSError:
+                mt = -1
+            if mt != _cfg_cache["mtime"]:
+                _cfg_cache["data"] = load_config()
+                _cfg_cache["mtime"] = mt
+            return _cfg_cache["data"]
+
+        def _ui_stamp():
+            def _mt(p):
+                try:
+                    return p.stat().st_mtime_ns
+                except OSError:
+                    return -1
+            return (_mt(CONFIG_FILE), _mt(STATE_FILE), _mt(_pending_adds_path()),
+                    time.strftime("%Y-%m-%d %H:%M"))
+
         # Async quota loading: render immediately with placeholder rows and
         # query in a background thread, so config edits are never blocked by
         # the (multi-second) quota scan. stdscr timeout lets the loop pick
@@ -5239,7 +5292,7 @@ def run_tui():
             start_load(initial=True)
             last_load_at = time.time()
         try:
-            stdscr.timeout(250)
+            stdscr.timeout(1000)
         except Exception:
             pass
         TABS = ("accounts", "actions", "settings")
@@ -5381,6 +5434,9 @@ def run_tui():
         add_worker = {"thread": None, "result": None}
         delete_worker = {"thread": None, "result": None}
         degrade_worker = {"thread": None, "result": None}
+        switch_worker = {"thread": None, "result": None, "q": None, "pid": None,
+                         "email": None, "stage": "", "started_at": 0}
+        view_state = {"selectable": [], "sel": 0}
 
         def refresh_sys_state():
             sys_state["autostart"] = autostart_state()
@@ -5516,7 +5572,8 @@ def run_tui():
 
         def draw():
             nonlocal cfg, tab_hitboxes, row_hitboxes
-            cfg = load_config()
+            cfg = _cfg_now()
+            _apply_clear()
             h, w = stdscr.getmaxyx()
             stdscr.erase()
             wide = w >= 104
@@ -5551,6 +5608,8 @@ def run_tui():
             selectable_rows = [r for r in rows_list if r["kind"] not in ("sep", "section")]
             sel_cur = max(0, min(tab_sel[active_tab], len(selectable_rows) - 1)) if selectable_rows else 0
             tab_sel[active_tab] = sel_cur
+            view_state["selectable"] = selectable_rows
+            view_state["sel"] = sel_cur
             focused_row = selectable_rows[sel_cur] if 0 <= sel_cur < len(selectable_rows) else None
 
             banner = _watcher_banner(cfg) if t_key == "accounts" else None
@@ -5843,6 +5902,7 @@ def run_tui():
             result_cursor = 0
             result_scroll = 0
             result_overlay = True
+            _request_clear()
 
         def start_degrade_check(target_pid=None, target_email=None):
             nonlocal message
@@ -5864,6 +5924,7 @@ def run_tui():
         def draw_result_overlay():
             nonlocal result_cursor, result_scroll, result_hitboxes
             h, w = stdscr.getmaxyx()
+            _apply_clear()
             stdscr.erase()
             cfg_l = load_config()
             flat = _result_flat_rows()
@@ -5920,6 +5981,7 @@ def run_tui():
         def draw_sessions():
             nonlocal sess_start
             h, w = stdscr.getmaxyx()
+            _apply_clear()
             stdscr.erase()
             cfg_l = load_config()
             pos = f"{sess_sel + 1}/{len(sess_rows)}" if sess_rows else "0/0"
@@ -6010,10 +6072,22 @@ def run_tui():
                                 pos += 1
             finally:
                 try:
-                    stdscr.timeout(250)
+                    stdscr.timeout(1000)
                 except Exception:
                     pass
             return None
+
+        prev_busy = False
+        dirty = True
+        ui_stamp = _ui_stamp()
+        selectable = []
+        sel = 0
+
+        def _any_worker_active():
+            return (worker["thread"] is not None or update_worker["thread"] is not None
+                    or relogin_worker["thread"] is not None or add_worker["thread"] is not None
+                    or delete_worker["thread"] is not None or degrade_worker["thread"] is not None
+                    or switch_worker["thread"] is not None or bool(single_jobs))
 
         while True:
             if degrade_worker["thread"] is not None and not degrade_worker["thread"].is_alive():
@@ -6074,10 +6148,31 @@ def run_tui():
                     start_load(initial=False, force=True)
                 else:
                     message = s("delete_failed", cfg_now).format(err=detail)
-            for _w, _fallback in ((add_worker, "add_running"), (relogin_worker, "relogin_running"),
+            if switch_worker["thread"] is not None and not switch_worker["thread"].is_alive():
+                switch_worker["thread"].join()
+                switch_worker["thread"] = None
+                status, detail = switch_worker["result"] or ("err", "")
+                cfg_now = _cfg_now()
+                _swq = switch_worker.get("q") or {}
+                _swpid = switch_worker.get("pid")
+                _swemail = switch_worker.get("email") or ""
+                if status == "ok":
+                    for qq in results:
+                        qq["current"] = (qq.get("id") == _swpid)
+                    _sync_local_view()
+                    try:
+                        notify_switch(_swq, cfg_now, urgency="low")
+                    except Exception:
+                        pass
+                    message = s("switched", cfg_now).format(email=_swemail)
+                else:
+                    message = s("switch_failed", cfg_now).format(rc=detail)
+                switch_worker["result"] = None
+            for _w, _fallback in ((switch_worker, "switching"), (add_worker, "add_running"),
+                                  (relogin_worker, "relogin_running"),
                                   (delete_worker, "delete_running"), (degrade_worker, "degrade_running")):
                 if _w["thread"] is not None:
-                    _stage = _w.get("stage") or s(_fallback, load_config())
+                    _stage = _w.get("stage") or s(_fallback, _cfg_now())
                     _el = time.time() - (_w.get("started_at") or time.time())
                     _spin = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[int(time.time() * 8) % 10]
                     message = f"{_spin} {_stage} ({int(_el // 60)}:{int(_el % 60):02d})"
@@ -6141,15 +6236,24 @@ def run_tui():
                 worker["results"] = worker["cands"] = None
                 last_load_at = time.time()
             if result_overlay:
+                try:
+                    stdscr.timeout(-1)
+                except Exception:
+                    pass
                 draw_result_overlay()
                 ch = stdscr.getch()
                 if ch == -1:
+                    continue
+                if ch == curses.KEY_RESIZE:
+                    _request_clear()
                     continue
                 _hh, _ww = stdscr.getmaxyx()
                 flat = _result_flat_rows()
                 _maxc = max(0, len(flat) - 1)
                 if ch in (27, ord("q"), ord("v")):
                     result_overlay = False
+                    _request_clear()
+                    dirty = True
                     continue
                 if not flat:
                     continue
@@ -6210,12 +6314,21 @@ def run_tui():
                                 break
                 continue
             if overlay:
+                try:
+                    stdscr.timeout(-1)
+                except Exception:
+                    pass
                 draw_sessions()
                 ch = stdscr.getch()
                 if ch == -1:
                     continue
+                if ch == curses.KEY_RESIZE:
+                    _request_clear()
+                    continue
                 if ch in (27, ord("q")):
                     overlay = False
+                    _request_clear()
+                    dirty = True
                     continue
                 if ch in (curses.KEY_DOWN, ord("j")):
                     if sess_rows:
@@ -6240,13 +6353,39 @@ def run_tui():
                 elif ch in (curses.KEY_ENTER, 10, 13) and sess_rows:
                     return ("resume", sess_rows[sess_sel]["id"])
                 continue
-            rows = build_rows(active_tab)
-            selectable = [r for r in rows if r["kind"] not in ("sep", "section")]
-            sel = max(0, min(tab_sel[active_tab], len(selectable) - 1)) if selectable else 0
-            tab_sel[active_tab] = sel
-            draw()
+            busy_now = _any_worker_active()
+            if busy_now != prev_busy:
+                dirty = True
+                prev_busy = busy_now
+            if busy_now:
+                draw()
+                dirty = False
+                selectable = view_state["selectable"]
+                sel = view_state["sel"]
+                ui_stamp = _ui_stamp()
+            elif dirty:
+                draw()
+                dirty = False
+                selectable = view_state["selectable"]
+                sel = view_state["sel"]
+                ui_stamp = _ui_stamp()
+            else:
+                new_stamp = _ui_stamp()
+                if new_stamp != ui_stamp:
+                    ui_stamp = new_stamp
+                    draw()
+                    selectable = view_state["selectable"]
+                    sel = view_state["sel"]
+            try:
+                stdscr.timeout(100 if busy_now else 1000)
+            except Exception:
+                pass
             ch = stdscr.getch()
-            if ch == -1:  # getch timeout: redraw (also keeps pending confirm alive)
+            if ch == -1:  # timeout: next loop only redraws on real events
+                continue
+            dirty = True
+            if ch == curses.KEY_RESIZE:
+                _request_clear()
                 continue
             if ch == curses.KEY_MOUSE:
                 if pending is None and pending_del is None and pending_check is None:
@@ -6311,22 +6450,26 @@ def run_tui():
                 if ch in (ord("y"), ord("Y")):
                     q = pending
                     pending = None
-                    h, w = stdscr.getmaxyx()
-                    safe(h - 2, 0, s("executing", load_config()).format(email=account_email(q['id'], q.get('name',''))))
-                    stdscr.refresh()
-                    r = run(["cc-switch", "-a", "codex", "provider", "switch", q["id"]], timeout=120)
-                    if r.returncode == 0:
-                        if load_config().get("restart_daemon", True):
-                            restart_daemon_verified()
-                        notify_switch(q, load_config())
-                        _schedule_degrade_check(load_config())
-                        _sync_local_view()
-                        message = s("switched", load_config()).format(email=account_email(q['id'], q.get('name','')))
+                    _em = account_email(q['id'], q.get('name', ''))
+                    cfg_now = _cfg_now()
+                    if switch_worker["thread"] is not None:
+                        message = s("executing", cfg_now).format(email=_em)
                     else:
-                        message = s("switch_failed", load_config()).format(rc=r.returncode)
+                        import threading as _th
+                        switch_worker["result"] = None
+                        switch_worker["q"] = q
+                        switch_worker["pid"] = q["id"]
+                        switch_worker["email"] = _em
+                        switch_worker["stage"] = ""
+                        switch_worker["started_at"] = time.time()
+                        t = _th.Thread(target=_tui_switch_worker,
+                                       args=(switch_worker, q["id"], _em), daemon=True)
+                        switch_worker["thread"] = t
+                        t.start()
+                        message = s("executing", cfg_now).format(email=_em)
                 else:
                     pending = None
-                    message = s("switch_cancelled", load_config())
+                    message = s("switch_cancelled", _cfg_now())
                 continue
             if ch in (ord("q"), 27):
                 return 0
@@ -6403,6 +6546,7 @@ def run_tui():
                 sess_sel = 0
                 sess_start = 0
                 overlay = True
+                _request_clear()
                 continue
             if ch == ord("d"):
                 _row_d = selectable[sel] if (selectable and 0 <= sel < len(selectable)) else None
@@ -6624,7 +6768,6 @@ def run_tui():
             elif row["kind"] == "action" and row.get("key") == "degrade_result":
                 if ch in (curses.KEY_ENTER, 10, 13, 32):
                     open_result_panel()
-            draw()
 
     _QUIET_LOG = True  # worker-thread log lines must not corrupt the curses screen
     try:
