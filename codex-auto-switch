@@ -1502,7 +1502,7 @@ def _tail_has_fresh_limit_event(path, since_ts):
         if payload.get("type") != "task_complete":
             continue
         code = ((payload.get("error") or {}).get("codex_error_info") or "")
-        if not (code in USAGE_CODES or ("usage" in code and "limit" in code)):
+        if not _is_usage_limit_code(code):
             continue
         ts_raw = obj.get("timestamp") or ""
         try:
@@ -1512,6 +1512,28 @@ def _tail_has_fresh_limit_event(path, since_ts):
         if ts >= since_ts:
             return True
     return False
+
+def _is_subagent_thread(sid):
+    """Multi-agent sub-agent threads (thread_source='subagent' and/or a
+    spawn-edge parent). They cannot be resumed standalone — Codex resumes
+    them through their parent — so they must never be queued for exec
+    resume or reported individually; the parent's own resume drives them."""
+    if not sid:
+        return False
+    try:
+        con = sqlite3.connect(f"file:{STATE_DB}?mode=ro", uri=True)
+        try:
+            r = con.execute("SELECT thread_source FROM threads WHERE id=?",
+                            (sid,)).fetchone()
+            if r and (r[0] or "").lower() == "subagent":
+                return True
+            return con.execute(
+                "SELECT 1 FROM thread_spawn_edges WHERE child_thread_id=? LIMIT 1",
+                (sid,)).fetchone() is not None
+        finally:
+            con.close()
+    except Exception:
+        return False
 
 def scan_recent_limit_sessions(st, exclude_sessions, window_sec):
     """Herdr-less detection: sessions (not bound to a pane) whose rollout has
@@ -1534,7 +1556,7 @@ def scan_recent_limit_sessions(st, exclude_sessions, window_sec):
     for sid, rollout in rows:
         if sid in exclude_sessions or sid in running or not rollout:
             continue
-        if _tail_has_fresh_limit_event(rollout, since):
+        if _tail_has_fresh_limit_event(rollout, since) and not _is_subagent_thread(sid):
             out.append(sid)
     return out
 
@@ -2259,13 +2281,13 @@ def process_exec_pending(st, cfg):
                 # Deterministic failures: retrying will never succeed, and
                 # exhausting all attempts first only delays the notice.
                 log(f"ERROR exec resume dropped (non-retryable) session={sid[:8]} fatal={fatal[:40]} log={e.get('log', '')}")
-                if "sub-agent" in fatal:
-                    body = (f"会话 {_session_label(sid)} 是子代理会话，无法经父会话直接无头续跑（重试无效）；"
-                            "请先续跑其父会话，之后再检查该子会话。")
-                else:
-                    body = (f"会话 {_session_label(sid)} 无头续跑失败（谱系偏移损坏，重试无效），"
-                            f"请手动运行 codex resume {sid} 检查。")
-                notify("Codex 续跑未能完成", body, "normal")
+                if "sub-agent" not in fatal:
+                    notify("Codex 续跑未能完成",
+                           f"会话 {_session_label(sid)} 无头续跑失败（谱系偏移损坏，重试无效），"
+                           f"请手动运行 codex resume {sid} 检查。", "normal")
+                # Sub-agent drops stay silent: the parent session's own
+                # resume (or completion) covers them; alerting per
+                # sub-agent only cried wolf while parents finished fine.
                 del pending[sid]
                 changed = True
                 continue
@@ -2309,6 +2331,9 @@ def exec_resume_session(sid, candidate, previous_email, st, cfg):
     _last = _last_completion_code(rollout)
     if _last is not None and not _is_usage_limit_code(_last):
         log(f"SKIP exec resume session={sid[:8]} last completion code={_last or 'ok'} not a usage limit")
+        return False
+    if _is_subagent_thread(sid):
+        log(f"SKIP exec resume session={sid[:8]} sub-agent thread (resumed via parent only)")
         return False
     prompt = render_prompt(str(cfg.get("continue_prompt", "continue")), candidate, previous_email, sid)
     if not prompt:
