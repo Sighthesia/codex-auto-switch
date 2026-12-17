@@ -802,9 +802,15 @@ def _page_state(mk, pid, tid):
 
 
 def _click_account(mk, pid, tid, email):
+    # The account row is an <li> wrapping the real <button> (which also
+    # contains the email text); clicking the <li> itself does nothing, so
+    # prefer a descendant button whose text includes the email.
     expr = ("(()=>{const els=[...document.querySelectorAll('button,[role=button],a,li')];"
             f"const b=els.find(x=>(x.innerText||'').toLowerCase().includes({json.dumps(email.lower())}));"
-            "if(b){const t=b.closest('button,[role=button],a')||b;t.click();return 'ok';}return 'none';})()")
+            "if(!b)return 'none';"
+            f"const inner=[...b.querySelectorAll('button,[role=button],a')].find(x=>(x.innerText||'').toLowerCase().includes({json.dumps(email.lower())}));"
+            "const t=inner||b.closest('button,[role=button],a')||b.querySelector('button,[role=button],a')||b;"
+            "t.click();return 'ok';})()")
     return mk.js(pid, tid, expr)
 
 
