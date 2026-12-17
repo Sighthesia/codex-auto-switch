@@ -681,15 +681,27 @@ class Moltskin:
         d = self.call(f"/profiles/{pid}/status")
         return d.get("data") or {}
 
+    @staticmethod
+    def _pid_alive(pid):
+        if not pid:
+            return True  # unknown pid: trust the manager status
+        return Path(f"/proc/{pid}").exists() if Path("/proc").exists() else True
+
     def ensure_profile(self, pid, background=True):
         st = self.profile_status(pid)
         if st.get("status") == "running":
-            return False
+            if self._pid_alive(st.get("pid")):
+                return False
+            # Stale session: manager still reports running but the browser
+            # process is gone (crash/network loss). Relaunch instead of
+            # trusting the status, otherwise every page op fails later.
+            log(f"  WARN Moltskin 配置 {pid} 状态 running 但浏览器进程 {st.get('pid')} 已不存在，重启该配置…")
+            self.stop_profile(pid)
         self.call(f"/profiles/{pid}/launch", "POST", {"background": bool(background)}, timeout=60)
         deadline = time.time() + 45
         while time.time() < deadline:
             st = self.profile_status(pid)
-            if st.get("status") == "running":
+            if st.get("status") == "running" and self._pid_alive(st.get("pid")):
                 return True
             time.sleep(0.5)
         raise ReloginError(f"Moltskin 配置 {pid} 启动超时: {st}")
@@ -734,6 +746,13 @@ class Moltskin:
             self.call(f"/profiles/{pid}/stop", "POST", {}, timeout=30)
         except Exception:
             pass
+
+    def list_pages(self, pid):
+        try:
+            d = self.call(f"/profiles/{pid}/pages", timeout=15)
+            return (d.get("data") or {}).get("pages") or []
+        except Exception:
+            return []
 
     def new_page(self, pid, url, background=True):
         d = self.call(f"/profiles/{pid}/pages", "POST", {"url": url, "background": bool(background)}, timeout=30)
@@ -912,7 +931,7 @@ def totp_code(secret, at=None):
     return str((struct.unpack(">I", digest[off:off + 4])[0] & 0x7FFFFFFF) % 1000000).zfill(6)
 
 
-def _wait_js_state(mk, pid, tid, timeout=25, poll=0.5):
+def _wait_js_state(mk, pid, tid, timeout=25, poll=0.5, exc_out=None):
     """Wait until the page has a stable DOM; returns (url, text, state)."""
     deadline = time.time() + timeout
     url, text = "", ""
@@ -929,8 +948,9 @@ def _wait_js_state(mk, pid, tid, timeout=25, poll=0.5):
             url, text = st.get("url") or "", st.get("text") or ""
             if url:
                 return url, text, st
-        except Exception:
-            pass
+        except Exception as e:
+            if exc_out is not None:
+                exc_out["error"] = str(e)
         time.sleep(poll)
     return url, text, {}
 
@@ -958,16 +978,36 @@ def login_chatgpt_web(mk, pid, email, password, totp_secret, manual_timeout=600,
     verification pauses for the user in the visible Moltskin window and resumes
     automatically when the page moves on. Raises ManualVerificationRequired on
     timeout while leaving the page open."""
-    tid = mk.new_page(pid, "https://chatgpt.com/", background=False)
+    # Reuse an existing ChatGPT page on resume instead of piling up a new
+    # tab every attempt (pause-on-error keeps the previous page open).
+    tid = None
+    for _pg in mk.list_pages(pid):
+        _cand = _pg.get("target_id") or ""
+        if _cand and str(_pg.get("url") or "").startswith("https://chatgpt.com"):
+            try:
+                mk.js(pid, _cand, "1+1")
+                tid = _cand
+                log("  复用已有的 ChatGPT 页面继续登录")
+                break
+            except Exception:
+                continue
+    if not tid:
+        tid = mk.new_page(pid, "https://chatgpt.com/", background=False)
     deadline = time.time() + 180
     manual_prompted = False
     manual_deadline = None
     last_action = 0.0
     last_url = ""
+    _exc = {}
     while time.time() < deadline:
-        url, text, st = _wait_js_state(mk, pid, tid, timeout=15)
+        url, text, st = _wait_js_state(mk, pid, tid, timeout=15, exc_out=_exc)
         low = text.lower()
         if not url:
+            _err = _exc.get("error") or ""
+            if any(x in _err for x in ("409", "422", "404", "NOT_RUNNING")):
+                raise ReloginError(
+                    f"Moltskin 浏览器未运行或页面不可用（{_err}），已暂停。"
+                    "重新运行同一命令将重新拉起浏览器后继续。")
             time.sleep(0.5)
             continue
         # Already logged in: on chatgpt.com, no login/email/password prompt.
