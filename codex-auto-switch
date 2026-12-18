@@ -1283,9 +1283,12 @@ def _quota_view(raw, cfg):
         results.append(q)
     cands = [q for q in results if usable(q, cfg) and not q["current"]]
     sort_candidates(cands, cfg)
-    # Freeze every display value at query time: display layers render
-    # these verbatim (from the snapshot or live rows) instead of
-    # re-deriving them from render-time clock/cfg/DB state.
+    # Freeze display values at query time: display layers render these
+    # verbatim (from the snapshot or live rows) instead of re-deriving
+    # them from render-time cfg/DB state. One exception: reset
+    # countdowns are absolute timestamps, so their relative form is
+    # derived from the render-time clock and keeps ticking between scans
+    # (stored *_rel_sec stay as query-time values for compatibility).
     cand_ids = {c["id"] for c in cands}
     for q in results:
         prof = account_profile(q["id"], q.get("name", ""))
@@ -4408,13 +4411,16 @@ def _snap_state_key(q, cfg, cand_ids):
     return _ineligible_key(q, cfg)
 
 def _q_rel_sec(q, sec_key, iso_key):
-    """Reset relative seconds as stored at query time. For pre-upgrade
-    snapshots without the stored field, derive from the row's own
-    queried_at (still query-time, never render-time)."""
+    """Seconds until reset, derived from the absolute reset time against
+    the current wall clock so the countdown keeps ticking between quota
+    scans (the stored *_rel_sec fields remain query-time values kept for
+    snapshot compatibility and are no longer rendered)."""
+    dt = parse_iso(q.get(iso_key) or "")
+    if dt is not None:
+        return int(dt.timestamp() - time.time())
     v = q.get(sec_key)
     if isinstance(v, (int, float)):
         return v
-    dt = parse_iso(q.get(iso_key) or "")
     if dt is not None and q.get("queried_at"):
         return int(dt.timestamp() - q["queried_at"])
     return None
@@ -4492,11 +4498,13 @@ def _wrap_disp(text, width=68):
     return out or [""]
 
 def reset_countdown(iso, queried_at=None, cfg=None):
+    """Relative countdown to an absolute reset time, against the current
+    wall clock (queried_at kept for call-site compatibility; a countdown
+    frozen at query time would only move when the quota is refreshed)."""
     dt = parse_iso(iso or "")
     if dt is None:
         return "--"
-    ref = queried_at if isinstance(queried_at, (int, float)) and queried_at else time.time()
-    secs = int(dt.timestamp() - ref)
+    secs = int(dt.timestamp() - time.time())
     if secs <= 0:
         return s("reset_past", cfg)
     if secs >= 86400:
@@ -4546,6 +4554,8 @@ def print_status(cfg, json_only=False, force=False):
                 v = qq.get(src_key)
                 qq[dst_key] = (max(0.0, 100.0 - float(v))
                                if isinstance(v, (int, float)) and not isinstance(v, bool) else None)
+            qq["resets5_rel_sec"] = _q_rel_sec(q, "resets5_rel_sec", "resets5")
+            qq["resets7_rel_sec"] = _q_rel_sec(q, "resets7_rel_sec", "resets7")
             _acfg = account_cfg_for(q, cfg)
             _mk = _disabled_mark_key(_acfg)
             if _mk:
@@ -5270,8 +5280,7 @@ def _detail_reset(iso, queried_at, cfg):
     if dt is None:
         return str(iso)[:16], ""
     rel = reset_countdown(iso, queried_at, cfg)
-    ref = queried_at if isinstance(queried_at, (int, float)) and queried_at else time.time()
-    secs = int(dt.timestamp() - ref)
+    secs = int(dt.timestamp() - time.time())
     abs_fmt = "%m-%d %H:%M" if secs >= 86400 else "%H:%M"
     return dt.astimezone().strftime(abs_fmt), ("" if rel == "--" else rel)
 
