@@ -1361,6 +1361,19 @@ def _save_quota_snapshot(results, cands, fallback_ttl=120, cfg=None):
         STATE_DIR.mkdir(parents=True, exist_ok=True)
         saved_at = time.time()
         cfg = cfg or {}
+        # Re-freeze snap_state against the accounts config currently on
+        # disk: the caller's cfg may predate an auto-disable that landed
+        # while the scan was running, and the frozen row would otherwise
+        # keep claiming e.g. st_current for a just-flagged account.
+        try:
+            _raw_accts = load_raw_config().get("accounts")
+            if isinstance(_raw_accts, dict) and _raw_accts:
+                cfg = {**cfg, "accounts": _raw_accts}
+            _cand_ids = {c.get("id") for c in (cands or [])}
+            for q in results:
+                q["snap_state"] = _snap_state_key(q, cfg, _cand_ids)
+        except Exception:
+            pass
         payload = {"saved_at": saved_at,
                    "valid_until": _snapshot_valid_until(results, saved_at, fallback_ttl),
                    "queried_at_max": max([q.get("queried_at") or 0 for q in results] or [0]),
@@ -4101,12 +4114,16 @@ def handle_flagged(st, affected, cfg, reason="capacity"):
     pane_ids, exec_sessions = _resume_dispatch(affected, cfg)
     log(f"EVENT flagged current account={previous_email or cur_id} reason={reason} "
         f"affected={affected} panes={pane_ids} exec_sessions={exec_sessions}")
+    # Per-account throttle keys: a second account hitting capacity minutes
+    # after the first must still notify (the old shared key silently
+    # suppressed it for 30 minutes).
+    _flag_warn_key = f"last_flagged_warn:{cur_id or '?'}"
     if not cfg.get("auto_switch_on_capacity", True):
         log("auto_switch_on_capacity=false: flagged account; not switching")
         if _notify_exhausted(st,
                               f"当前账号 {trunc_disp(previous_email or cur_id or '?', 22)} 已被标记"
                               f"（Selected model is at capacity）\n自动切号已关闭，请手动切换到其他账号",
-                              key="last_flagged_warn", throttle_sec=1800,
+                              key=_flag_warn_key, throttle_sec=1800,
                               title="Codex 账号已被标记"):
             save_state(st)
         return False
@@ -4133,7 +4150,7 @@ def handle_flagged(st, affected, cfg, reason="capacity"):
         if _notify_exhausted(st,
                               f"当前账号 {trunc_disp(who, 20)} 已被标记"
                               f"（Selected model is at capacity）\n暂无其他未标记可用账号，稍后会继续检测",
-                              key="last_flagged_warn", throttle_sec=1800,
+                              key=_flag_warn_key, throttle_sec=1800,
                               title="Codex 账号已被标记，暂无可用账号"):
             save_state(st)
         return False
@@ -4352,8 +4369,9 @@ def _snap_state_key(q, cfg, cand_ids):
     whatever cfg/DB state happens to hold at render time."""
     if not q.get("ok"):
         return _unavail_key(q)
-    if not account_cfg_for(q, cfg).get("enabled", True):
-        return "st_disabled"
+    _acfg = account_cfg_for(q, cfg)
+    if not _acfg.get("enabled", True):
+        return "st_disabled_mark" if _disabled_mark_kind(_acfg) else "st_disabled"
     if q.get("current") and usable(q, cfg):
         return "st_current"
     if q["id"] in cand_ids:
@@ -4483,6 +4501,16 @@ def short_reset(iso, cfg=None, date_only=False, rel_sec=None):
 
 def print_status(cfg, json_only=False, force=False):
     results, cands, from_cache = scan_candidates_cached(cfg, force=force)
+    # A live scan takes tens of seconds; the watcher may have flagged and
+    # auto-disabled an account meanwhile. Refresh account annotations from
+    # disk so the rendered state is not the stale one from scan start
+    # (e.g. a just-flagged current account still showing 当前·可用).
+    try:
+        _raw_accts = load_raw_config().get("accounts")
+        if isinstance(_raw_accts, dict) and _raw_accts:
+            cfg = {**cfg, "accounts": _raw_accts}
+    except Exception:
+        pass
     if json_only:
         out_results = []
         for q in results:
