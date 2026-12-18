@@ -42,7 +42,8 @@ class FakeMK:
     ]
 
     def __init__(self, password="stored-pw", totp_code="654321",
-                 chrome_first=False, pages=None, page_urls=None):
+                 chrome_first=False, pages=None, page_urls=None,
+                 accounts_preset=None):
         self.stage = 0
         self.filled = {}
         self.clicks = 0
@@ -55,6 +56,7 @@ class FakeMK:
         self._pages = pages
         self.page_urls = page_urls or {}
         self.navigate_calls = 0
+        self.accounts_preset = accounts_preset
 
     # -- surface used by ensure_chatgpt_web_login ---------------------------
     def get_stored_password(self, pid):
@@ -80,6 +82,8 @@ class FakeMK:
         expr = str(expr or "")
         if expr.strip() == "1+1":
             return "2"
+        if "accounts/check" in expr:
+            return json.dumps(self.accounts_preset or [])
         if "title:document.title" in expr and "code_val" not in expr:
             # _page_state probe: report this tab's real document URL.
             return json.dumps({"url": self.page_urls.get(tid, "https://chatgpt.com/"),
@@ -215,5 +219,27 @@ mk8 = FakeMK(password="stored-pw", totp_code="654321",
                         "good": "https://chatgpt.com/"})
 tid8 = mod.ensure_chatgpt_web_login(mk8, "pf1", "user@example.com", manual_timeout=60)
 assert tid8 == "good", tid8
+
+# ---- 9. OAuth workspace targeting ---------------------------------------
+_u1, _, _ = mod.build_authorize_url()
+assert "current_workspace_id" not in _u1
+_u2, _, _ = mod.build_authorize_url("ws-team-123")
+assert "current_workspace_id=ws-team-123" in _u2
+
+_pick = mod._pick_preferred_workspace
+assert _pick([]) == ""
+assert _pick([{"id": "f1", "plan": "free"}]) == ""
+assert _pick([{"id": "t1", "plan": "self_serve_business_prolite",
+               "deactivated": True},
+              {"id": "f1", "plan": "free"}]) == ""
+assert _pick([{"id": "p1", "plan": "plus"},
+              {"id": "t1", "plan": "team"}]) == "t1"
+assert _pick([{"id": "t1", "plan": "team", "is_deactivated": True},
+              {"id": "p1", "plan": "plus"}]) == "p1"
+
+mk9 = FakeMK(accounts_preset=[
+    {"id": "free1", "plan": "free", "deactivated": False},
+    {"id": "team1", "plan": "self_serve_business_prolite", "deactivated": False}])
+assert mod.discover_preferred_workspace(mk9, "pf1", "t1") == "team1"
 
 print("ALL RELOGIN WEB LOGIN TESTS PASSED")

@@ -318,11 +318,11 @@ class CallbackServer:
         raise ReloginError("等待 OAuth 回调超时")
 
 
-def build_authorize_url():
+def build_authorize_url(workspace_id=None):
     verifier = secrets.token_urlsafe(64)
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
     state = secrets.token_urlsafe(32)
-    q = urllib.parse.urlencode({
+    q = {
         "response_type": "code",
         "client_id": CODEX_CLIENT_ID,
         "redirect_uri": CALLBACK_URI,
@@ -333,8 +333,14 @@ def build_authorize_url():
         "id_token_add_organizations": "true",
         "codex_cli_simplified_flow": "true",
         "originator": "codex_cli_rs",
-    })
-    return f"https://{AUTHORIZE_HOST}/oauth/authorize?{q}", verifier, state
+    }
+    if workspace_id:
+        # Codex's own workspace_login flow: preselect this workspace so the
+        # issued token is for it instead of the browser session's default
+        # (personal/free) workspace.
+        q["current_workspace_id"] = str(workspace_id)
+    return (f"https://{AUTHORIZE_HOST}/oauth/authorize?"
+            + urllib.parse.urlencode(q)), verifier, state
 
 
 def exchange_code(code, verifier):
@@ -1842,6 +1848,59 @@ def ensure_chatgpt_web_login(mk, pid, email, manual_timeout=600, email_profile_i
                              totp_code_fn=_profile_totp_provider(mk, pid))
 
 
+def _pick_preferred_workspace(accounts):
+    """Choose the workspace an OAuth login should target from an
+    accounts/check listing ({id, plan, deactivated} dicts): prefer an
+    active Team/Business workspace, then any other active paid plan;
+    deactivated and free/guest workspaces are never preferred."""
+    def _rank(a):
+        if not isinstance(a, dict) or not a.get("id"):
+            return -1
+        if a.get("deactivated") or a.get("is_deactivated"):
+            return -1
+        plan = str(a.get("plan") or "").strip().lower()
+        if not plan or plan in ("free", "guest"):
+            return -1
+        if any(k in plan for k in ("team", "business", "enterprise", "prolite")):
+            return 0
+        if plan in ("plus", "pro"):
+            return 1
+        return 2
+
+    best, best_rank = "", 99
+    for a in accounts or []:
+        r = _rank(a)
+        if 0 <= r < best_rank:
+            best, best_rank = str(a.get("id")), r
+    return best
+
+
+def discover_preferred_workspace(mk, pid, tid):
+    """Enumerate the logged-in account's workspaces via the ChatGPT web
+    accounts/check API (session access token) and return the preferred
+    OAuth target workspace id, or "" when only free/deactivated ones exist."""
+    expr = (
+        "(async () => {"
+        "const s = await (await fetch('/api/auth/session')).json().catch(() => ({}));"
+        "const r = await fetch('/backend-api/accounts/check/v4-2023-04-27', "
+        "{headers: {'Accept': 'application/json', 'Authorization': 'Bearer ' + (s.accessToken || '')}});"
+        "const d = await r.json().catch(() => ({}));"
+        "const accs = d.accounts || {};"
+        "return JSON.stringify(Object.values(accs).map(v => { const a = v.account || {};"
+        "return {id: a.account_id || '', plan: a.plan_type || '', deactivated: !!a.is_deactivated}; }));})()"
+    )
+    try:
+        raw = mk.js(pid, tid, expr)
+        accounts = json.loads(raw or "[]")
+    except Exception as e:
+        log(f"  WARN 工作区枚举失败（继续默认授权）: {e}")
+        return ""
+    ws = _pick_preferred_workspace(accounts if isinstance(accounts, list) else [])
+    if ws:
+        log(f"  发现可用 Team/付费工作区 {ws[:8]}…，OAuth 将登录该工作区")
+    return ws
+
+
 def logout_chatgpt_web(mk, pid, email):
     """Sign the Moltskin profile out of ChatGPT *web* (profile menu ->
     Log out, plus the confirmation dialog when shown) and verify the
@@ -2529,16 +2588,19 @@ def add_account_flow(args, raw):
         login_tid = login_chatgpt_web(mk, pid, email, password, totp_secret,
                                       manual_timeout=args.manual_timeout,
                                       email_profile_id=email_profile_id)
-        # Now logged in: run the same browser OAuth flow as re-login.
+        # Now logged in: run the same browser OAuth flow as re-login,
+        # targeting the account's active Team workspace when it has one
+        # (the default web workspace is usually Personal/Free).
+        _pref_ws = discover_preferred_workspace(mk, pid, login_tid)
         if port_open(CALLBACK_PORT):
             raise ReloginError(f"localhost:{CALLBACK_PORT} 已被占用，请先完成或取消其他登录流程")
-        url, verifier, state = build_authorize_url()
+        url, verifier, state = build_authorize_url(_pref_ws or None)
         cb = CallbackServer(state)
         cb.start()
         oauth_tid = None
         oauth_done = False
         try:
-            oauth_tid, _ = drive_browser_login(mk, pid, url, email, "", "", timeout=90,
+            oauth_tid, _ = drive_browser_login(mk, pid, url, email, _pref_ws, "", timeout=90,
                                                manual_timeout=args.manual_timeout,
                                                totp_secret=totp_secret)
             code = cb.wait(15)
@@ -2550,6 +2612,9 @@ def add_account_flow(args, raw):
                 mk.close_page(pid, oauth_tid)
         new_id, ws, plan = commit_new_account(args, email, tokens)
         log(f"  ✓ 新账号已添加到 CC Switch: {email} ({plan or '-'}, workspace={ws[:8]})")
+        if _pref_ws and ws != _pref_ws:
+            log(f"  WARN 服务器未签发目标 Team 工作区 token（目标 {_pref_ws[:8]}…，实际 "
+                f"{plan or '-'}/{ws[:8]}…）；目标工作区可能已停用，请在 ChatGPT 网页确认其状态")
         succeeded = True
     finally:
         if succeeded:
@@ -2608,7 +2673,7 @@ def relogin_one(args, meta):
             raise ReloginError("--auto 与 --link 不能同时使用")
         if port_open(CALLBACK_PORT):
             raise ReloginError(f"localhost:{CALLBACK_PORT} 已被占用（可能有 CC Switch/Codex 登录正在等待回调），请先完成或取消它")
-        url, verifier, state = build_authorize_url()
+        url, verifier, state = build_authorize_url(meta.get("chatgpt_account_id") or None)
         cb = CallbackServer(state)
         cb.start()
     else:
@@ -2681,6 +2746,11 @@ def relogin_one(args, meta):
             new_email = (new_meta.get("email") or "").lower()
             if new_email and new_email != email.lower():
                 raise ReloginError(f"登录的账号变成了 {new_email}，与目标 {email} 不一致")
+            if (meta.get("chatgpt_account_id") and new_meta.get("chatgpt_account_id")
+                    and new_meta["chatgpt_account_id"] != meta["chatgpt_account_id"]):
+                log(f"  WARN 重新登录的工作区与原记录不一致（原 {meta['chatgpt_account_id'][:8]}…，"
+                    f"新 {new_meta['chatgpt_account_id'][:8]}…，plan={new_meta.get('plan_type') or '-'}）；"
+                    "原工作区可能已停用，服务器改发了默认工作区 token")
             log(f"  ✓ 已自动重新登录 {email}（token_updated_at_ms {before_ms} -> {new_meta['token_updated_at_ms']}）")
             succeeded = True
             return True
