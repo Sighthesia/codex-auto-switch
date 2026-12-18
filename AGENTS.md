@@ -17,7 +17,10 @@ usage limit, restart the Codex app-server daemon, and resume Herdr panes.
   `~/.local/bin/codex-auto-switch-relogin` and
   `~/.local/bin/codex-auto-switch-degrade`), enables the timer (not the
   service), and seeds `exit_when_idle: true` config if absent.
-- `tools/relogin-moltskin.py` — Moltskin helper: `--auto` re-login, `--add
+- `tools/relogin-moltskin.py` — Moltskin helper: `--auto` re-login (first
+  ensures the profile's ChatGPT web login with its stored password/TOTP
+  when the browser session expired, then browser OAuth + atomic OAuth
+  store commit + GUI restart), `--add
   email---password---2FA` one-command profile creation + ChatGPT login +
   browser OAuth + atomic OAuth store commit + GUI restart + provider-card
   sync/`meta.providerType` repair; never uses device-code login. Clipboard

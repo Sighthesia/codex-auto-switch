@@ -70,7 +70,8 @@
   （CC Switch CLI 只能逐个查询单个 provider 的额度，这里补齐了全量视图。）
 - **自动重新登录** — TUI 的「账号维护」动作或
   `tools/relogin-moltskin.py --auto --all` 会驱动与账号邮箱同名的 Moltskin
-  浏览器配置，走与 CC Switch 相同的浏览器 OAuth 流程（不使用设备码，支持 Team
+  浏览器配置，先用配置已存的密码/2FA 自动完成 ChatGPT 网页登录（会话失效时），
+  再走与 CC Switch 相同的浏览器 OAuth 流程（不使用设备码，支持 Team
   工作区），校验身份后带备份/CAS 原子更新 CC Switch OAuth 存储，并临时重启 CC
   Switch GUI 避免旧内存 token 覆盖新登录。也支持剪贴板模式，消费 CC Switch GUI
   复制的登录链接。`--add 邮箱---密码---2FA密钥` 一键创建 Moltskin 配置、完成 ChatGPT
@@ -416,6 +417,14 @@ Moltskin 配置中完成账号与工作区选择，监听 `localhost:1455` 收�
 `state-mutation.lock`），并临时重启运行中的 CC Switch GUI，避免其内存里的旧 token 覆盖新登录；
 `--no-restart-gui` 则改为 GUI 运行中拒绝写入。同一 ChatGPT 用户的 workspace ID 变化时会更新绑定。
 全程不使用设备码登录（Team 工作区禁用）。
+
+两种模式都会先确保配置的 ChatGPT 网页登录（TUI 快捷键 `g` 与「账号维护」走的也是这条
+`--auto` 路径）：若浏览器会话已失效，脚本用 Moltskin 为该配置保存的密码与 2FA 动态码自动
+填写邮箱/密码/验证码并点击继续，登录成功后再打开授权链接完成上面的 OAuth 流程；配置已
+登录时这一步几乎不耗时。配置未保存密码时跳过自动登录，授权页停在登录页时需在窗口中手动
+登录一次。手机短信、人机验证以及未绑定接码邮箱的邮箱验证码仍需在可见窗口手动完成
+（等待上限 `--manual-timeout`，默认 600 秒），完成后自动继续；绑定了接码邮箱配置
+（`--email-profile`）时邮箱验证码自动填充。
 
 非 `--auto` 模式：保持 CC Switch GUI 打开，在授权中心关闭“登录时自动打开浏览器”（或在等待授权
 页面点“复制链接”），对目标账号点击“重新登录”并保持等待授权；脚本从剪贴板读取链接（依赖

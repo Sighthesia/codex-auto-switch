@@ -14,6 +14,12 @@ Usage:
   tools/relogin-moltskin.py --account user@example.com
   tools/relogin-moltskin.py --all
 
+Re-login (both modes) first ensures the profile's ChatGPT *web* login:
+when the browser session has expired it fills the password/TOTP Moltskin
+has stored for the profile and clicks Continue (phone-SMS / email-code /
+CAPTCHA steps wait for the user in the visible window), then drives the
+OAuth authorize -> callback -> CC Switch commit flow.
+
 In CC Switch: Auth Center -> turn off "open browser on login" (or use the
 pending login's "Copy link" button) -> click Re-login on the printed account.
 The link is copied to the clipboard; this script consumes it automatically.
@@ -747,6 +753,52 @@ class Moltskin:
         d = self.call(f"/profiles/{pid}", timeout=20)
         return d.get("data") or {}
 
+    def get_profile_totp(self, pid):
+        """Current TOTP data ({code, remaining_seconds, ...}) for a profile,
+        or {} when the profile has no stored 2FA secret. Moltskin never
+        exposes the secret itself; the code is generated server-side."""
+        try:
+            d = self.call(f"/profiles/{pid}/totp", timeout=10)
+        except Exception:
+            return {}
+        data = d.get("data") if isinstance(d, dict) else None
+        return data if isinstance(data, dict) else {}
+
+    def get_stored_password(self, pid):
+        """Plaintext password stored on the profile (or a bound vault item).
+
+        Moltskin encrypts at rest and only returns the value through its
+        local API. Used to drive the ChatGPT *web* login on re-login when
+        the profile's browser session has expired. Returns "" when none
+        is stored (callers then fall back to leaving the page for the user).
+        """
+        try:
+            d = self.call(f"/profiles/{pid}/credentials", timeout=10)
+            pw = str(((d.get("data") or {}).get("account_password") or ""))
+        except Exception:
+            pw = ""
+        if pw:
+            return pw
+        try:
+            d = self.call("/vault?profile_id=" + urllib.parse.quote(str(pid)), timeout=10)
+            items = d.get("data") or []
+        except Exception:
+            return ""
+        for item in items if isinstance(items, list) else []:
+            if not isinstance(item, dict) or not item.get("has_password"):
+                continue
+            iid = item.get("id") or ""
+            if not iid:
+                continue
+            try:
+                r = self.call(f"/vault/{iid}/reveal", "POST", {}, timeout=10)
+            except Exception:
+                continue
+            pw = str(((r.get("data") or {}).get("password") or ""))
+            if pw:
+                return pw
+        return ""
+
     def clear_profile_autofill(self, pid):
         """Temporarily blank Moltskin auto-autofill credentials on the profile.
 
@@ -1048,7 +1100,8 @@ def drive_browser_login(mk, pid, url, email, expected_ws, plan_type, timeout=90,
             time.sleep(0.8)
             continue
         if "log-in" in u or "log-in-or-create-account" in u or "type=\"password\"" in text:
-            raise ReloginError(f"Moltskin 配置 {email} 的 ChatGPT 登录已失效，需要先手动登录该浏览器配置一次")
+            raise ReloginError(f"Moltskin 配置 {email} 的 ChatGPT 登录已失效（已尝试用已存凭据自动登录仍停在登录页），"
+                               "请在该配置的浏览器窗口中手动登录一次后重新运行同一命令")
         if "/consent" in u or "select a workspace" in low or "选择工作区" in text:
             if not _act_throttled():
                 res = _select_workspace_and_continue(mk, pid, tid, expected_ws, plan_type)
@@ -1311,7 +1364,8 @@ def _autofill_email_otp(mk, pid, tid, email_profile_id):
                 pass
 
 
-def login_chatgpt_web(mk, pid, email, password, totp_secret, manual_timeout=600, email_profile_id=None):
+def login_chatgpt_web(mk, pid, email, password, totp_secret, manual_timeout=600, email_profile_id=None,
+                      totp_code_fn=None):
     """Drive chatgpt.com email -> password -> TOTP login. Phone number,
     phone-SMS code, CAPTCHA and email-code steps wait for the user in the
     visible Moltskin window and resume automatically afterwards. Raises
@@ -1363,6 +1417,45 @@ def login_chatgpt_web(mk, pid, email, password, totp_secret, manual_timeout=600,
     last_submitted_code = ""
     last_submit_ts = 0.0
     totp_cache = {}
+
+    # TOTP source: plaintext secret (--add flow) or a provider returning the
+    # profile's current code (re-login flow, where Moltskin only exposes
+    # generated codes, never the secret).
+    def _fresh_code():
+        if totp_secret:
+            return _fresh_totp(totp_secret)
+        if not totp_code_fn:
+            return ""
+        remaining = 30 - (time.time() % 30)
+        if remaining < 6:
+            time.sleep(remaining + 0.3)
+        try:
+            return str(totp_code_fn() or "").strip()
+        except Exception:
+            return ""
+
+    def _code_is_current(value):
+        v = str(value or "").strip()
+        if not v:
+            return False
+        if totp_secret:
+            return v in _recent_totp_codes(totp_secret)
+        if totp_code_fn:
+            try:
+                return v == str(totp_code_fn() or "").strip()
+            except Exception:
+                return False
+        return False
+
+    def _has_totp_source():
+        if totp_secret:
+            return True
+        if not totp_code_fn:
+            return False
+        try:
+            return bool(str(totp_code_fn() or "").strip())
+        except Exception:
+            return False
 
     def _click_submit_poll(patterns, tries=14):
         # The submit button often enables only after React processes the
@@ -1449,6 +1542,12 @@ def login_chatgpt_web(mk, pid, email, password, totp_secret, manual_timeout=600,
             need_manual = True
             reason = "人机/安全验证"
             mkey = "captcha:" + path
+        elif is_mfa and not _has_totp_source():
+            # No stored TOTP to auto-fill: wait for the user to type the
+            # authenticator code in the visible window, then auto-continue.
+            need_manual = True
+            reason = "2FA 验证码（未配置可用的 TOTP 自动填充）"
+            mkey = "mfa:" + path
         if need_manual:
             if manual_key != mkey or manual_deadline is None:
                 manual_key = mkey
@@ -1489,6 +1588,18 @@ def login_chatgpt_web(mk, pid, email, password, totp_secret, manual_timeout=600,
                     except Exception as e:
                         log(f"  WARN 自动点击继续失败（下一轮重试）: {e}")
                         last_manual_clicked = ""
+            elif mkey.startswith("mfa:"):
+                _cv = str(st.get("code_val") or "").strip()
+                if len(_cv) >= 6 and _cv != last_manual_clicked:
+                    # User typed the authenticator code manually (no stored
+                    # TOTP source): click Continue for them.
+                    last_manual_clicked = _cv
+                    try:
+                        _clicked = _click_continue(mk, pid, tid)
+                        log(f"  检测到 2FA 验证码已输入，自动点击继续: {_clicked!r}")
+                    except Exception as e:
+                        log(f"  WARN 自动点击继续失败（下一轮重试）: {e}")
+                        last_manual_clicked = ""
             time.sleep(0.8)
             continue
         manual_key = None
@@ -1522,7 +1633,11 @@ def login_chatgpt_web(mk, pid, email, password, totp_secret, manual_timeout=600,
                     log(f"  WARN 验证码被拒绝（第{invalid_attempts}次），重新获取并输入新验证码后再次提交")
                     _fill_input(mk, pid, tid, CODE_INPUT_SEL, "")
                     time.sleep(0.25)
-                    _nc = _fresh_totp(totp_secret)
+                    _nc = _fresh_code()
+                    if not _nc:
+                        raise ManualVerificationRequired(
+                            "2FA 验证码被拒绝且无可用 TOTP 来源，已在 Moltskin 窗口中保留页面。"
+                            "请手动输入验证码并点继续，完成后重新运行同一命令即可继续。")
                     _fill_input(mk, pid, tid, CODE_INPUT_SEL, _nc)
                     time.sleep(0.25)
                     _click_submit_poll(_CODE_BTN)
@@ -1542,8 +1657,11 @@ def login_chatgpt_web(mk, pid, email, password, totp_secret, manual_timeout=600,
             elif is_mfa:
                 if st.get("code_input"):
                     _code_now = str(st.get("code_val") or "").strip()
-                    if not _code_now or _code_now not in _recent_totp_codes(totp_secret):
-                        _code_now = _fresh_totp(totp_secret)
+                    if not _code_is_current(_code_now):
+                        _code_now = _fresh_code()
+                        if not _code_now:
+                            time.sleep(0.4)
+                            continue
                         _fill_input(mk, pid, tid, CODE_INPUT_SEL, _code_now)
                         time.sleep(0.3)
                     _click_submit_poll(_CODE_BTN)
@@ -1582,6 +1700,51 @@ def login_chatgpt_web(mk, pid, email, password, totp_secret, manual_timeout=600,
         time.sleep(0.5)
     raise ManualVerificationRequired(
         "登录流程需要人工处理（手机验证码/人机验证/邮箱验证码），已在 Moltskin 窗口中保留页面。完成后重新运行同一命令即可继续。")
+
+
+def _profile_totp_provider(mk, pid):
+    """Callable returning the profile's current TOTP code (short-cached),
+    for login_chatgpt_web when no plaintext secret is available."""
+    cache = {}
+
+    def _provider():
+        now = time.time()
+        if cache.get("code") and now - float(cache.get("at") or 0) < 2.5:
+            return cache["code"]
+        data = mk.get_profile_totp(pid) or {}
+        code = str(data.get("code") or "").strip()
+        cache.update(code=code, at=now)
+        return code
+
+    return _provider
+
+
+def ensure_chatgpt_web_login(mk, pid, email, manual_timeout=600, email_profile_id=None):
+    """Make sure the Moltskin profile is logged in to ChatGPT *web*.
+
+    Re-login's OAuth authorize page assumes an existing ChatGPT session;
+    when it has expired the page lands on the login form. This drives the
+    same email -> password -> TOTP -> Continue flow as --add, using the
+    password/TOTP Moltskin has stored for the profile (the secret itself
+    never leaves Moltskin; only generated codes are fetched). Already
+    logged-in profiles return almost immediately. Returns the login tab
+    id, or None when no password is stored (the OAuth driver then decides:
+    proceed if the session is actually valid, otherwise pause on the
+    login page for a manual login). Phone/email/CAPTCHA steps wait for
+    the user in the visible window (manual_timeout) and then resume.
+    """
+    try:
+        password = mk.get_stored_password(pid)
+    except Exception:
+        password = ""
+    if not password:
+        log("  ⊘ Moltskin 配置未保存密码，跳过 ChatGPT 网页自动登录"
+            "（若该配置的浏览器会话已失效，授权页将停在登录页，请在窗口中手动登录一次）")
+        return None
+    log("  检查 ChatGPT 网页登录状态：会话失效时自动输入已存密码与 2FA 并继续…")
+    return login_chatgpt_web(mk, pid, email, password, "", manual_timeout=manual_timeout,
+                             email_profile_id=email_profile_id,
+                             totp_code_fn=_profile_totp_provider(mk, pid))
 
 
 def _stop_gui_for_write():
@@ -2220,7 +2383,7 @@ def relogin_one(args, meta):
     })
     mk.clear_profile_partial_autofill(pid)
     log("  运行期间临时关闭 Moltskin 的账号名/接码自动填充（保留已存密码/2FA 密钥），避免误填手机号或短信验证码框。")
-    log("  启动 Moltskin 浏览器并完成授权…")
+    log("  启动 Moltskin 浏览器并完成登录与授权…")
     try:
         started = mk.ensure_profile(pid)
     except Exception:
@@ -2235,6 +2398,24 @@ def relogin_one(args, meta):
     tid = None
     succeeded = False
     try:
+        # Ensure the ChatGPT *web* session first: an expired browser session
+        # would bounce the OAuth authorize page to the login form, where
+        # drive_browser_login can only stop. With stored credentials this
+        # auto-fills password + TOTP and clicks Continue; already-logged-in
+        # profiles pass through in seconds.
+        _epid = orig_email_pid or None
+        _ep_arg = str(getattr(args, "email_profile", "") or "").strip()
+        if _ep_arg and _ep_arg != "1":
+            try:
+                _items = (mk._raw_get_profiles().get("data") or {}).get("items") or []
+                for _item in _items:
+                    if _ep_arg in (str(_item.get("id") or ""), str(_item.get("name") or "")):
+                        _epid = _item.get("id") or _epid
+                        break
+            except Exception:
+                pass
+        ensure_chatgpt_web_login(mk, pid, email, manual_timeout=args.manual_timeout,
+                                 email_profile_id=_epid)
         tid, _ = drive_browser_login(mk, pid, url, email,
                                      meta.get("chatgpt_account_id") or "",
                                      meta.get("plan_type") or "", timeout=args.login_timeout,
@@ -2324,7 +2505,7 @@ def main(argv=None):
     ap.add_argument("--ensure-cards", nargs="?", const="", metavar="EMAIL[,EMAIL]",
                     help="为 OAuth 存储中缺少官方卡片的账号补建 CC Switch 官方卡片（可指定邮箱，逗号分隔；省略则检查全部）")
     ap.add_argument("--email-profile", help="Moltskin 接码邮箱配置 id/名称（自动填充邮箱验证码）")
-    ap.add_argument("--manual-timeout", type=int, default=600, help="—add 遇到手机/邮箱/人机验证时等待人工完成的秒数")
+    ap.add_argument("--manual-timeout", type=int, default=600, help="登录（含 --add 与重新登录的网页登录阶段）遇到手机/邮箱/人机验证时等待人工完成的秒数")
     ap.add_argument("--timeout", type=int, default=180, help="等待剪贴板登录链接的秒数")
     ap.add_argument("--login-timeout", type=int, default=90, help="浏览器内完成授权的超时秒数")
     ap.add_argument("--keep-profile", action="store_true", help="结束后不停止脚本启动的 Moltskin 配置")

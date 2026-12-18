@@ -97,7 +97,9 @@ supporting feature so you can see why a switch happened (and to whom).
   aggregate-view gap.)
 - **Automatic re-login** — the TUI **Account ops** action or
   `tools/relogin-moltskin.py --auto --all` drives the Moltskin browser
-  profile named after each account through the same browser OAuth flow CC
+  profile named after each account: it first completes the ChatGPT web
+  login with the profile's stored password/TOTP when the session expired,
+  then runs the same browser OAuth flow CC
   Switch uses (no device-code login; Team workspaces supported), validates
   identity, and atomically updates the CC Switch OAuth store with backup/CAS
   checks while temporarily restarting the CC Switch GUI. A clipboard mode
@@ -552,6 +554,18 @@ overwrite the new generation. `--no-restart-gui` refuses to write while the
 GUI is running instead. If a workspace ID changed for the same ChatGPT user,
 the binding is updated. Device-code login is never used (Team workspaces
 disable it).
+
+Both modes first ensure the profile's ChatGPT *web* login (the TUI `g`
+shortcut and **Account ops** use this same `--auto` path): if the browser
+session has expired, the script fills the stored password and TOTP code
+for that profile and clicks Continue, then opens the authorize link for
+the OAuth flow above; an already logged-in profile passes through in
+seconds. Profiles without a stored password skip the web login (an
+authorize page stuck on the login form then needs one manual login in
+that window). Phone-SMS verification, CAPTCHAs, and email codes without a
+bound mail profile still pause for the user in the visible window (up to
+`--manual-timeout`, default 600 s) and then resume automatically; a bound
+mail profile (`--email-profile`) auto-fills email codes.
 
 Without `--auto`: keep the CC Switch GUI open, turn off "open browser on
 login" in Auth Center (or use the pending login's "Copy link"), click
