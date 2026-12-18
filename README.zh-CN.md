@@ -194,6 +194,7 @@ codex-auto-switch pool              # 账号池：启用/优先级/门槛
 codex-auto-switch pool disable <账号>   # 排除出自动切换候选
 codex-auto-switch pool enable <账号>
 codex-auto-switch pool unflag <账号>    # 手动取消降智/capacity 标记（再次检测到仍会重新标记）
+codex-auto-switch pool detail <账号>   # 账号详情：标记原因/时间、次数、重置时间、检测历史（支持 --json）
 codex-auto-switch pool pin <账号>       # 置顶为优先目标
 codex-auto-switch switch <账号>         # 手动立即激活（+重启 daemon）
 codex-auto-switch config show       # 当前生效配置
@@ -343,6 +344,7 @@ Codex 给每个新会话打上创建者账号标签，原生续聊列表只显�
 | `p` | 置顶/取消置顶选中账号 |
 | `←`/`→` 或 `h`/`l` | 调整优先级（账号）· 循环策略 · 步进门槛（含"关"档） |
 | `S` | 打开跨账号会话列表（回车在此终端续聊；`/` 按标题/账号/ID 实时过滤，Esc 先清空过滤再退出） |
+| `i` | 打开选中账号详情面板（标记原因/时间、标记与切换次数、额度重置时间、检测历史） |
 | `d` | 立即对当前账号做降智检测（旗舰 + luna 对照四层，后台串行；完成后自动打开结果面板） |
 | `v` | 打开最近一次降智检测结果详情面板（↑↓/PgUp/PgDn/Home/End/滚轮滚动，Esc 返回） |
 | `L` | 打开事件回看浮层（最近 30 条切号/续跑/降智/告警日志，可折叠手风琴，Esc 返回） |

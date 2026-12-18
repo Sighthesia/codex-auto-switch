@@ -251,6 +251,7 @@ codex-auto-switch pool              # account pool: enabled/priority/thresholds
 codex-auto-switch pool disable <account>   # exclude from auto-switch candidates
 codex-auto-switch pool enable <account>
 codex-auto-switch pool unflag <account>    # manually cancel a degrade/capacity mark (re-detected marks reapply)
+codex-auto-switch pool detail <account>   # per-account detail: mark reason/times, counts, resets, check history (--json too)
 codex-auto-switch pool pin <account>       # preferred target whenever usable
 codex-auto-switch switch <account>         # manual activate now (+daemon restart)
 codex-auto-switch config show       # effective configuration
@@ -430,6 +431,7 @@ option only requires editing the script. Keys:
 | `PgUp`/`PgDn`/`Home`/`End`, mouse wheel | page through rows (scrollbar shown when content overflows) |
 | `←`/`→` or `h`/`l` | adjust priority (account) · cycle strategy · step quota floor (includes `off`) |
 | `S` | open cross-account sessions list (Enter resumes there; `/` filters live by title/account/ID; Esc clears filter, then exits) |
+| `i` | open the selected account's detail panel (mark reason/times, mark & switch counts, quota resets, check history) |
 | `d` | run a degrade check now on the current account (flagship + luna control, four layers, background serial; opens the result panel on completion) |
 | `v` | open the latest degrade-check result panel (↑↓/PgUp/PgDn/Home/End/wheel scroll, Esc back) |
 | `L` | open the event log panel (latest 30 switch/resume/degrade/alert entries, collapsible accordion, Esc back) |

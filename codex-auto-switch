@@ -567,7 +567,7 @@ _STR = {
         "switching": "切号中…",
         "switched": "已切换到 {email}", "switch_failed": "切换失败 rc={rc}",
         "switch_cancelled": "已取消切换",
-        "footer_help": "↑↓ 选择 · PgUp/PgDn 翻页 · 空格 开关/启用 · Enter 编辑/切换 · p 置顶 · x 删除账号 · ←→ 调节 · S 会话 · d 降智检测 · v 检测结果 · r 查询选中 · R 全部查询 · q 退出",
+        "footer_help": "↑↓ 选择 · PgUp/PgDn 翻页 · 空格 开关/启用 · i 详情 · Enter 编辑/切换 · p 置顶 · x 删除账号 · ←→ 调节 · S 会话 · d 降智检测 · v 检测结果 · r 查询选中 · R 全部查询 · q 退出",
         "saved": "{label} 已保存", "edit_cancelled": "已取消编辑", "updated": "{label} 已更新",
         "enabled_done": "{email} 已启用", "disabled_done": "{email} 已停用",
         "unflagged_done": "{email} 已取消标记",
@@ -615,7 +615,7 @@ _STR = {
         "banner_waiting": "⏳ {n} 个会话等待额度恢复 · 最早 {when}",
         "banner_waiting_simple": "⏳ {n} 个会话等待额度恢复",
         "banner_resuming": "↻ {n} 个会话正在自动续跑",
-        "keys_account": [("Tab/1-3", "切页"), ("Enter", "切换"), ("Space", "启停"), ("u", "取消标记"), ("p", "置顶"), ("←→", "优先级"),
+        "keys_account": [("Tab/1-3", "切页"), ("Enter", "切换"), ("Space", "启停"), ("i", "详情"), ("u", "取消标记"), ("p", "置顶"), ("←→", "优先级"),
                          ("r/R", "刷新"), ("x", "删除"), ("d/v", "检测"), ("S", "会话"), ("L", "事件"), ("q", "退出")],
         "keys_pending": [("Tab/1-3", "切页"), ("Enter", "继续"), ("x", "删占位"), ("q", "退出")],
         "keys_setting": [("Tab/1-3", "切页"), ("Space/Enter", "切换"), ("←→", "调整"), ("r/R", "刷新"),
@@ -728,7 +728,7 @@ _STR = {
         "switching": "Switching…",
         "switched": "Switched to {email}", "switch_failed": "Switch failed rc={rc}",
         "switch_cancelled": "Switch cancelled",
-        "footer_help": "↑↓ select · PgUp/PgDn page · Space toggle · Enter edit/switch · p pin · x delete account · ←→ adjust · S sessions · d degrade check · v check result · r query selected · R query all · q quit",
+        "footer_help": "↑↓ select · PgUp/PgDn page · Space toggle · i detail · Enter edit/switch · p pin · x delete account · ←→ adjust · S sessions · d degrade check · v check result · r query selected · R query all · q quit",
         "saved": "{label} saved", "edit_cancelled": "Edit cancelled", "updated": "{label} updated",
         "enabled_done": "{email} enabled", "disabled_done": "{email} disabled",
         "unflagged_done": "{email} unmarked",
@@ -776,7 +776,7 @@ _STR = {
         "banner_waiting": "⏳ {n} session(s) waiting for quota · earliest {when}",
         "banner_waiting_simple": "⏳ {n} session(s) waiting for quota",
         "banner_resuming": "↻ {n} session(s) auto-resuming",
-        "keys_account": [("Tab/1-3", "tabs"), ("Enter", "switch"), ("Space", "toggle"), ("u", "unflag"), ("p", "pin"), ("←→", "priority"),
+        "keys_account": [("Tab/1-3", "tabs"), ("Enter", "switch"), ("Space", "toggle"), ("i", "detail"), ("u", "unflag"), ("p", "pin"), ("←→", "priority"),
                          ("r/R", "refresh"), ("x", "delete"), ("d/v", "check"), ("S", "sessions"), ("L", "events"), ("q", "quit")],
         "keys_pending": [("Tab/1-3", "tabs"), ("Enter", "resume"), ("x", "remove"), ("q", "quit")],
         "keys_setting": [("Tab/1-3", "tabs"), ("Space/Enter", "toggle"), ("←→", "adjust"), ("r/R", "refresh"),
@@ -944,6 +944,33 @@ def save_state(st):
                 st["flagged_accounts"] = fmerged
             if cmerged or disk_cleared or local_cleared:
                 st["flagged_cleared"] = cmerged
+            # Per-account event counters: union disk+memory by max so a stale
+            # writer cannot erase marks/switches recorded by another process.
+            disk_ev = disk.get("account_events")
+            local_ev = st.get("account_events")
+            evmerged = {}
+            for src in (disk_ev, local_ev):
+                if not isinstance(src, dict):
+                    continue
+                for pid, ev in src.items():
+                    if not isinstance(ev, dict):
+                        continue
+                    cur = evmerged.setdefault(pid, {})
+                    for k, v in ev.items():
+                        if k.endswith("_marks") or k == "switches_to":
+                            try:
+                                cur[k] = max(int(cur.get(k) or 0), int(v or 0))
+                            except (TypeError, ValueError):
+                                continue
+                        elif k.endswith("_at"):
+                            try:
+                                cur[k] = max(float(cur.get(k) or 0), float(v or 0))
+                            except (TypeError, ValueError):
+                                continue
+                        else:
+                            cur[k] = v
+            if evmerged or disk_ev or local_ev:
+                st["account_events"] = evmerged
         tmp = STATE_FILE.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(st, indent=1, ensure_ascii=False), encoding="utf-8")
         os.replace(tmp, STATE_FILE)
@@ -1560,6 +1587,13 @@ def _auto_disable_account(provider_id, reason, cfg=None):
     _invalidate_quota_snapshot()
     if changed:
         log(f"EVENT account auto-disabled account=…{str(provider_id)[-8:]} reason={canon}")
+        try:
+            _st_ev = load_state()
+            _bump_account_event(_st_ev, provider_id, f"{canon}_marks",
+                                "last_mark_at", {"last_mark_reason": canon})
+            save_state(_st_ev)
+        except Exception:
+            pass
     return changed
 
 
@@ -1570,6 +1604,40 @@ def _enable_account(provider_id):
     st = load_state()
     _clear_flagged_account(st, provider_id)
     save_state(st)
+
+
+def _bump_account_event(st, pid, counter, ts_field=None, extra=None):
+    """Increment a per-account counter in a state dict (in-memory or loaded)."""
+    if not isinstance(st, dict) or not pid:
+        return
+    ae = st.get("account_events")
+    if not isinstance(ae, dict):
+        ae = {}
+        st["account_events"] = ae
+    e = ae.get(pid)
+    if not isinstance(e, dict):
+        e = {}
+    try:
+        e[counter] = int(e.get(counter) or 0) + 1
+    except (TypeError, ValueError):
+        e[counter] = 1
+    if ts_field:
+        e[ts_field] = time.time()
+    if extra:
+        e.update(extra)
+    ae[pid] = e
+
+
+def _record_switch_event(provider_id):
+    """Persist a manual-switch event for the account detail view."""
+    if not provider_id:
+        return
+    try:
+        st = load_state()
+        _bump_account_event(st, provider_id, "switches_to", "last_switch_at")
+        save_state(st)
+    except Exception:
+        pass
 
 
 def _unflag_account(provider_id):
@@ -3722,6 +3790,7 @@ def switch_and_resume(candidate, pane_ids, st, cfg, previous_email="", exec_sess
     recent.append(now)
     st["switch_times"] = recent
     st["_last_current_account"] = candidate["id"]
+    _bump_account_event(st, candidate["id"], "switches_to", "last_switch_at")
     _invalidate_quota_snapshot()
     _schedule_degrade_check(cfg)  # degrade check on the new account (watcher applies flag in cycle)
     prompt_template = cfg.get("continue_prompt", "continue")
@@ -4490,6 +4559,24 @@ def cmd_pool(args):
                   f"{' '.join(marks)}  ({pid[:8]}…)")
         return 0
     cmd = args[0]
+    if cmd == "detail" and len(args) >= 2:
+        resolved = resolve_account(args[1])
+        if not resolved:
+            return 2
+        pid, name = resolved
+        try:
+            results, _cands, _fc = scan_candidates_cached(cfg)
+        except Exception:
+            results = []
+        q = next((qq for qq in results if qq.get("id") == pid),
+                 {"id": pid, "name": name})
+        data = _account_detail_data(q, cfg)
+        if "--json" in args:
+            print(json.dumps(data, ensure_ascii=False, indent=1))
+        else:
+            for _ln in _format_account_detail(data, cfg):
+                print(_ln)
+        return 0
     if cmd in ("enable", "disable", "pin", "unpin", "unflag") and len(args) >= 2:
         resolved = resolve_account(args[1])
         if not resolved:
@@ -4556,6 +4643,7 @@ def cmd_switch(args):
         print(f"切换失败 rc={r.returncode}: {r.stdout[:300]} {r.stderr[:300]}", file=sys.stderr)
         return 1
     _invalidate_quota_snapshot()
+    _record_switch_event(pid)
     quota_now = cc_quota(pid)
     notify_switch(quota_now if quota_now and quota_now.get("ok") else candidate, cfg)
     if pin:
@@ -4796,6 +4884,158 @@ def latest_check_evidence():
     """Most recent saved check evidence (dict, path) or (None, None)."""
     items = list_check_evidence(limit=1)
     return items[0] if items else (None, None)
+
+
+def _provider_chatgpt_account_id(provider_id):
+    """ChatGPT account id bound to a provider card (for evidence matching)."""
+    try:
+        con = sqlite3.connect(f"file:{CC_DB}?mode=ro", uri=True)
+        row = con.execute("SELECT meta FROM providers WHERE id=? AND app_type='codex'",
+                          (provider_id,)).fetchone()
+        con.close()
+        if row and row[0]:
+            meta = json.loads(row[0])
+            acct = (meta.get("authBinding") or {}).get("accountId")
+            if acct:
+                return str(acct)
+    except Exception:
+        pass
+    return ""
+
+
+def _account_checks_for(email, chatgpt_account_id="", limit=200):
+    """Saved check evidence belonging to one account (newest first)."""
+    out = []
+    em = str(email or "").lower()
+    for ev, _p in list_check_evidence(limit=limit):
+        ev_em = str(ev.get("account_email") or "").lower()
+        suf = str(ev.get("account_suffix") or "")
+        if em and ev_em == em:
+            out.append(ev)
+        elif chatgpt_account_id and suf and chatgpt_account_id.endswith(suf):
+            out.append(ev)
+    return out
+
+
+def _fmt_detail_ts(ts):
+    try:
+        return time.strftime("%Y-%m-%d %H:%M", time.localtime(float(ts)))
+    except (TypeError, ValueError):
+        return "-"
+
+
+def _account_detail_data(q, cfg, st=None):
+    """Structured per-account detail for `pool detail` and the TUI `i` view."""
+    pid = q.get("id") or ""
+    name = q.get("name") or ""
+    email = q.get("email") or account_email(pid, name)
+    if st is None:
+        st = load_state()
+    acfg = account_cfg_for(q, cfg)
+    flagged_active = _flagged_active(st)
+    evts = (st.get("account_events") or {}).get(pid) or {}
+    checks = _account_checks_for(email, _provider_chatgpt_account_id(pid))
+    verdict_counts = {}
+    capacity_checks = 0
+    for ev in checks:
+        v = str(ev.get("verdict") or "unknown")
+        verdict_counts[v] = verdict_counts.get(v, 0) + 1
+        reasons = " ".join(str(r) for r in (ev.get("reasons") or [])).lower()
+        if "capacity" in reasons or "at capacity" in reasons or "overload" in reasons:
+            capacity_checks += 1
+    five_min, seven_min = effective_thresholds(q, cfg)
+    return {
+        "id": pid, "name": name, "email": email,
+        "plan": q.get("plan"), "login_at": q.get("login_at"),
+        "providers": q.get("providers"), "current": bool(q.get("current")),
+        "ok": q.get("ok"), "error": q.get("error"),
+        "enabled": acfg.get("enabled", True),
+        "disabled_reason": _disabled_mark_kind(acfg),
+        "disabled_at": acfg.get("disabled_at"),
+        "priority": acfg.get("priority", 0),
+        "pinned": bool(cfg.get("pinned_account")
+                       and matches_selector(q, cfg.get("pinned_account"))),
+        "flagged_at": flagged_active.get(pid),
+        "flagged_remaining_sec": (max(0, int(FLAGGED_ACCOUNT_TTL_SEC
+                                            - (time.time() - flagged_active[pid])))
+                                  if pid in flagged_active else None),
+        "events": dict(evts),
+        "five_used": q.get("five"), "seven_used": q.get("seven"),
+        "resets5": q.get("resets5"), "resets7": q.get("resets7"),
+        "queried_at": q.get("queried_at"),
+        "min_five_remaining": five_min, "min_seven_remaining": seven_min,
+        "snap_state": q.get("snap_state"),
+        "check_counts": verdict_counts, "capacity_check_count": capacity_checks,
+        "recent_checks": [
+            {"ts": ev.get("ts"), "verdict": ev.get("verdict"),
+             "trigger": ev.get("trigger"),
+             "reasons": [str(r)[:120] for r in (ev.get("reasons") or [])[:2]]}
+            for ev in checks[:3]],
+        "check_total": len(checks),
+    }
+
+
+def _format_account_detail(d, cfg):
+    """Plain-text lines for one account's detail (CLI pool detail / TUI i)."""
+    cur = " · 当前" if d.get("current") else ""
+    lines = [f"{d.get('email')}{cur}"]
+    _login = d.get("login_at")
+    if isinstance(_login, (int, float)) and not isinstance(_login, bool):
+        _login = _fmt_detail_ts(_login)
+    lines.append(
+        f"供应商: {d.get('id')} ({d.get('name')}) · 套餐 {d.get('plan') or '-'}"
+        f" · 登录 {_login or '-'} · 供应商数 {d.get('providers') if d.get('providers') is not None else '-'}")
+    state_lbl = s(d["snap_state"], cfg) if d.get("snap_state") else ("可用" if d.get("ok") else "不可用")
+    lines.append(f"状态: {state_lbl} · 启用: {'是' if d.get('enabled', True) else '否'}"
+                 + (f" · 错误: {d.get('error')}" if d.get("error") else ""))
+    reason = d.get("disabled_reason")
+    if reason:
+        mark_lbl = s("disabled_mark_" + reason, cfg)
+        line = (f"标记: {mark_lbl} · 标注时间 {_fmt_detail_ts(d.get('disabled_at'))}"
+                f" · 标记时间 {_fmt_detail_ts(d.get('flagged_at'))}")
+        if d.get("flagged_at"):
+            rem = int(d.get("flagged_remaining_sec") or 0)
+            line += f" · 剩余 {rem // 3600}h{rem % 3600 // 60}m"
+        lines.append(line)
+    else:
+        lines.append("标记: 无")
+    ev = d.get("events") or {}
+    lines.append(
+        f"次数: capacity标记 {ev.get('capacity_marks', 0)} 次"
+        f" · 降智 {ev.get('degraded_marks', 0)} 次"
+        f" · 已标记 {ev.get('flagged_marks', 0)} 次"
+        f" · 切换到此账号 {ev.get('switches_to', 0)} 次")
+    lines.append(
+        f"上次标记: {_fmt_detail_ts(ev.get('last_mark_at'))}"
+        f" ({ev.get('last_mark_reason') or '-'})"
+        f" · 上次切换: {_fmt_detail_ts(ev.get('last_switch_at'))}")
+    def _rem(used):
+        return ("%.0f%%" % max(0.0, 100.0 - float(used))
+                if isinstance(used, (int, float)) and not isinstance(used, bool) else "-")
+    lines.append(
+        f"额度: 5h 剩 {_rem(d.get('five_used'))} · 重置 {short_reset(d.get('resets5'), cfg)}"
+        f" ({d.get('resets5') or '-'})"
+        f" · 7d 剩 {_rem(d.get('seven_used'))} · 重置 {short_reset(d.get('resets7'), cfg)}"
+        f" ({d.get('resets7') or '-'})")
+    lines.append(f"查询时间: {_fmt_detail_ts(d.get('queried_at'))}")
+    lines.append(
+        f"门槛: 优先级 {d.get('priority', 0)}"
+        f" · 5h剩≥{fmt_floor(d.get('min_five_remaining'), cfg)}"
+        f" · 周剩≥{fmt_floor(d.get('min_seven_remaining'), cfg)}"
+        f" · 置顶: {'是' if d.get('pinned') else '否'}")
+    cc = d.get("check_counts") or {}
+    lines.append(
+        f"检测历史: 共 {d.get('check_total', 0)} 次"
+        f" · 正常 {cc.get('healthy', 0) + cc.get('normal', 0)}"
+        f" · 降智 {cc.get('degraded', 0)}（其中 capacity {d.get('capacity_check_count', 0)}）"
+        f" · 可疑 {cc.get('suspicious', 0)}"
+        f" · 证据不足 {cc.get('inconclusive', 0)}"
+        f" · 失败 {cc.get('error', 0)}")
+    for rc in d.get("recent_checks") or []:
+        vlbl = VERDICT_LABELS.get(rc.get("verdict"), rc.get("verdict"))
+        r0 = (rc.get("reasons") or [""])[0]
+        lines.append(f"  {rc.get('ts')} {vlbl} ({rc.get('trigger')}) {r0}")
+    return lines
 
 
 def _is_overloaded(row):
@@ -5828,6 +6068,7 @@ def _degrade_check_worker(holder, target_pid=None, target_email=None):
             if r.returncode != 0:
                 raise _CheckUnavailable(f"切换到目标账号失败 (rc={r.returncode})")
             holder["switched_to"] = target_pid
+            _record_switch_event(target_pid)
         script = _degrade_script_path()
         if script is None:
             raise _CheckUnavailable("未找到降智检测脚本 codex-auto-switch-degrade")
@@ -5891,6 +6132,7 @@ def _tui_switch_worker(holder, provider_id, email):
         if r.returncode != 0:
             holder["result"] = ("err", str(r.returncode))
             return
+        _record_switch_event(str(provider_id))
         cfg = load_config()
         restart_ok = True
         if cfg.get("restart_daemon", True):
@@ -6516,6 +6758,10 @@ def run_tui():
         event_cursor = 0
         event_scroll = 0
         event_hitboxes = []
+        detail_overlay = False
+        detail_lines = []
+        detail_title = ""
+        detail_scroll = 0
         sys_state = {"autostart": autostart_state(), "active": service_active(), "check": None}
         update_worker = {"thread": None, "result": None}
         model_catalog = {"thread": None, "models": None, "ts": 0.0}
@@ -7298,6 +7544,30 @@ def run_tui():
             cv.keybar(h - 1, s("keys_overlay_result", cfg_l))
             stdscr.refresh()
 
+        def draw_detail_overlay():
+            nonlocal detail_scroll
+            h, w = stdscr.getmaxyx()
+            _apply_clear()
+            stdscr.erase()
+            cfg_l = _cfg_now()
+            total = len(detail_lines)
+            view_h = max(1, h - 3)
+            detail_scroll = max(0, min(detail_scroll, max(0, total - view_h)))
+            pos = f"{detail_scroll + 1}/{total}" if total else "0/0"
+            left_x = cv.segs(0, 0, [(detail_title, theme.accent_bold),
+                                    ("  " + pos, theme.muted)])
+            cv.hline(1, 0)
+            rpad = 2 if total > view_h else 0
+            for i, line in enumerate(detail_lines[detail_scroll:detail_scroll + view_h]):
+                cv.segs(2 + i, 0, [("  ", theme.text),
+                                   (trunc_disp(line, max(10, w - 2 - rpad)), theme.text)],
+                        right_pad=rpad)
+            if total == 0:
+                safe(2, 0, "-", theme.muted)
+            cv.scrollbar(2, h - 1, detail_scroll, view_h, total)
+            cv.keybar(h - 1, s("keys_overlay_result", cfg_l))
+            stdscr.refresh()
+
         def draw_sessions():
             nonlocal sess_start
             h, w = stdscr.getmaxyx()
@@ -7612,6 +7882,40 @@ def run_tui():
                         message = s("refreshed", load_config())
                 worker["results"] = worker["cands"] = None
                 last_load_at = time.time()
+            if detail_overlay:
+                try:
+                    stdscr.timeout(-1)
+                except Exception:
+                    pass
+                draw_detail_overlay()
+                ch = stdscr.getch()
+                if ch == -1:
+                    continue
+                if ch == curses.KEY_RESIZE:
+                    _request_clear()
+                    continue
+                _hh, _ww = stdscr.getmaxyx()
+                _view = max(1, _hh - 3)
+                _maxs = max(0, len(detail_lines) - _view)
+                if ch in (27, ord("q"), ord("i")):
+                    detail_overlay = False
+                    _request_clear()
+                    dirty = True
+                    continue
+                if ch in (curses.KEY_DOWN, ord("j")):
+                    detail_scroll = min(_maxs, detail_scroll + 1)
+                elif ch in (curses.KEY_UP, ord("k")):
+                    detail_scroll = max(0, detail_scroll - 1)
+                elif ch == curses.KEY_NPAGE:
+                    detail_scroll = min(_maxs, detail_scroll + max(1, _hh - 4))
+                elif ch == curses.KEY_PPAGE:
+                    detail_scroll = max(0, detail_scroll - max(1, _hh - 4))
+                elif ch == curses.KEY_HOME:
+                    detail_scroll = 0
+                elif ch == curses.KEY_END:
+                    detail_scroll = _maxs
+                dirty = True
+                continue
             if event_overlay:
                 try:
                     stdscr.timeout(-1)
@@ -8115,6 +8419,15 @@ def run_tui():
                     _sync_local_view()
                     message = s("unflagged_done", cfg).format(
                         email=account_email(q['id'], q.get('name','')))
+                elif ch == ord("i"):  # i: account detail
+                    _dd = _account_detail_data(q, cfg, st=load_state())
+                    detail_lines = _format_account_detail(_dd, cfg)
+                    detail_title = q.get("email") or account_email(q["id"], q.get("name", ""))
+                    detail_scroll = 0
+                    detail_overlay = True
+                    _request_clear()
+                    dirty = True
+                    continue
                 elif ch == ord("p"):
                     raw = load_raw_config()
                     raw["pinned_account"] = None if (cfg.get("pinned_account") and matches_selector(q, cfg.get("pinned_account"))) else q["id"]
