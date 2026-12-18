@@ -424,6 +424,7 @@ option only requires editing the script. Keys:
 | `↑`/`↓` or `j`/`k` | select account or setting |
 | `Space` | account: enable/disable · bool setting: toggle |
 | `Enter` | account: manual switch (with confirmation) · bool: toggle · enum/int: cycle · prompt text: edit (blank = auto/none) · action rows (check updates / service / **Account ops** / **Degrade check**) run |
+| `g` | login-expired account: start its re-login directly in the background (`--auto --account <email>`); stage logs stream on the message line and that account's quota refreshes on success (shown in the key bar when selected) |
 | `r` | query the selected account (or current account when a non-account row is selected); spinner shows on that row |
 | `R` | query all accounts (spinner on every row) |
 | `p` | pin/unpin selected account |

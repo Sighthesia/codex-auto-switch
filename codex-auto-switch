@@ -590,6 +590,8 @@ _STR = {
         "row_account_ops": "账号维护",
         "relogin_hint": "按 Enter 自动重登录",
         "relogin_running": "正在自动重登录…",
+        "relogin_running_one": "正在重登录 {email}…",
+        "relogin_not_expired": "{email} 登录未失效，无需重登录",
         "relogin_none": "没有失效账号",
         "relogin_done": "重登录完成：{summary}",
         "relogin_failed": "重登录失败: {err}",
@@ -698,6 +700,9 @@ _STR = {
         "banner_resuming": "↻ {n} 个会话正在自动续跑",
         "keys_account": [("Tab/1-3", "切页"), ("Enter", "切换"), ("Space", "启停"), ("i", "详情"), ("u", "取消标记"), ("p", "置顶"), ("←→", "优先级"),
                          ("r/R", "刷新"), ("x", "删除"), ("d/v", "检测"), ("S", "会话"), ("L", "事件"), ("q", "退出")],
+        "keys_account_expired": [("Tab/1-3", "切页"), ("g", "重登录"), ("Enter", "切换"), ("Space", "启停"), ("i", "详情"), ("u", "取消标记"),
+                                 ("p", "置顶"), ("←→", "优先级"), ("r/R", "刷新"), ("x", "删除"), ("d/v", "检测"),
+                                 ("S", "会话"), ("L", "事件"), ("q", "退出")],
         "keys_pending": [("Tab/1-3", "切页"), ("Enter", "继续"), ("x", "删占位"), ("q", "退出")],
         "keys_setting": [("Tab/1-3", "切页"), ("Space/Enter", "切换"), ("←→", "调整"), ("r/R", "刷新"),
                          ("d/v", "检测"), ("S", "会话"), ("L", "事件"), ("q", "退出")],
@@ -755,6 +760,8 @@ _STR = {
         "row_account_ops": "Account ops",
         "relogin_hint": "Press Enter to run",
         "relogin_running": "Re-logging in…",
+        "relogin_running_one": "Re-logging in {email}…",
+        "relogin_not_expired": "{email} login is valid; no re-login needed",
         "relogin_none": "No expired accounts",
         "relogin_done": "Re-login finished: {summary}",
         "relogin_failed": "Re-login failed: {err}",
@@ -863,6 +870,9 @@ _STR = {
         "banner_resuming": "↻ {n} session(s) auto-resuming",
         "keys_account": [("Tab/1-3", "tabs"), ("Enter", "switch"), ("Space", "toggle"), ("i", "detail"), ("u", "unflag"), ("p", "pin"), ("←→", "priority"),
                          ("r/R", "refresh"), ("x", "delete"), ("d/v", "check"), ("S", "sessions"), ("L", "events"), ("q", "quit")],
+        "keys_account_expired": [("Tab/1-3", "tabs"), ("g", "re-login"), ("Enter", "switch"), ("Space", "toggle"), ("i", "detail"),
+                                 ("u", "unflag"), ("p", "pin"), ("←→", "priority"), ("r/R", "refresh"), ("x", "delete"),
+                                 ("d/v", "check"), ("S", "sessions"), ("L", "events"), ("q", "quit")],
         "keys_pending": [("Tab/1-3", "tabs"), ("Enter", "resume"), ("x", "remove"), ("q", "quit")],
         "keys_setting": [("Tab/1-3", "tabs"), ("Space/Enter", "toggle"), ("←→", "adjust"), ("r/R", "refresh"),
                          ("d/v", "check"), ("S", "sessions"), ("L", "events"), ("q", "quit")],
@@ -4292,9 +4302,21 @@ def _fmt_rel_age(ts, cfg):
 
 def _unavail_key(q):
     err = str(q.get("error") or "")
-    if "expired" in err.lower() or "失效" in err or "invalid" in err.lower():
+    low = err.lower()
+    if ("expired" in low or "失效" in err or "过期" in err
+            or "invalid" in low or "login_expired" in low):
         return "st_unavail_expired"
     return "st_unavail_nodata"
+
+def _account_login_expired(q):
+    """True when a row's last quota result says its login expired."""
+    if not isinstance(q, dict) or q.get("_pending"):
+        return False
+    if q.get("ok"):
+        return False
+    if q.get("snap_state") == "st_unavail_expired":
+        return True
+    return _unavail_key(q) == "st_unavail_expired"
 
 def _unavail_label(q, cfg):
     return s(_unavail_key(q), cfg)
@@ -7075,7 +7097,8 @@ def run_tui():
                 mc["thread"] = t
                 t.start()
             return mc["models"] or []
-        relogin_worker = {"thread": None, "result": None}
+        relogin_worker = {"thread": None, "result": None, "email": "", "pid": "",
+                          "stage": "", "started_at": 0}
         add_worker = {"thread": None, "result": None}
         delete_worker = {"thread": None, "result": None}
         degrade_worker = {"thread": None, "result": None}
@@ -7248,6 +7271,8 @@ def run_tui():
             if kind == "account":
                 if focused_row["q"].get("_pending"):
                     return s("keys_pending", cfg_now)
+                if _account_login_expired(focused_row["q"]):
+                    return s("keys_account_expired", cfg_now)
                 return s("keys_account", cfg_now)
             if kind in ("bool", "enum", "int", "spin", "text", "check", "autostart"):
                 return s("keys_setting", cfg_now)
@@ -7642,6 +7667,33 @@ def run_tui():
             degrade_worker["thread"] = t
             t.start()
             message = s("degrade_running", cfg_now)
+
+        def start_relogin(target_email=None, target_pid=None):
+            """Run the re-login helper for one account (or all expired ones)."""
+            nonlocal message
+            cfg_now = load_config()
+            script = _relogin_script_path()
+            if script is None:
+                message = s("relogin_missing", cfg_now)
+                return False
+            if relogin_worker["thread"] is not None:
+                _running_email = (relogin_worker.get("email") or "").strip()
+                message = (s("relogin_running_one", cfg_now).format(email=_running_email)
+                           if _running_email else s("relogin_running", cfg_now))
+                return False
+            relogin_worker["result"] = None
+            relogin_worker["email"] = (target_email or "").strip()
+            relogin_worker["pid"] = target_pid or ""
+            relogin_worker["stage"] = ""
+            relogin_worker["started_at"] = time.time()
+            _otel = _script_config_args(_script_schema(script), cfg_now)
+            t = threading.Thread(target=_relogin_worker,
+                                 args=(relogin_worker, script, target_email, _otel), daemon=True)
+            relogin_worker["thread"] = t
+            t.start()
+            message = (s("relogin_running_one", cfg_now).format(email=relogin_worker["email"])
+                       if relogin_worker["email"] else s("relogin_running", cfg_now))
+            return True
 
         def draw_result_overlay():
             nonlocal result_cursor, result_scroll, result_hitboxes
@@ -8139,12 +8191,36 @@ def run_tui():
                 relogin_worker["thread"] = None
                 status, detail = relogin_worker["result"] or ("err", "")
                 cfg_now = load_config()
+                _rl_email = (relogin_worker.get("email") or "").strip()
+                _rl_pid = (relogin_worker.get("pid") or "").strip()
                 if status == "ok":
                     message = s("relogin_done", cfg_now).format(summary=detail)
+                    # Refresh the re-logged account so its row stops showing
+                    # "login expired" without a full live scan of every card.
+                    _rl_row = next((qq for qq in results
+                                    if _rl_pid and qq.get("id") == _rl_pid), None)
+                    if _rl_row is None and _rl_email:
+                        _rl_row = next((qq for qq in results
+                                        if not qq.get("_pending")
+                                        and (qq.get("email")
+                                             or account_email(qq.get("id"), qq.get("name", "")))
+                                        .lower() == _rl_email.lower()), None)
+                    if _rl_row and _rl_row["id"] not in single_jobs:
+                        _rl_qpid = _rl_row["id"]
+                        loading_ids.add(_rl_qpid)
+                        _rl_holder = {"result": None, "error": None}
+                        _rl_t = threading.Thread(target=_single_quota_worker,
+                                                 args=(_rl_holder, _rl_qpid), daemon=True)
+                        _rl_holder["thread"] = _rl_t
+                        single_jobs[_rl_qpid] = _rl_holder
+                        _rl_t.start()
                 elif status == "none":
                     message = s("relogin_none", cfg_now)
                 else:
                     message = s("relogin_failed", cfg_now).format(err=detail)
+                relogin_worker["email"] = ""
+                relogin_worker["pid"] = ""
+                relogin_worker["stage"] = ""
             if add_worker["thread"] is not None and not add_worker["thread"].is_alive():
                 add_worker["thread"].join()
                 add_worker["thread"] = None
@@ -8201,7 +8277,12 @@ def run_tui():
                                   (relogin_worker, "relogin_running"),
                                   (delete_worker, "delete_running"), (degrade_worker, "degrade_running")):
                 if _w["thread"] is not None:
-                    _stage = _w.get("stage") or s(_fallback, _cfg_now())
+                    _fb_cfg = _cfg_now()
+                    if _fallback == "relogin_running" and _w.get("email"):
+                        _fb = s("relogin_running_one", _fb_cfg).format(email=_w["email"])
+                    else:
+                        _fb = s(_fallback, _fb_cfg)
+                    _stage = _w.get("stage") or _fb
                     _el = time.time() - (_w.get("started_at") or time.time())
                     _spin = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[int(time.time() * 8) % 10]
                     message = f"{_spin} {_stage} ({int(_el // 60)}:{int(_el % 60):02d})"
@@ -8801,6 +8882,12 @@ def run_tui():
                     _sync_local_view()
                     message = s("disabled_done" if acfg.get("enabled", True) else "enabled_done", cfg).format(
                         email=account_email(q['id'], q.get('name','')))
+                elif ch in (ord("g"), ord("G")):  # g: re-login an expired account
+                    _gemail = q.get("email") or account_email(q["id"], q.get("name", ""))
+                    if not _account_login_expired(q):
+                        message = s("relogin_not_expired", cfg).format(email=_gemail)
+                    else:
+                        start_relogin(_gemail, q["id"])
                 elif ch == ord("u"):  # u: manually cancel detection mark
                     _unflag_account(q["id"])
                     _sync_local_view()
@@ -8941,11 +9028,11 @@ def run_tui():
                     action_targets["account_ops"] = _vals[(_idx + _step) % len(_vals)]
                 elif ch in (curses.KEY_ENTER, 10, 13, 32):
                     script = _relogin_script_path()
-                    _otel = _script_config_args(_script_schema(script), cfg)
                     _otgt = action_targets.get("account_ops")
                     if script is None:
                         message = s("relogin_missing", cfg)
                     elif _otgt == "__add__":
+                        _otel = _script_config_args(_script_schema(script), cfg)
                         if add_worker["thread"] is not None:
                             message = s("add_running", cfg)
                         else:
@@ -8969,16 +9056,8 @@ def run_tui():
                                 active_tab = 0
                                 tab_sel[0] = len(results)  # jump to the pending placeholder row on Accounts tab
                                 message = s("add_running", cfg)
-                    elif relogin_worker["thread"] is not None:
-                        message = s("relogin_running", cfg)
                     else:
-                        import threading as _th
-                        relogin_worker["result"] = None
-                        t = _th.Thread(target=_relogin_worker,
-                                       args=(relogin_worker, script, _otgt, _otel), daemon=True)
-                        relogin_worker["thread"] = t
-                        t.start()
-                        message = s("relogin_running", cfg)
+                        start_relogin(_otgt)
             elif row["kind"] == "action" and row.get("key") == "degrade_check":
                 if ch in (curses.KEY_LEFT, ord("h"), curses.KEY_RIGHT, ord("l")):
                     _opts = _degrade_target_options(cfg)
