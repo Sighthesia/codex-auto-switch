@@ -1010,9 +1010,25 @@ def drive_browser_login(mk, pid, url, email, expected_ws, plan_type, timeout=90,
     phone_tel_seen = ""
     phone_tel_since = 0.0
     totp_cache = {}
+    _chrome_errs = 0
     while time.time() < deadline:
         u, text = _page_state(mk, pid, tid)
         low = text.lower()
+        if u.startswith("chrome-error://"):
+            _chrome_errs += 1
+            if _chrome_errs > 3:
+                raise ReloginError(
+                    "浏览器授权页连接反复失败（chrome-error），请检查 Moltskin/Clash 代理后重新运行同一命令")
+            log(f"  WARN 授权页连接失败（chrome-error，第{_chrome_errs}次），重新导航…")
+            try:
+                mk.call(f"/profiles/{pid}/pages/navigate", "POST",
+                        {"url": url, "target_id": tid,
+                         "wait_until": "load", "timeout": 30}, timeout=40)
+            except Exception:
+                pass
+            time.sleep(1.5)
+            continue
+        _chrome_errs = 0
         # Do not repeat a click while the SPA is still navigating to the next step.
         def _act_throttled():
             return (u == last_action_url and time.time() - last_action_at < 2.0)
@@ -1238,10 +1254,13 @@ def _wait_js_state(mk, pid, tid, timeout=25, poll=0.5, exc_out=None):
         if(location.hostname!=='chatgpt.com') return false;
         const p=location.pathname||'';
         if(p.indexOf('/auth')===0 || p.indexOf('/auth/')>=0) return false;
+        const loginBtn=btns.some(b=>/^(log in|sign in|登录)$/i.test(norm(b.innerText)));
         const newchat=btns.some(b=>/^(new chat|新聊天|新建聊天|new thread)$/i.test(norm(b.innerText)));
         const prof=btns.some(b=>b.getAttribute('data-testid')==='accounts-profile-button' ||
           /profile|account menu|个人|账户|账号菜单/i.test(b.getAttribute('aria-label')||''));
-        return newchat || prof;
+        // The logged-out landing page also shows a "New chat" link, so a
+        // visible Log in button must veto the logged-in markers.
+        return (newchat || prof) && !loginBtn;
       })();
       return JSON.stringify({
         url:location.href, path:location.pathname, title:document.title,
@@ -1311,14 +1330,29 @@ def _fill_input(mk, pid, tid, selector, value):
 def _click_continue(mk, pid, tid, patterns="^Continue$|^继续$|^Verify$|^验证$"):
     # Visibility uses computed style + rect: offsetParent is null for buttons
     # inside fixed/sticky bottom bars, which used to make Continue unfindable.
+    # Candidate ranking: a page-level "Log in" button earlier in the DOM must
+    # not shadow the actual submit ("Continue") inside the login modal's
+    # form/dialog, so prefer form/dialog submit buttons, then pattern order.
     expr = ("""(()=>{""" + _VIS_JS + """
-      const re = new RegExp(%s);
+      const alts = %s.split('|').map(p=>new RegExp(p));
       const norm=s=>(s||'').replace(/\\s+/g,' ').trim();
       const bs=[...document.querySelectorAll('button,[role=button],input[type=submit]')]
         .filter(b=>isVis(b) && !b.disabled && b.getAttribute('aria-disabled')!=='true');
       const main = bs.filter(b=>!b.closest('header,nav'));
       const pool = main.length ? main : bs;
-      const b = pool.find(x=>re.test(norm(x.innerText||x.value||'')));
+      const cands = [];
+      pool.forEach((x,i)=>{
+        const t = norm(x.innerText||x.value||'');
+        let ai = -1;
+        for(let k=0;k<alts.length;k++){ if(alts[k].test(t)){ ai=k; break; } }
+        if(ai<0) return;
+        cands.push({el:x, i, ai,
+          form: x.closest('form') ? 0 : 1,
+          dlg: x.closest('[role=dialog],dialog') ? 0 : 1,
+          sub: (x.getAttribute('type')||'').toLowerCase()==='submit' ? 0 : 1});
+      });
+      cands.sort((a,b)=>(a.form-b.form)||(a.dlg-b.dlg)||(a.sub-b.sub)||(a.ai-b.ai)||(a.i-b.i));
+      const b = cands.length ? cands[0].el : null;
       if(b){b.click();return norm(b.innerText||b.value||'');}
       return 'none';})()""") % json.dumps(patterns)
     return mk.js(pid, tid, expr)
@@ -1431,6 +1465,11 @@ def login_chatgpt_web(mk, pid, email, password, totp_secret, manual_timeout=600,
         if _cand and (_u.startswith("https://chatgpt.com") or "auth.openai.com" in _u):
             try:
                 mk.js(pid, _cand, "1+1")
+                # A dead error page also answers "1+1"; only reuse a page
+                # whose real document loaded (list URL can be stale).
+                _u2, _t2 = _page_state(mk, pid, _cand)
+                if _u2.startswith("chrome-error://"):
+                    continue
                 tid = _cand
                 log("  复用已有的登录页面继续登录")
                 break
@@ -1450,6 +1489,7 @@ def login_chatgpt_web(mk, pid, email, password, totp_secret, manual_timeout=600,
     _PASS_BTN = "^Continue$|^继续$|^Log in$|^登录$|^Sign in$|^Next$|^下一步$"
     _CODE_BTN = "^Continue$|^继续$|^Verify$|^验证$|^Submit$|^提交$|^Log in$|^登录$"
     invalid_attempts = 0
+    _chrome_errs = 0
     last_manual_clicked = ""
     last_submitted_code = ""
     last_submit_ts = 0.0
@@ -1521,15 +1561,33 @@ def login_chatgpt_web(mk, pid, email, password, totp_secret, manual_timeout=600,
             time.sleep(0.5)
             continue
         if url.startswith("chrome-error://"):
-            # Dead-connection error page (proxy reset etc.): reload and
-            # let the next poll re-read the recovered page.
-            log("  WARN 页面连接失败（chrome-error），重新加载…")
-            try:
-                mk.js(pid, tid, "location.reload()")
-            except Exception:
-                pass
+            # Dead-connection error page (proxy reset etc.): JS reload is
+            # a no-op on chrome-error documents, so recover via the
+            # navigate API, and after repeated failures abandon the tab
+            # and open a fresh login page.
+            _chrome_errs += 1
+            if _chrome_errs > 3:
+                log("  WARN 页面连接反复失败（chrome-error），重新打开登录页面…")
+                tid = mk.new_page(pid, "https://chatgpt.com/", background=False)
+                last_action = 0.0
+                last_url = ""
+                manual_key = None
+                manual_deadline = None
+                _chrome_errs = 0
+            else:
+                log(f"  WARN 页面连接失败（chrome-error，第{_chrome_errs}次），重新导航…")
+                try:
+                    mk.call(f"/profiles/{pid}/pages/navigate", "POST",
+                            {"url": "https://chatgpt.com/", "target_id": tid,
+                             "wait_until": "load", "timeout": 30}, timeout=40)
+                except Exception:
+                    try:
+                        mk.js(pid, tid, "location.reload()")
+                    except Exception:
+                        pass
             time.sleep(2.0)
             continue
+        _chrome_errs = 0
         path = str(st.get("path") or "")
         # Positive logged-in marker + stable double-check: the login SPA
         # briefly renders no inputs while navigating email -> password, which

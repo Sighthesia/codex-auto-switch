@@ -41,7 +41,8 @@ class FakeMK:
          "code_val": "", "tel_val": "", "logged_in": True},
     ]
 
-    def __init__(self, password="stored-pw", totp_code="654321"):
+    def __init__(self, password="stored-pw", totp_code="654321",
+                 chrome_first=False, pages=None, page_urls=None):
         self.stage = 0
         self.filled = {}
         self.clicks = 0
@@ -50,6 +51,10 @@ class FakeMK:
         self._password = password
         self._totp_code = totp_code
         self.totp_calls = 0
+        self.chrome_first = chrome_first
+        self._pages = pages
+        self.page_urls = page_urls or {}
+        self.navigate_calls = 0
 
     # -- surface used by ensure_chatgpt_web_login ---------------------------
     def get_stored_password(self, pid):
@@ -64,6 +69,8 @@ class FakeMK:
     # -- surface used by login_chatgpt_web ----------------------------------
     def list_pages(self, pid):
         self.pages_listed = True
+        if self._pages is not None:
+            return list(self._pages)
         return [{"target_id": "t1", "url": "https://chatgpt.com/"}]
 
     def new_page(self, pid, url, background=True):
@@ -73,6 +80,16 @@ class FakeMK:
         expr = str(expr or "")
         if expr.strip() == "1+1":
             return "2"
+        if "title:document.title" in expr and "code_val" not in expr:
+            # _page_state probe: report this tab's real document URL.
+            return json.dumps({"url": self.page_urls.get(tid, "https://chatgpt.com/"),
+                               "title": "t", "text": ""})
+        if self.chrome_first and "login_btn" in expr and "code_val" in expr:
+            return json.dumps({
+                "url": "chrome-error://chromewebdata/", "path": "", "title": "err",
+                "text": "", "login_btn": False, "email": False, "password": False,
+                "code_input": False, "code_val": "", "tel_val": "",
+                "logged_in": False})
         if "new RegExp" in expr:  # _click_continue
             self.clicks += 1
             self.stage = min(self.stage + 1, len(self.STAGES) - 1)
@@ -86,6 +103,10 @@ class FakeMK:
         return "none"
 
     def call(self, path, method="GET", body=None, timeout=30, retry=True):
+        if path.endswith("/pages/navigate"):
+            self.navigate_calls += 1
+            self.chrome_first = False
+            return {}
         if path.endswith("/pages/fill"):
             self.filled[self.tagged] = (body or {}).get("value", "")
             return {}
@@ -173,5 +194,26 @@ provider = mod._profile_totp_provider(mk5, "pf1")
 assert provider() == "999999"
 assert provider() == "999999"
 assert mk5.totp_calls == 1, mk5.totp_calls
+
+# ---- 6. logged-out homepage must not pass the logged-in check ------------
+import inspect
+_src = inspect.getsource(mod._wait_js_state)
+assert "!loginBtn" in _src, "loggedIn detection lost its Log-in-button veto"
+
+# ---- 7. chrome-error page recovers via navigate instead of JS reload ----
+mk7 = FakeMK(password="stored-pw", totp_code="654321", chrome_first=True)
+tid7 = mod.ensure_chatgpt_web_login(mk7, "pf1", "user@example.com", manual_timeout=60)
+assert tid7 == "t1"
+assert mk7.navigate_calls >= 1, mk7.navigate_calls
+assert [v for k, v in mk7.filled.items() if "type=email" in k] == ["user@example.com"]
+
+# ---- 8. reuse skips a dead (chrome-error) page for the healthy one -------
+mk8 = FakeMK(password="stored-pw", totp_code="654321",
+             pages=[{"target_id": "dead", "url": "https://auth.openai.com/log-in"},
+                    {"target_id": "good", "url": "https://chatgpt.com/"}],
+             page_urls={"dead": "chrome-error://chromewebdata/",
+                        "good": "https://chatgpt.com/"})
+tid8 = mod.ensure_chatgpt_web_login(mk8, "pf1", "user@example.com", manual_timeout=60)
+assert tid8 == "good", tid8
 
 print("ALL RELOGIN WEB LOGIN TESTS PASSED")
