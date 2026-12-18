@@ -521,6 +521,8 @@ _STR = {
         "row_degrade_result": "检测结果",
         "degrade_result_hint": "Enter 或 v 查看最近一次详情",
         "degrade_result_none": "暂无检测结果",
+        "detail_title": "账号详情",
+        "detail_title_short": "详情",
         "degrade_running": "正在降智检测…",
         "degrade_busy": "检测进行中，请稍候",
         "degrade_skipped": "已跳过降智检测：{reason}",
@@ -624,6 +626,7 @@ _STR = {
         "keys_action_target": [("Tab/1-3", "切页"), ("Enter", "执行"), ("←→", "选对象"), ("r/R", "刷新"), ("S", "会话"), ("L", "事件"), ("q", "退出")],
         "keys_info": [("Tab/1-3", "切页"), ("↑↓", "选择"), ("r/R", "刷新"), ("d/v", "检测"), ("S", "会话"), ("L", "事件"), ("q", "退出")],
         "keys_overlay_result": [("↑↓/jk", "移动"), ("Enter/←→", "展开收起"), ("Tab", "下条"), ("e", "全部展收"), ("PgUp/PgDn", "翻页"), ("Esc", "返回")],
+        "keys_overlay_detail": [("↑↓/jk", "滚动"), ("PgUp/PgDn", "翻页"), ("Home/End", "首尾"), ("Esc/i", "返回")],
         "keys_overlay_sess": [("↑↓/jk", "选择"), ("Enter", "续聊"), ("/", "过滤"), ("Esc", "返回")],
     },
     "en": {
@@ -682,6 +685,8 @@ _STR = {
         "row_degrade_result": "Check results",
         "degrade_result_hint": "Enter or v: latest result details",
         "degrade_result_none": "No check result yet",
+        "detail_title": "Account detail",
+        "detail_title_short": "Detail",
         "degrade_running": "Running degrade check…",
         "degrade_busy": "A check is already running",
         "degrade_skipped": "Degrade check skipped: {reason}",
@@ -785,6 +790,7 @@ _STR = {
         "keys_action_target": [("Tab/1-3", "tabs"), ("Enter", "run"), ("←→", "target"), ("r/R", "refresh"), ("S", "sessions"), ("L", "events"), ("q", "quit")],
         "keys_info": [("Tab/1-3", "tabs"), ("↑↓", "select"), ("r/R", "refresh"), ("d/v", "check"), ("S", "sessions"), ("L", "events"), ("q", "quit")],
         "keys_overlay_result": [("↑↓/jk", "move"), ("Enter/←→", "toggle"), ("Tab", "next"), ("e", "all"), ("PgUp/PgDn", "page"), ("Esc", "back")],
+        "keys_overlay_detail": [("↑↓/jk", "scroll"), ("PgUp/PgDn", "page"), ("Home/End", "top/bottom"), ("Esc/i", "back")],
         "keys_overlay_sess": [("↑↓/jk", "select"), ("Enter", "resume"), ("/", "filter"), ("Esc", "back")],
     },
 }
@@ -4944,11 +4950,22 @@ def _account_detail_data(q, cfg, st=None):
         if "capacity" in reasons or "at capacity" in reasons or "overload" in reasons:
             capacity_checks += 1
     five_min, seven_min = effective_thresholds(q, cfg)
+    if not q.get("ok"):
+        state_key = q.get("snap_state") or _unavail_key(q)
+    elif not acfg.get("enabled", True):
+        state_key = ("st_disabled_mark" if _disabled_mark_kind(acfg) else "st_disabled")
+    elif q.get("snap_state"):
+        state_key = q.get("snap_state")
+    elif q.get("current"):
+        state_key = "st_current"
+    else:
+        state_key = "st_usable"
     return {
         "id": pid, "name": name, "email": email,
         "plan": q.get("plan"), "login_at": q.get("login_at"),
         "providers": q.get("providers"), "current": bool(q.get("current")),
         "ok": q.get("ok"), "error": q.get("error"),
+        "state_key": state_key,
         "enabled": acfg.get("enabled", True),
         "disabled_reason": _disabled_mark_kind(acfg),
         "disabled_at": acfg.get("disabled_at"),
@@ -4975,66 +4992,252 @@ def _account_detail_data(q, cfg, st=None):
     }
 
 
-def _format_account_detail(d, cfg):
-    """Plain-text lines for one account's detail (CLI pool detail / TUI i)."""
-    cur = " · 当前" if d.get("current") else ""
-    lines = [f"{d.get('email')}{cur}"]
-    _login = d.get("login_at")
-    if isinstance(_login, (int, float)) and not isinstance(_login, bool):
-        _login = _fmt_detail_ts(_login)
-    lines.append(
-        f"供应商: {d.get('id')} ({d.get('name')}) · 套餐 {d.get('plan') or '-'}"
-        f" · 登录 {_login or '-'} · 供应商数 {d.get('providers') if d.get('providers') is not None else '-'}")
-    state_lbl = s(d["snap_state"], cfg) if d.get("snap_state") else ("可用" if d.get("ok") else "不可用")
-    lines.append(f"状态: {state_lbl} · 启用: {'是' if d.get('enabled', True) else '否'}"
-                 + (f" · 错误: {d.get('error')}" if d.get("error") else ""))
+_PROVIDER_NAME_EMAIL_RE = re.compile(r"\s*\([^()\s]+@[^()\s]+\)\s*$")
+
+
+def _clean_provider_name(name, email=""):
+    """Provider display name without the trailing account-email parenthetical."""
+    return _PROVIDER_NAME_EMAIL_RE.sub("", str(name or "").strip()).strip()
+
+
+def _fmt_check_ts(ts):
+    """Compact timestamp for check evidence ids / ISO strings."""
+    ts = str(ts or "")
+    if len(ts) == 15 and ts[8] == "-":
+        return f"{ts[4:6]}-{ts[6:8]} {ts[9:11]}:{ts[11:13]}"
+    if len(ts) >= 16 and ts[4] == "-" and ts[7] == "-" and ts[10] in ("T", " "):
+        return f"{ts[5:10]} {ts[11:16]}"
+    return ts or "—"
+
+
+def _fmt_dur(sec):
+    sec = max(0, int(sec or 0))
+    if sec >= 86400:
+        return f"{sec // 86400}d{(sec % 86400) // 3600:02d}h"
+    if sec >= 3600:
+        return f"{sec // 3600}h{(sec % 3600) // 60:02d}m"
+    return f"{sec // 60}m"
+
+
+def _detail_state(d, cfg):
+    """(state_key, label, tone) for an account's headline state."""
+    key = d.get("state_key") or "st_unavail"
+    reason = d.get("disabled_reason")
+    if key == "st_disabled_mark" and reason:
+        label = s("disabled_mark_" + reason, cfg)
+    else:
+        label = s(key, cfg)
+    tone = {"st_current": "accent_bold", "st_usable": "ok", "st_pinned": "ok",
+            "st_disabled_mark": "warn", "st_disabled": "muted",
+            "st_loading": "warn"}.get(key, "err")
+    return key, label, tone
+
+
+def _detail_state_glyph(key):
+    return {"st_current": "▶", "st_usable": "●", "st_pinned": "★",
+            "st_disabled_mark": "○", "st_disabled": "○",
+            "st_loading": "…"}.get(key, "✕")
+
+
+def _detail_reset(iso, queried_at, cfg):
+    """(absolute, relative) quota-reset labels; absolute gains the date >24h out."""
+    if not iso:
+        return "—", ""
+    dt = parse_iso(iso)
+    if dt is None:
+        return str(iso)[:16], ""
+    rel = reset_countdown(iso, queried_at, cfg)
+    ref = queried_at if isinstance(queried_at, (int, float)) and queried_at else time.time()
+    secs = int(dt.timestamp() - ref)
+    abs_fmt = "%m-%d %H:%M" if secs >= 86400 else "%H:%M"
+    return dt.astimezone().strftime(abs_fmt), ("" if rel == "--" else rel)
+
+
+def _account_detail_rows(d, cfg):
+    """Semantic rows for the account detail view (shared by CLI text and TUI).
+
+    Row kinds: section, blank, kv, chips, quota, check, text. Each text piece
+    carries a theme attribute name (`tone`) so the TUI can color it without
+    the data layer knowing curses.
+    """
+    zh = _ui_lang_code(cfg) == "zh"
+
+    def t(zh_s, en_s):
+        return zh_s if zh else en_s
+
+    rows = []
+
+    def section(title):
+        if rows:
+            rows.append({"kind": "blank"})
+        rows.append({"kind": "section", "title": title})
+
+    def kv(label, value, tone="text"):
+        rows.append({"kind": "kv", "label": label, "value": str(value), "tone": tone})
+
+    # Summary
+    section(t("概要", "Summary"))
+    pname = _clean_provider_name(d.get("name"), d.get("email"))
+    provider_id = str(d.get("id") or "-")
+    kv(t("供应商", "Provider"),
+       f"{pname} · {provider_id}" if pname else provider_id, "text")
+    login = d.get("login_at")
+    if isinstance(login, (int, float)) and not isinstance(login, bool):
+        login = _fmt_detail_ts(login)
+    plan_bits = [str(d.get("plan") or t("未知套餐", "unknown plan"))]
+    if login:
+        plan_bits.append(t("登录 ", "login ") + str(login))
+    if d.get("providers") is not None:
+        plan_bits.append(t(f"{d.get('providers')} 个供应商",
+                           f"{d.get('providers')} provider(s)"))
+    kv(t("套餐", "Plan"), " · ".join(plan_bits), "text")
+    enabled = d.get("enabled", True)
+    kv(t("启用", "Enabled"), t("是", "yes") if enabled else t("否", "no"),
+       "ok" if enabled else "muted")
+    if d.get("error"):
+        kv(t("错误", "Error"), str(d.get("error"))[:120], "err")
+
+    # Marks & counters
+    section(t("标记", "Marks"))
     reason = d.get("disabled_reason")
     if reason:
-        mark_lbl = s("disabled_mark_" + reason, cfg)
-        line = (f"标记: {mark_lbl} · 标注时间 {_fmt_detail_ts(d.get('disabled_at'))}"
-                f" · 标记时间 {_fmt_detail_ts(d.get('flagged_at'))}")
+        kv(t("当前标记", "Mark"), s("mark_" + reason, cfg), "warn")
+        kv(t("标注时间", "Marked at"), _fmt_detail_ts(d.get("disabled_at")), "text")
         if d.get("flagged_at"):
             rem = int(d.get("flagged_remaining_sec") or 0)
-            line += f" · 剩余 {rem // 3600}h{rem % 3600 // 60}m"
-        lines.append(line)
+            kv(t("标记时间", "Flagged at"),
+               f"{_fmt_detail_ts(d.get('flagged_at'))} · {t('剩余', 'left')} {_fmt_dur(rem)}",
+               "text")
     else:
-        lines.append("标记: 无")
+        kv(t("当前标记", "Mark"), t("无标记", "none"), "muted")
     ev = d.get("events") or {}
-    lines.append(
-        f"次数: capacity标记 {ev.get('capacity_marks', 0)} 次"
-        f" · 降智 {ev.get('degraded_marks', 0)} 次"
-        f" · 已标记 {ev.get('flagged_marks', 0)} 次"
-        f" · 切换到此账号 {ev.get('switches_to', 0)} 次")
-    lines.append(
-        f"上次标记: {_fmt_detail_ts(ev.get('last_mark_at'))}"
-        f" ({ev.get('last_mark_reason') or '-'})"
-        f" · 上次切换: {_fmt_detail_ts(ev.get('last_switch_at'))}")
-    def _rem(used):
-        return ("%.0f%%" % max(0.0, 100.0 - float(used))
-                if isinstance(used, (int, float)) and not isinstance(used, bool) else "-")
-    lines.append(
-        f"额度: 5h 剩 {_rem(d.get('five_used'))} · 重置 {short_reset(d.get('resets5'), cfg)}"
-        f" ({d.get('resets5') or '-'})"
-        f" · 7d 剩 {_rem(d.get('seven_used'))} · 重置 {short_reset(d.get('resets7'), cfg)}"
-        f" ({d.get('resets7') or '-'})")
-    lines.append(f"查询时间: {_fmt_detail_ts(d.get('queried_at'))}")
-    lines.append(
-        f"门槛: 优先级 {d.get('priority', 0)}"
-        f" · 5h剩≥{fmt_floor(d.get('min_five_remaining'), cfg)}"
-        f" · 周剩≥{fmt_floor(d.get('min_seven_remaining'), cfg)}"
-        f" · 置顶: {'是' if d.get('pinned') else '否'}")
+    rows.append({
+        "kind": "chips", "label": t("次数", "Counts"),
+        "items": [
+            (t(f"capacity标记 {ev.get('capacity_marks', 0)} 次",
+               f"capacity {ev.get('capacity_marks', 0)}"),
+             "warn" if ev.get("capacity_marks") else "muted"),
+            (t(f"降智 {ev.get('degraded_marks', 0)} 次",
+               f"degraded {ev.get('degraded_marks', 0)}"),
+             "err" if ev.get("degraded_marks") else "muted"),
+            (t(f"已标记 {ev.get('flagged_marks', 0)} 次",
+               f"marked {ev.get('flagged_marks', 0)}"),
+             "text" if ev.get("flagged_marks") else "muted"),
+            (t(f"切换到此账号 {ev.get('switches_to', 0)} 次",
+               f"switched in {ev.get('switches_to', 0)}"),
+             "text" if ev.get("switches_to") else "muted"),
+        ],
+    })
+    last_bits = []
+    if ev.get("last_mark_at"):
+        lr = ev.get("last_mark_reason") or "-"
+        last_bits.append(t("标记 ", "mark ") + f"{_fmt_detail_ts(ev.get('last_mark_at'))} ({lr})")
+    if ev.get("last_switch_at"):
+        last_bits.append(t("切换 ", "switch ") + _fmt_detail_ts(ev.get("last_switch_at")))
+    kv(t("上次", "Last"), " · ".join(last_bits) if last_bits else "—",
+       "text" if last_bits else "muted")
+
+    # Quota & floors
+    section(t("额度", "Quota"))
+    for lbl, used_key, floor_key, reset_key, win in (
+            ("5h", "five_used", "min_five_remaining", "resets5", "5h"),
+            ("7d", "seven_used", "min_seven_remaining", "resets7", "7d")):
+        used = d.get(used_key)
+        rem = (max(0.0, 100.0 - float(used))
+               if isinstance(used, (int, float)) and not isinstance(used, bool) else None)
+        rst, rel = _detail_reset(d.get(reset_key), d.get("queried_at"), cfg)
+        rows.append({"kind": "quota", "label": lbl, "rem": rem,
+                     "floor": d.get(floor_key), "reset": rst, "rel": rel, "window": win})
+    kv(t("查询时间", "Queried"),
+       _fmt_detail_ts(d.get("queried_at")) if d.get("queried_at") else "—", "muted")
+    floor_bits = [
+        t(f"优先级 {d.get('priority', 0)}", f"priority {d.get('priority', 0)}"),
+        t("5h剩≥", "5h left≥") + fmt_floor(d.get("min_five_remaining"), cfg),
+        t("周剩≥", "weekly left≥") + fmt_floor(d.get("min_seven_remaining"), cfg),
+        t("置顶 ", "pinned ") + (t("是", "yes") if d.get("pinned") else t("否", "no")),
+    ]
+    kv(t("门槛", "Floors"), " · ".join(floor_bits), "muted")
+
+    # Check history
+    section(t("检测", "Checks"))
     cc = d.get("check_counts") or {}
-    lines.append(
-        f"检测历史: 共 {d.get('check_total', 0)} 次"
-        f" · 正常 {cc.get('healthy', 0) + cc.get('normal', 0)}"
-        f" · 降智 {cc.get('degraded', 0)}（其中 capacity {d.get('capacity_check_count', 0)}）"
-        f" · 可疑 {cc.get('suspicious', 0)}"
-        f" · 证据不足 {cc.get('inconclusive', 0)}"
-        f" · 失败 {cc.get('error', 0)}")
-    for rc in d.get("recent_checks") or []:
-        vlbl = VERDICT_LABELS.get(rc.get("verdict"), rc.get("verdict"))
-        r0 = (rc.get("reasons") or [""])[0]
-        lines.append(f"  {rc.get('ts')} {vlbl} ({rc.get('trigger')}) {r0}")
+    healthy_n = cc.get("healthy", 0) + cc.get("normal", 0)
+    deg_n = cc.get("degraded", 0)
+    cap_n = d.get("capacity_check_count", 0)
+    deg_txt = (t(f"降智 {deg_n}（capacity {cap_n}）", f"degraded {deg_n} (capacity {cap_n})")
+               if cap_n else t(f"降智 {deg_n}", f"degraded {deg_n}"))
+    recent = d.get("recent_checks") or []
+    if not d.get("check_total"):
+        rows.append({
+            "kind": "chips", "label": t("汇总", "Summary"),
+            "items": [(t("共 0 次", "0 total"), "muted"),
+                      (t("暂无检测记录", "no checks recorded yet"), "muted")],
+        })
+        return rows
+    rows.append({
+        "kind": "chips", "label": t("汇总", "Summary"),
+        "items": [
+            (t(f"共 {d.get('check_total', 0)} 次", f"{d.get('check_total', 0)} total"), "muted"),
+            (t(f"正常 {healthy_n}", f"normal {healthy_n}"),
+             "ok" if healthy_n else "muted"),
+            (deg_txt, "err" if deg_n else "muted"),
+            (t(f"可疑 {cc.get('suspicious', 0)}", f"suspect {cc.get('suspicious', 0)}"),
+             "warn" if cc.get("suspicious") else "muted"),
+            (t(f"未定 {cc.get('inconclusive', 0)}", f"inconclusive {cc.get('inconclusive', 0)}"),
+             "muted"),
+            (t(f"失败 {cc.get('error', 0)}", f"error {cc.get('error', 0)}"),
+             "err" if cc.get("error") else "muted"),
+        ],
+    })
+    for rc in recent:
+        icon, vlabel, tone = _verdict_ui(rc.get("verdict"), zh)
+        rows.append({
+            "kind": "check", "icon": icon, "tone": tone,
+            "when": _fmt_check_ts(rc.get("ts")),
+            "label": vlabel,
+            "trigger": _trigger_label(rc.get("trigger"), zh),
+            "reason": (rc.get("reasons") or [""])[0],
+        })
+    return rows
+
+
+def _format_account_detail(d, cfg):
+    """Plain-text rendering of the account detail rows (CLI `pool detail`)."""
+    zh = _ui_lang_code(cfg) == "zh"
+    _key, state_label, _tone = _detail_state(d, cfg)
+    head_bits = [str(d.get("email") or "")]
+    if d.get("current"):
+        head_bits.append("当前" if zh else "current")
+    head_bits.append(state_label)
+    lines = [" · ".join(head_bits)]
+    width = 64
+    for r in _account_detail_rows(d, cfg):
+        k = r["kind"]
+        if k == "blank":
+            lines.append("")
+        elif k == "section":
+            head = f"── {r['title']} "
+            lines.append(head + "─" * max(0, width - _disp_width(head)))
+        elif k == "kv":
+            lines.append(f"  {pad_disp(r['label'], 8)}  {r['value']}")
+        elif k == "chips":
+            joined = " · ".join(txt for txt, _tone in r["items"])
+            lines.append(f"  {pad_disp(r['label'], 8)}  {joined}")
+        elif k == "quota":
+            rem = r.get("rem")
+            if rem is None:
+                lines.append(f"  {pad_disp(r['label'], 4)}  —")
+                continue
+            filled = int(round(max(0.0, min(100.0, rem)) / 100.0 * 10))
+            bar = "━" * filled + "─" * (10 - filled)
+            tail = r["reset"] + (f" ({r['rel']})" if r.get("rel") else "")
+            lines.append(f"  {pad_disp(r['label'], 4)}  {bar}  {rem:>3.0f}%  {tail}")
+        elif k == "check":
+            reason = f"  {r['reason']}" if r.get("reason") else ""
+            lines.append(f"  {r['icon']} {r['when']}  {r['label']}  "
+                         f"{r['trigger']}{reason}")
+        elif k == "text":
+            lines.append(f"  {r['text']}")
     return lines
 
 
@@ -6759,8 +6962,8 @@ def run_tui():
         event_scroll = 0
         event_hitboxes = []
         detail_overlay = False
-        detail_lines = []
-        detail_title = ""
+        detail_rows = []
+        detail_head = {}
         detail_scroll = 0
         sys_state = {"autostart": autostart_state(), "active": service_active(), "check": None}
         update_worker = {"thread": None, "result": None}
@@ -7550,22 +7753,112 @@ def run_tui():
             _apply_clear()
             stdscr.erase()
             cfg_l = _cfg_now()
-            total = len(detail_lines)
+            rows = detail_rows
+            total = len(rows)
             view_h = max(1, h - 3)
             detail_scroll = max(0, min(detail_scroll, max(0, total - view_h)))
-            pos = f"{detail_scroll + 1}/{total}" if total else "0/0"
-            left_x = cv.segs(0, 0, [(detail_title, theme.accent_bold),
-                                    ("  " + pos, theme.muted)])
+            if total <= view_h:
+                pos = str(total)
+            else:
+                pos = f"{detail_scroll + 1}-{min(total, detail_scroll + view_h)}/{total}"
+            _hd = detail_head or {}
+            _stk, _stlbl, _sttone = (("", "", "muted") if not _hd
+                                     else _detail_state(_hd, cfg_l))
+            _stbadge = (f"{_detail_state_glyph(_stk)} {_stlbl}" if _stlbl else "")
+            _email = str(_hd.get("email") or "")
+
+            def tone(t):
+                return getattr(theme, t or "text", theme.text)
+
+            # Row 0: title · email · state badge, right-aligned scroll position
+            pos_w = _disp_width(pos) if pos else 0
+            x_pos = max(0, w - 1 - pos_w)
+            avail = max(1, x_pos - 2)
+            title = s("detail_title", cfg_l)
+            st_w = _disp_width(_stbadge) if _stbadge else 0
+            if avail < _disp_width(title) + 2 + 12 + (st_w + 2 if st_w else 0):
+                title = s("detail_title_short", cfg_l)
+            parts = [(title, theme.accent_bold), ("  ", theme.muted)]
+            used = _disp_width(title) + 2
+            em_max = max(6, avail - used - (st_w + 2 if st_w else 0))
+            em = trunc_disp(_email, em_max)
+            parts.append((em, theme.primary))
+            used += _disp_width(em)
+            if _stbadge and used + 2 + st_w <= avail:
+                parts.append(("  ", theme.muted))
+                parts.append((_stbadge, tone(_sttone)))
+            cv.segs(0, 0, parts, right_pad=w - x_pos if x_pos < w else 0)
+            if pos and x_pos < w:
+                cv.safe(0, x_pos, pos, theme.muted)
             cv.hline(1, 0)
+
+            label_w = 8
+            narrow = w < 48
             rpad = 2 if total > view_h else 0
-            for i, line in enumerate(detail_lines[detail_scroll:detail_scroll + view_h]):
-                cv.segs(2 + i, 0, [("  ", theme.text),
-                                   (trunc_disp(line, max(10, w - 2 - rpad)), theme.text)],
-                        right_pad=rpad)
+            for i, r in enumerate(rows[detail_scroll:detail_scroll + view_h]):
+                y = 2 + i
+                k = r["kind"]
+                if k == "blank":
+                    continue
+                if k == "section":
+                    cv.section(y, r["title"], "", right_pad=rpad)
+                elif k == "kv":
+                    val_max = max(6, w - 2 - label_w - 2 - rpad)
+                    cv.segs(y, 0, [("  ", theme.text),
+                                   (pad_disp(r["label"], label_w), theme.muted),
+                                   ("  ", theme.text),
+                                   (trunc_disp(r["value"], val_max), tone(r.get("tone")))],
+                            right_pad=rpad)
+                elif k == "chips":
+                    segs = [("  ", theme.text),
+                            (pad_disp(r["label"], label_w), theme.muted),
+                            ("  ", theme.text)]
+                    for j, (txt, tn) in enumerate(r["items"]):
+                        if j:
+                            segs.append((" · ", theme.muted))
+                        segs.append((txt, tone(tn)))
+                    cv.segs(y, 0, segs, right_pad=rpad)
+                elif k == "quota":
+                    segs = [("  ", theme.text),
+                            (pad_disp(r["label"], 4), theme.muted),
+                            ("  ", theme.text)]
+                    rem = r.get("rem")
+                    if rem is None:
+                        segs.append(("—", theme.muted))
+                    else:
+                        bw = 10 if w >= 56 else 6
+                        filled = int(round(max(0.0, min(100.0, rem)) / 100.0 * bw))
+                        bar_attr = theme.quota_attr(rem, floor=r.get("floor"),
+                                                    window=r.get("window") or "5h")
+                        segs.extend([("━" * filled, bar_attr),
+                                     ("─" * (bw - filled), theme.muted),
+                                     (f"  {rem:>3.0f}%", bar_attr),
+                                     ("   ", theme.muted),
+                                     (r["reset"], theme.text)])
+                        if r.get("rel"):
+                            segs.append((" · " + r["rel"], theme.muted))
+                    cv.segs(y, 0, segs, right_pad=rpad)
+                elif k == "check":
+                    segs = [("  ", theme.text),
+                            (r["icon"], tone(r.get("tone"))),
+                            (" ", theme.text),
+                            (r["when"], theme.muted),
+                            ("  ", theme.text),
+                            (r["label"], tone(r.get("tone")))]
+                    if not narrow and r.get("trigger"):
+                        segs.append(("  " + r["trigger"], theme.muted))
+                    if r.get("reason") and w >= 40:
+                        segs.append(("  " + str(r["reason"]), theme.text))
+                    cv.segs(y, 0, segs, right_pad=rpad)
+                elif k == "text":
+                    cv.segs(y, 0, [("  ", theme.text),
+                                   (trunc_disp(r["text"], max(6, w - 2 - rpad)),
+                                    tone(r.get("tone")))],
+                            right_pad=rpad)
             if total == 0:
-                safe(2, 0, "-", theme.muted)
+                cv.safe(2, 0, "-", theme.muted)
             cv.scrollbar(2, h - 1, detail_scroll, view_h, total)
-            cv.keybar(h - 1, s("keys_overlay_result", cfg_l))
+            cv.keybar(h - 1, s("keys_overlay_detail", cfg_l))
             stdscr.refresh()
 
         def draw_sessions():
@@ -7896,7 +8189,7 @@ def run_tui():
                     continue
                 _hh, _ww = stdscr.getmaxyx()
                 _view = max(1, _hh - 3)
-                _maxs = max(0, len(detail_lines) - _view)
+                _maxs = max(0, len(detail_rows) - _view)
                 if ch in (27, ord("q"), ord("i")):
                     detail_overlay = False
                     _request_clear()
@@ -8421,8 +8714,8 @@ def run_tui():
                         email=account_email(q['id'], q.get('name','')))
                 elif ch == ord("i"):  # i: account detail
                     _dd = _account_detail_data(q, cfg, st=load_state())
-                    detail_lines = _format_account_detail(_dd, cfg)
-                    detail_title = q.get("email") or account_email(q["id"], q.get("name", ""))
+                    detail_rows = _account_detail_rows(_dd, cfg)
+                    detail_head = _dd
                     detail_scroll = 0
                     detail_overlay = True
                     _request_clear()

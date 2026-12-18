@@ -97,13 +97,28 @@ assert data["check_counts"] == {"degraded": 1, "healthy": 1, "suspicious": 1}, d
 assert data["capacity_check_count"] == 1
 assert data["recent_checks"][0]["ts"] == "20261217-120000"
 
+rows = cas._account_detail_rows(data, cas.load_config())
+assert rows[0] == {"kind": "section", "title": "概要"}, rows[0]
+quota_rows = [r for r in rows if r["kind"] == "quota"]
+assert [r["label"] for r in quota_rows] == ["5h", "7d"]
+assert quota_rows[0]["rem"] == 75.0 and quota_rows[1]["rem"] == 60.0, quota_rows
+assert quota_rows[0]["window"] == "5h" and quota_rows[1]["window"] == "7d"
+assert quota_rows[0]["reset"] != "—" and quota_rows[0]["rel"], quota_rows[0]
+checks_rows = [r for r in rows if r["kind"] == "check"]
+assert [r["label"] for r in checks_rows] == ["可疑", "正常", "降智"], checks_rows
+assert [r["when"] for r in checks_rows][0] == "12-17 12:00", checks_rows[0]
+assert checks_rows[0]["tone"] == "warn_bold" and checks_rows[1]["tone"] == "ok_bold"
+
 lines = cas._format_account_detail(data, cas.load_config())
 text = "\n".join(lines)
+assert lines[0].startswith("one@example.com · 当前 · 已停用·capacity标记"), lines[0]
+assert "── 概要" in text and "── 标记" in text and "── 额度" in text and "── 检测" in text, text
 assert "capacity标记" in text, text
 assert time.strftime("%Y-%m-%d %H:%M", time.localtime(mark_ts)) in text
 assert "capacity标记 2 次" in text and "切换到此账号 3 次" in text, text
-assert "重置" in text and "75%" in text and "60%" in text, text
-assert "检测历史: 共 3 次" in text and "降智 1（其中 capacity 1）" in text, text
+assert "75%" in text and "60%" in text, text
+assert "共 3 次" in text and "降智 1（capacity 1）" in text, text
+assert "12-17 12:00" in text and "20261217" not in text, text
 
 # pool detail CLI (text + json) over a mocked cached scan
 cas.scan_candidates_cached = lambda cfg, force=False: ([dict(q)], [], False)
@@ -135,6 +150,22 @@ assert ev.get("capacity_marks") == 1 and ev.get("last_mark_reason") == "capacity
 cas.save_state({})
 ev = (cas.load_state().get("account_events") or {}).get("acct-1") or {}
 assert ev.get("degraded_marks") == 1 and ev.get("capacity_marks") == 1, ev
+
+assert cas._clean_provider_name("OpenAI Official (x@y.com)", "x@y.com") == "OpenAI Official"
+assert cas._clean_provider_name("OpenAI Official (other@z.com)", "x@y.com") == "OpenAI Official"
+assert cas._clean_provider_name("Plain", "") == "Plain"
+assert cas._fmt_check_ts("20261217-120000") == "12-17 12:00"
+
+# zero-check summary collapses to a single muted line
+empty = dict(data, check_total=0, check_counts={}, recent_checks=[], capacity_check_count=0,
+             enabled=True, disabled_reason=None, disabled_at=None, flagged_at=None,
+             flagged_remaining_sec=None, state_key="st_current")
+erows = cas._account_detail_rows(empty, cas.load_config())
+assert not any(r["kind"] == "check" for r in erows)
+assert any(r["kind"] == "chips" and "暂无检测记录" in " ".join(t for t, _ in r["items"])
+           for r in erows), erows
+etext = "\n".join(cas._format_account_detail(empty, cas.load_config()))
+assert "one@example.com · 当前 · 当前·可用" in etext, etext
 
 # manual switch recording helper
 cas._record_switch_event("acct-1")
