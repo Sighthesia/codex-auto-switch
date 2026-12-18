@@ -63,7 +63,8 @@ supporting feature so you can see why a switch happened (and to whom).
   same flag immediately without waiting for `task_complete`. Manual `check`
   / TUI checks apply the same annotation and auto-disable on a degraded
   verdict; re-enabling the account (`pool enable` or TUI Space) clears the
-  annotation. Run the full check or a single layer manually; every probe is
+  annotation, and `pool unflag <account>` (TUI `u`) manually cancels a mark
+  either way; a fresh detection re-marks it. Run the full check or a single layer manually; every probe is
   serial, checks are single-flight across watcher/TUI/CLI (lock file +
   `degrade_check_min_interval_sec`, default 900 s between check starts),
   and consecutive probes are spaced by `degrade_check_request_interval_sec`
@@ -249,6 +250,7 @@ codex-auto-switch check capability [model...] # capability differential (luna co
 codex-auto-switch pool              # account pool: enabled/priority/thresholds
 codex-auto-switch pool disable <account>   # exclude from auto-switch candidates
 codex-auto-switch pool enable <account>
+codex-auto-switch pool unflag <account>    # manually cancel a degrade/capacity mark (re-detected marks reapply)
 codex-auto-switch pool pin <account>       # preferred target whenever usable
 codex-auto-switch switch <account>         # manual activate now (+daemon restart)
 codex-auto-switch config show       # effective configuration

@@ -168,4 +168,17 @@ acct = cas.account_cfg_for({"id": "cur", "name": "Current"}, cas.load_config())
 assert acct["enabled"] is False and acct["disabled_reason"] == "capacity"
 assert "cur" in cas._flagged_active(st_cap)
 
+# Manual cancel clears the cooldowns, so the same active banner re-marks
+# and switches again on the next cycle.
+assert cas._unflag_account("cur") is True
+acct = cas.account_cfg_for({"id": "cur", "name": "Current"}, cas.load_config())
+assert acct.get("enabled") is True and "disabled_reason" not in acct
+st_cap = cas.load_state()
+assert "cur" not in cas._flagged_active(st_cap)
+cas.cycle(st_cap, cfg_cycle)
+assert switched == ["next", "next"], switched
+acct = cas.account_cfg_for({"id": "cur", "name": "Current"}, cas.load_config())
+assert acct["enabled"] is False and acct["disabled_reason"] == "capacity"
+assert "cur" in cas._flagged_active(st_cap)
+
 print("ALL DAEMON/RECONCILE TESTS PASSED")

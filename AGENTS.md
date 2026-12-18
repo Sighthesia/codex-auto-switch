@@ -46,8 +46,11 @@ usage limit, restart the Codex app-server daemon, and resume Herdr panes.
   resume gates accept both usage-limit and capacity/flag completion errors
   (`_error_is_resumable`). Manual checks (TUI/CLI) apply the same annotation
   + auto-disable on a degraded verdict. Manual re-enable (`pool enable` / TUI
-  Space) clears the annotation and leaves an explicit clear tombstone
-  (`flagged_cleared`) so a stale writer cannot revive it.
+  Space) clears the annotation; `pool unflag` / TUI `u` cancels only the
+  mark (re-enabling an auto-disabled account, keeping a plain manual
+  disable). Both leave an explicit clear tombstone (`flagged_cleared`) and
+  drop related trigger cooldowns, so a stale writer cannot revive the old
+  mark while a fresh detection re-marks the account immediately.
   `save_state` unions on-disk `flagged_accounts` with the in-memory copy so a
   stale watcher process cannot clear a fresh flag. Stdlib-only, CLI +
   `--json`/`--plan`/`--describe`. The main script only

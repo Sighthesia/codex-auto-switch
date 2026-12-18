@@ -71,8 +71,8 @@ q1 = {"id": "acct-1", "name": "one"}
 acfg = cas.account_cfg_for(q1, cas.load_config())
 assert cas._disabled_mark_key(acfg) == "disabled_mark_capacity"
 assert cas._disabled_mark_key(acfg, short=True) == "mark_capacity"
-assert cas.s(cas._disabled_mark_key(acfg), {"language": "zh"}) == "已停用·容量标记"
-assert cas.s(cas._disabled_mark_key(acfg), {"language": "en"}) == "Disabled·flagged"
+assert cas.s(cas._disabled_mark_key(acfg), {"language": "zh"}) == "已停用·capacity标记"
+assert cas.s(cas._disabled_mark_key(acfg), {"language": "en"}) == "Disabled·capacity"
 assert cas._auto_disable_account("acct-1", "capacity") is False  # already annotated
 
 reset()
@@ -251,5 +251,42 @@ cas.save_state(fresh)
 st_fresh = cas.load_state()
 assert "acct-1" in cas._flagged_active(st_fresh), st_fresh
 assert "acct-1" not in (st_fresh.get("flagged_cleared") or {})
+
+# 8. manual unflag: clears mark+annotation, re-enables auto-disabled account,
+#    keeps a plain manual disable, and a fresh detection re-marks it.
+reset()
+write_config({})
+assert cas._record_account_flag("acct-1", "capacity", cfg=cas.load_config()) in (True, False)
+st_m = cas.load_state()
+st_m.setdefault("trigger_cooldown", {}).update(
+    {"cap:p1": time.time(), "flaggedcur:acct-1": time.time()})
+cas.save_state(st_m)
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    assert cas.cmd_pool(["unflag", "one@example.com"]) == 0
+assert "已取消标记" in buf.getvalue(), buf.getvalue()
+entry = merged_acfg()
+assert entry.get("enabled") is True
+assert "disabled_reason" not in entry and "disabled_at" not in entry
+st_m = cas.load_state()
+assert "acct-1" not in cas._flagged_active(st_m)
+assert "acct-1" in (st_m.get("flagged_cleared") or {})
+assert "cap:p1" not in (st_m.get("trigger_cooldown") or {})
+assert "flaggedcur:acct-1" not in (st_m.get("trigger_cooldown") or {})
+
+# plain manual disable (no annotation) is preserved by unflag
+write_config({"accounts": {"one@example.com": {"enabled": False}}})
+assert cas._unflag_account("acct-1") is True
+entry = merged_acfg()
+assert entry.get("enabled") is False and "disabled_reason" not in entry
+
+# re-detection after the manual cancel marks + auto-disables again
+cas._record_account_flag("acct-1", "capacity", cfg=cas.load_config())
+entry = merged_acfg()
+assert entry["enabled"] is False and entry["disabled_reason"] == "capacity"
+assert "acct-1" in cas._flagged_active(cas.load_state())
+assert cas._disabled_mark_key(entry) == "disabled_mark_capacity"
+assert cas.s(cas._disabled_mark_key(entry), {"language": "zh"}) == "已停用·capacity标记"
+assert cas.s("mark_capacity", {"language": "zh"}) == "capacity标记"
 
 print("ALL ACCOUNT DISABLE TESTS PASSED")

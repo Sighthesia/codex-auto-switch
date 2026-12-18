@@ -40,11 +40,12 @@
   说明账号已被标记：检测层判降智；看门狗在 rollout/pane 检测到该错误（或切号后
   检测判降智）时会把当前账号记为已标记（6 小时内不参与自动选择），并在配置中
   自动停用并标注（`enabled:false` + `disabled_reason`/`disabled_at`，
-  status/TUI/pool 显示「已停用·降智」「已停用·容量标记」等），切换到最佳未标记
+  status/TUI/pool 显示「已停用·降智」「已停用·capacity标记」等），切换到最佳未标记
   可用账号并续跑受影响会话。正在重试（working）的 pane 出现显式容量重试横幅
   （`Reconnecting... · Selected model is at capacity`）时立即按同样流程标注、停用
   并切号，不等 `task_complete`。手动 `check` / TUI 检测判降智时同样会标注并自动
-  停用；重新启用账号（`pool enable` 或 TUI 空格）会清除标注。手动可跑全量或单层，
+  停用；重新启用账号（`pool enable` 或 TUI 空格）会清除标注，`pool unflag <账号>`
+  （TUI `u`）可单独手动取消标记；再次检测到仍会重新标记。手动可跑全量或单层，
   探针串行且带请求间隔（`degrade_check_request_interval_sec`，默认 2s）；所有入口
   （看门狗/TUI/CLI）共享检测锁与启动最小间隔（`degrade_check_min_interval_sec`，
   默认 900s），进行中或过近时直接跳过且不发任何请求。每次成功切号后按配置方案（`auto` 为最新 astra/sol 旗舰，`manual`
@@ -192,6 +193,7 @@ codex-auto-switch check capability [模型...]  # 能力差分题（luna 对照�
 codex-auto-switch pool              # 账号池：启用/优先级/门槛
 codex-auto-switch pool disable <账号>   # 排除出自动切换候选
 codex-auto-switch pool enable <账号>
+codex-auto-switch pool unflag <账号>    # 手动取消降智/capacity 标记（再次检测到仍会重新标记）
 codex-auto-switch pool pin <账号>       # 置顶为优先目标
 codex-auto-switch switch <账号>         # 手动立即激活（+重启 daemon）
 codex-auto-switch config show       # 当前生效配置

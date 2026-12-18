@@ -127,9 +127,10 @@ codex-auto-switch-degrade --plan --level full --trigger tui-manual --json
       无可用账号只通知并节流；`auto_switch_on_capacity=false` 时仍标注并自动停用
       （`accounts.<id>.enabled=false` + `disabled_reason`/`disabled_at`），但不切号。
       检测命中时账户在 status/TUI/pool 中显示标注（如「已停用·降智」
-      「已停用·容量标记」）；手动 check/TUI 检测判降智同样标注并自动停用；手动
-      重新启用（`pool enable` / TUI 空格）清除标注与标记（`flagged_cleared` 墓碑
-      防止旧看门狗写回）。
+      「已停用·capacity标记」）；手动 check/TUI 检测判降智同样标注并自动停用；手动
+      重新启用（`pool enable` / TUI 空格）或单独取消标记（`pool unflag` / TUI `u`）
+      清除标注与标记（`flagged_cleared` 墓碑防止旧看门狗写回，相关冷却一并清除），
+      再次检测到会重新标记。
 - [x] AC-14 活跃重试容量横幅：working 状态的 pane 出现显式
       `Reconnecting...` / `Selected model is at capacity` 横幅时立即视为当前账号
       被标记（不等 `task_complete`），自动标注、停用并切号；无 session 绑定的 pane
