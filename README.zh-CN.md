@@ -195,6 +195,8 @@ codex-auto-switch pool              # 账号池：启用/优先级/门槛
 codex-auto-switch pool disable <账号>   # 排除出自动切换候选
 codex-auto-switch pool enable <账号>
 codex-auto-switch pool unflag <账号>    # 手动取消降智/capacity 标记（再次检测到仍会重新标记）
+codex-auto-switch pool shelve <账号>   # 静置：退出 CC Switch（吊销 token）+ Moltskin 网页登录，保留卡片
+codex-auto-switch pool unshelve <账号> # 取消静置：用 Moltskin 已存凭据自动重登录并恢复
 codex-auto-switch pool detail <账号>   # 账号详情：标记原因/时间、次数、重置时间、检测历史（支持 --json）
 codex-auto-switch pool pin <账号>       # 置顶为优先目标
 codex-auto-switch switch <账号>         # 手动立即激活（+重启 daemon）
@@ -341,6 +343,7 @@ Codex 给每个新会话打上创建者账号标签，原生续聊列表只显�
 | `空格` | 账号：启用/停用 · 布尔设置：切换 |
 | `Enter` | 账号：手动切换（需确认）· 布尔：切换 · 枚举/整数/步进参数：循环/步进 · 文本：编辑（留空 = 自动/无）· 动作行（检查更新 / 服务启停 / **账号维护** / **降智检测**）执行 |
 | `g` | 登录失效账号：直接在后台触发该账号重新登录（`--auto --account <email>`）；消息行实时显示阶段日志，成功后自动刷新该账号额度（选中失效账号时显示在键栏） |
+| `z` | 静置/取消静置（当前账号不可静置）：静置 = 退出 Moltskin 网页登录 + 在服务端吊销 refresh token 并排除候选（卡片保留）；取消静置 = 自动重登录并恢复 |
 | `r` | 查询选中账号（选中非账号行时查询当前账号）；对应行显示加载动画 |
 | `R` | 查询全部账号（所有账号行显示加载动画） |
 | `p` | 置顶/取消置顶选中账号 |
@@ -425,6 +428,12 @@ Moltskin 配置中完成账号与工作区选择，监听 `localhost:1455` 收�
 登录一次。手机短信、人机验证以及未绑定接码邮箱的邮箱验证码仍需在可见窗口手动完成
 （等待上限 `--manual-timeout`，默认 600 秒），完成后自动继续；绑定了接码邮箱配置
 （`--email-profile`）时邮箱验证码自动填充。
+
+需要让账号彻底停用一段时间时可用**静置**：TUI 选中账号按 `z`（或
+`pool shelve <账号>`）会退出它在 Moltskin 的网页登录、在服务端吊销
+CC Switch 中的 refresh token 并标记静置（卡片与 OAuth 记录保留、不参与
+候选）；取消静置按 `z`/`g` 或 `pool unshelve <账号>`，自动重登录并恢复。
+当前账号不能静置，需先切到其他账号。
 
 非 `--auto` 模式：保持 CC Switch GUI 打开，在授权中心关闭“登录时自动打开浏览器”（或在等待授权
 页面点“复制链接”），对目标账号点击“重新登录”并保持等待授权；脚本从剪贴板读取链接（依赖

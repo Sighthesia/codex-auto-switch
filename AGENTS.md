@@ -20,7 +20,9 @@ usage limit, restart the Codex app-server daemon, and resume Herdr panes.
 - `tools/relogin-moltskin.py` — Moltskin helper: `--auto` re-login (first
   ensures the profile's ChatGPT web login with its stored password/TOTP
   when the browser session expired, then browser OAuth + atomic OAuth
-  store commit + GUI restart), `--add
+  store commit + GUI restart), `--shelve` (Moltskin web sign-out +
+  server-side refresh-token revocation, tokens blanked, card kept;
+  current account refused), `--add
   email---password---2FA` one-command profile creation + ChatGPT login +
   browser OAuth + atomic OAuth store commit + GUI restart + provider-card
   sync/`meta.providerType` repair; never uses device-code login. Clipboard

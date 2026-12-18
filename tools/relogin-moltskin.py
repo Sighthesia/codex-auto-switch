@@ -68,6 +68,7 @@ DEFAULT_MOLTSKIN_DATA = Path(os.environ.get(
 
 AUTHORIZE_HOST = "auth.openai.com"
 TOKEN_URL = "https://auth.openai.com/oauth/token"
+REVOKE_URL = "https://auth.openai.com/oauth/revoke"
 CODEX_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
 CALLBACK_URI = "http://localhost:1455/auth/callback"
 CALLBACK_PORT = 1455
@@ -363,6 +364,42 @@ def exchange_code(code, verifier):
     if not isinstance(d, dict) or not d.get("refresh_token") or not d.get("id_token"):
         raise ReloginError("OAuth token 响应缺少 refresh_token/id_token")
     return d
+
+
+def revoke_refresh_token(token):
+    """Server-side sign-out: revoke one OAuth refresh token at
+    auth.openai.com/oauth/revoke (same endpoint Codex logout uses).
+    Empty token = already signed out. Raises ReloginError on transport/
+    HTTP failure so callers can abort before mutating any local state.
+    The token value is never logged."""
+    tok = str(token or "").strip()
+    if not tok:
+        return True
+    body = json.dumps({
+        "token": tok,
+        "token_type_hint": "refresh_token",
+        "client_id": CODEX_CLIENT_ID,
+    }).encode()
+    req = urllib.request.Request(
+        REVOKE_URL, data=body, method="POST",
+        headers={"Content-Type": "application/json",
+                 "Accept": "application/json",
+                 "User-Agent": "codex_cli_rs"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            r.read()
+            status = r.status
+    except urllib.error.HTTPError as e:
+        try:
+            detail = e.read().decode("utf-8", "replace")[:200]
+        except Exception:
+            detail = ""
+        raise ReloginError(f"吊销 refresh token 失败 HTTP {e.code}: {detail}")
+    except Exception as e:
+        raise ReloginError(f"吊销 refresh token 失败: {e}")
+    if status not in (200, 204):
+        raise ReloginError(f"吊销 refresh token 失败 HTTP {status}")
+    return True
 
 
 def _claims(token):
@@ -1747,6 +1784,61 @@ def ensure_chatgpt_web_login(mk, pid, email, manual_timeout=600, email_profile_i
                              totp_code_fn=_profile_totp_provider(mk, pid))
 
 
+def logout_chatgpt_web(mk, pid, email):
+    """Sign the Moltskin profile out of ChatGPT *web* (profile menu ->
+    Log out, plus the confirmation dialog when shown) and verify the
+    page no longer reports a logged-in session. Returns True when the
+    profile is logged out (including when it already was); raises
+    ReloginError otherwise so callers can fall back / abort."""
+    tid = mk.new_page(pid, "https://chatgpt.com/", background=False)
+    _PROFILE_CLICK = ("(()=>{" + _VIS_JS + """
+      const bs=[...document.querySelectorAll('button,[role=button],a')].filter(isVis);
+      const b=bs.find(x=>x.getAttribute('data-testid')==='accounts-profile-button'
+        ||/profile|account menu|个人资料|账户|账号菜单/i.test(x.getAttribute('aria-label')||''));
+      if(!b)return 'none';b.click();return 'ok';})()""")
+    _LOGOUT_CLICK = ("(()=>{" + _VIS_JS + """
+      const norm=s=>(s||'').replace(/\\s+/g,' ').trim();
+      const els=[...document.querySelectorAll('button,a,[role=menuitem],[role=button]')].filter(isVis);
+      const b=els.find(x=>/^(log out|sign out|退出登录|登出)$/i.test(norm(x.innerText||''))
+        ||/^(log out|sign out)$/i.test(norm(x.getAttribute('aria-label')||'')));
+      if(!b)return 'none';b.click();return norm(b.innerText||b.getAttribute('aria-label')||'ok');})()""")
+    try:
+        _exc = {}
+        url, _text, st = _wait_js_state(mk, pid, tid, timeout=20, exc_out=_exc)
+        if not st:
+            raise ReloginError(
+                f"Moltskin 配置 {email} 的 ChatGPT 页面不可读（{_exc.get('error') or 'timeout'}），"
+                "无法退出网页登录")
+        if not st.get("logged_in"):
+            if (st.get("login_btn") or st.get("email") or st.get("password")
+                    or "log-in" in url or "/auth/" in url):
+                log(f"  ChatGPT 网页已登出: {email}")
+                return True
+            raise ReloginError(
+                f"Moltskin 配置 {email} 的 ChatGPT 页面状态未知（url={url or '-'}），"
+                "无法确认退出登录")
+        for _attempt in range(4):
+            r = mk.js(pid, tid, _LOGOUT_CLICK)
+            if r == "none":
+                # Menu not open yet: open the profile menu, then retry.
+                if mk.js(pid, tid, _PROFILE_CLICK) != "ok":
+                    break
+                time.sleep(1.2)
+                continue
+            time.sleep(2.0)
+            _url2, _text2, st2 = _wait_js_state(mk, pid, tid, timeout=15, exc_out=_exc)
+            if st2 and not st2.get("logged_in"):
+                log(f"  ChatGPT 网页已退出登录: {email}")
+                return True
+        raise ReloginError(
+            f"Moltskin 配置 {email} 的 ChatGPT 网页退出未生效（仍显示已登录）")
+    finally:
+        try:
+            mk.close_page(pid, tid)
+        except Exception:
+            pass
+
+
 def _stop_gui_for_write():
     gui_pids = _gui_pids()
     if not gui_pids:
@@ -2160,6 +2252,109 @@ def delete_account_flow(args, selector):
     return aid
 
 
+def shelve_account_flow(args, selector):
+    """Shelve one account: sign it out of CC Switch (server-side refresh
+    token revocation; local tokens blanked, card + OAuth record kept so
+    the usual --auto re-login restores it) and out of its Moltskin
+    ChatGPT web profile. The GUI is stopped around the store write with
+    backups + locks, like delete/commit."""
+    oauth_path = Path(args.oauth_store)
+    cc_db = Path(args.cc_db)
+    aid, meta, _ = find_account(oauth_path, selector)
+    email = (meta.get("email") or "").strip()
+    log(f"== 静置账号 {email} ==")
+    is_real = oauth_path.resolve() == DEFAULT_OAUTH.resolve()
+    try:
+        marker = json.loads((oauth_path.parent
+                             / "codex_managed_oauth_live_auth.json").read_text(encoding="utf-8"))
+        if isinstance(marker, dict) and marker.get("account_id") == aid:
+            raise ReloginError("该账号是当前 live 登录，请先切换到其他账号后再静置")
+    except ReloginError:
+        raise
+    except Exception:
+        pass
+    cards = _provider_cards_for_account(cc_db, aid) if is_real or cc_db.exists() else []
+    if any(_cur for _cid, _name, _cur in cards):
+        raise ReloginError("该账号的官方卡片正在使用中，请先切换到其他账号后再静置")
+    if is_real and _gui_pids() and getattr(args, "no_restart_gui", False):
+        raise ReloginError("CC Switch GUI 正在运行；静置需临时关闭 GUI 以防内存 token 回写"
+                           "（去掉 --no-restart-gui 或先手动关闭 GUI）")
+    mk = Moltskin(args.moltskin_data)
+    mk._discover()
+    mk.ensure_service()
+    pid, prof_name = mk.find_profile_optional(email)
+    gui_was = False
+    try:
+        if is_real:
+            gui_was = _stop_gui_for_write()
+            if gui_was:
+                log("  已临时关闭 CC Switch GUI…")
+        if pid:
+            log(f"  Moltskin 配置: {prof_name} ({pid})，退出 ChatGPT 网页登录…")
+            started = mk.ensure_profile(pid)
+            try:
+                logout_chatgpt_web(mk, pid, email)
+            except ReloginError:
+                if not started:
+                    raise
+                # Fallback for a profile we launched: stop it and clear
+                # its cookies so no web session remains in the profile.
+                mk.stop_profile(pid)
+                started = False
+                try:
+                    mk.call(f"/profiles/{pid}/cookies", "DELETE", timeout=30)
+                except Exception as ce:
+                    raise ReloginError(f"网页退出登录失败且清 cookies 失败: {ce}")
+                log("  网页 Log out 未生效，已回退清空该配置 cookies")
+            finally:
+                if started:
+                    mk.stop_profile(pid)
+        else:
+            log(f"  ⊘ Moltskin 中没有 {email} 的同名配置，跳过网页退出（仅退出 CC Switch 登录）")
+        quota_lock = (Path.home() / ".local/state/codex-auto-switch/quota.lock"
+                      if is_real else oauth_path.with_suffix(".quota.lock"))
+        state_lock = oauth_path.parent / "state-mutation.lock"
+        with FileLock(quota_lock), FileLock(state_lock):
+            store = json.loads(oauth_path.read_text(encoding="utf-8"))
+            accounts = store.get("accounts") or {}
+            acct = accounts.get(aid)
+            if not isinstance(acct, dict):
+                raise ReloginError("写入前 OAuth 存储中已不存在该账号，已取消静置")
+            if is_real and _gui_pids():
+                raise ReloginError("CC Switch GUI 未能关闭，已取消静置")
+            backup_dir = oauth_path.parent / "backups"
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            ts = time.strftime("%Y%m%d-%H%M%S")
+            backup = backup_dir / f"codex_oauth_auth.pre-shelve-{ts}.json"
+            backup.write_text(oauth_path.read_text(encoding="utf-8"), encoding="utf-8")
+            try:
+                os.chmod(backup, 0o600)
+            except OSError:
+                pass
+            token = acct.get("refresh_token") or ""
+            if token:
+                log("  在服务端吊销 refresh token（退出该账号全部 Codex 登录）…")
+                revoke_refresh_token(token)
+            acct["refresh_token"] = ""
+            acct["id_token"] = ""
+            acct["token_updated_at_ms"] = int(time.time() * 1000)
+            accounts[aid] = acct
+            store["accounts"] = accounts
+            tmp = oauth_path.with_suffix(".json.shelve.tmp")
+            tmp.write_text(json.dumps(store, ensure_ascii=False, indent=2), encoding="utf-8")
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp, oauth_path)
+        web_note = "，Moltskin 网页已退出" if pid else "；无 Moltskin 配置，未退出网页"
+        log(f"  ✓ 已静置 {email}（CC Switch 登录已吊销{web_note}；卡片与记录保留，取消静置走重新登录）")
+        return aid
+    finally:
+        if gui_was:
+            _start_gui()
+
+
 def _pending_credential(email):
     """Credential saved by the TUI placeholder record (pending-adds.json,
     mode 0600, written when the credential was first entered). Moltskin's
@@ -2502,6 +2697,8 @@ def main(argv=None):
                     help="用 TUI 占位记录中保存的凭据继续新增该账号（出错暂停后手动续跑）")
     ap.add_argument("--delete", metavar="EMAIL_OR_ACCOUNT_ID",
                     help="删除该 CC Switch OAuth 账号及其绑定官方卡片（需备份+临时重启 GUI；Moltskin 配置保留；当前在用账号拒绝删除）")
+    ap.add_argument("--shelve", metavar="EMAIL",
+                    help="静置该账号：退出 Moltskin 网页登录并在服务端吊销 refresh token（保留卡片与记录，取消静置走 --auto 重登录；当前在用账号拒绝）")
     ap.add_argument("--ensure-cards", nargs="?", const="", metavar="EMAIL[,EMAIL]",
                     help="为 OAuth 存储中缺少官方卡片的账号补建 CC Switch 官方卡片（可指定邮箱，逗号分隔；省略则检查全部）")
     ap.add_argument("--email-profile", help="Moltskin 接码邮箱配置 id/名称（自动填充邮箱验证码）")
@@ -2535,6 +2732,10 @@ def main(argv=None):
 
     if args.delete is not None:
         delete_account_flow(args, args.delete)
+        return 0
+
+    if args.shelve is not None:
+        shelve_account_flow(args, args.shelve)
         return 0
 
     if args.ensure_cards is not None:

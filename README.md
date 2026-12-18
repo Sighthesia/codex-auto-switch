@@ -253,6 +253,8 @@ codex-auto-switch pool              # account pool: enabled/priority/thresholds
 codex-auto-switch pool disable <account>   # exclude from auto-switch candidates
 codex-auto-switch pool enable <account>
 codex-auto-switch pool unflag <account>    # manually cancel a degrade/capacity mark (re-detected marks reapply)
+codex-auto-switch pool shelve <account>   # shelve: sign out of CC Switch (revoke token) + Moltskin web, keep card
+codex-auto-switch pool unshelve <account> # unshelve: re-login via stored Moltskin credentials and re-enable
 codex-auto-switch pool detail <account>   # per-account detail: mark reason/times, counts, resets, check history (--json too)
 codex-auto-switch pool pin <account>       # preferred target whenever usable
 codex-auto-switch switch <account>         # manual activate now (+daemon restart)
@@ -427,6 +429,7 @@ option only requires editing the script. Keys:
 | `Space` | account: enable/disable · bool setting: toggle |
 | `Enter` | account: manual switch (with confirmation) · bool: toggle · enum/int: cycle · prompt text: edit (blank = auto/none) · action rows (check updates / service / **Account ops** / **Degrade check**) run |
 | `g` | login-expired account: start its re-login directly in the background (`--auto --account <email>`); stage logs stream on the message line and that account's quota refreshes on success (shown in the key bar when selected) |
+| `z` | shelve/unshelve (refuses the current account): shelve signs out of the Moltskin web profile and revokes the refresh token server-side, excluding the account (card kept); unshelve re-logs in automatically and restores it |
 | `r` | query the selected account (or current account when a non-account row is selected); spinner shows on that row |
 | `R` | query all accounts (spinner on every row) |
 | `p` | pin/unpin selected account |
@@ -566,6 +569,13 @@ that window). Phone-SMS verification, CAPTCHAs, and email codes without a
 bound mail profile still pause for the user in the visible window (up to
 `--manual-timeout`, default 600 s) and then resume automatically; a bound
 mail profile (`--email-profile`) auto-fills email codes.
+
+To park an account completely for a while, **shelve** it: press `z` on the
+account row (or `pool shelve <account>`) to sign out of its Moltskin web
+profile, revoke its refresh token in CC Switch server-side, and mark it
+shelved (card and OAuth record kept; never a switch candidate). Unshelve
+with `z`/`g` or `pool unshelve <account>` to re-login automatically and
+restore it. The current account cannot be shelved; switch away first.
 
 Without `--auto`: keep the CC Switch GUI open, turn off "open browser on
 login" in Auth Center (or use the pending login's "Copy link"), click
