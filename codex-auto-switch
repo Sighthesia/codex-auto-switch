@@ -333,6 +333,84 @@ def run(cmd, timeout=60):
             cmd = [resolved] + list(cmd[1:])
     return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
 
+def _cc_switch_error_text(result):
+    """First meaningful error line from a failed cc-switch CLI call."""
+    raw = "\x1b[0m".join(x for x in ((result.stderr or ""), (result.stdout or "")) if x)
+    raw = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", raw)
+    lines = []
+    for ln in raw.splitlines():
+        ln = ln.strip()
+        if not ln:
+            continue
+        ln = re.sub(r"^(?:Error|错误)[:：]\s*", "", ln)
+        if ln:
+            lines.append(ln)
+    preferred = [ln for ln in lines
+                 if not ln.startswith(("✓", "Application:", "注意：", "Provider:"))]
+    pick = preferred or lines
+    return (pick[0] if pick else "")[:200]
+
+def _is_login_expired_error(msg):
+    low = str(msg or "").lower()
+    if "refresh token" in low and any(k in low for k in ("失效", "过期", "expired", "invalid", "revoked")):
+        return True
+    if any(k in low for k in ("登录过期", "登录失效", "login expired", "login_expired",
+                               "invalid_grant", "token unavailable")):
+        return True
+    return False
+
+def _switch_error_detail(result, cfg=None):
+    """Compact `rc · reason · hint` string for failed switch messages."""
+    msg = _cc_switch_error_text(result)
+    detail = str(result.returncode)
+    if msg:
+        detail += f" · {msg}"
+        if _is_login_expired_error(msg):
+            hint = s("switch_expired_hint", cfg)
+            if hint:
+                detail += f" · {hint}"
+    return detail
+
+def _apply_switch_failure_to_row(results, provider_id, msg):
+    """Flag a row whose switch failed due to an expired login as unavailable."""
+    if not provider_id or not _is_login_expired_error(msg):
+        return False
+    changed = False
+    for q in results or []:
+        if (isinstance(q, dict) and q.get("id") == provider_id
+                and q.get("ok", True)):
+            q.update({"ok": False, "five": None, "seven": None,
+                      "resets5": None, "resets7": None,
+                      "error": msg or "login expired"})
+            q.pop("_loading", None)
+            changed = True
+    return changed
+
+def _mark_quota_snapshot_expired(provider_id, msg):
+    """Patch one expired-login row in the display snapshot without refreshing it."""
+    try:
+        d = json.loads(QUOTA_CACHE_FILE.read_text(encoding="utf-8"))
+        matched = False
+        for q in d.get("results") or []:
+            if isinstance(q, dict) and q.get("id") == provider_id:
+                q.update({"ok": False, "five": None, "seven": None,
+                          "resets5": None, "resets7": None,
+                          "error": msg or "login expired",
+                          "snap_state": "st_unavail_expired"})
+                q.pop("_loading", None)
+                q.pop("resets5_rel_sec", None)
+                q.pop("resets7_rel_sec", None)
+                matched = True
+        if not matched:
+            return False
+        d["candidates"] = [c for c in (d.get("candidates") or []) if c != provider_id]
+        tmp = QUOTA_CACHE_FILE.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, QUOTA_CACHE_FILE)
+        return True
+    except Exception:
+        return False
+
 def acquire_singleton_lock(f):
     """Exclusive non-blocking file lock (flock on POSIX, msvcrt on Windows)."""
     try:
@@ -568,6 +646,7 @@ _STR = {
         "daemon_restart_failed": "daemon 重启未确认，已切换账号但 daemon 可能仍在用旧进程",
         "switching": "切号中…",
         "switched": "已切换到 {email}", "switch_failed": "切换失败 rc={rc}",
+        "switch_expired_hint": "需先重登录该账号（账号维护）",
         "switch_cancelled": "已取消切换",
         "footer_help": "↑↓ 选择 · PgUp/PgDn 翻页 · 空格 开关/启用 · i 详情 · Enter 编辑/切换 · p 置顶 · x 删除账号 · ←→ 调节 · S 会话 · d 降智检测 · v 检测结果 · r 查询选中 · R 全部查询 · q 退出",
         "saved": "{label} 已保存", "edit_cancelled": "已取消编辑", "updated": "{label} 已更新",
@@ -732,6 +811,7 @@ _STR = {
         "daemon_restart_failed": "Daemon restart not confirmed; account switched but daemon may still be the old process",
         "switching": "Switching…",
         "switched": "Switched to {email}", "switch_failed": "Switch failed rc={rc}",
+        "switch_expired_hint": "re-login this account first (Account ops)",
         "switch_cancelled": "Switch cancelled",
         "footer_help": "↑↓ select · PgUp/PgDn page · Space toggle · i detail · Enter edit/switch · p pin · x delete account · ←→ adjust · S sessions · d degrade check · v check result · r query selected · R query all · q quit",
         "saved": "{label} saved", "edit_cancelled": "Edit cancelled", "updated": "{label} updated",
@@ -4646,7 +4726,11 @@ def cmd_switch(args):
         return 0
     r = run(["cc-switch", "-a", "codex", "provider", "switch", pid], timeout=120)
     if r.returncode != 0:
-        print(f"切换失败 rc={r.returncode}: {r.stdout[:300]} {r.stderr[:300]}", file=sys.stderr)
+        msg = _cc_switch_error_text(r)
+        if msg and _is_login_expired_error(msg):
+            _mark_quota_snapshot_expired(pid, msg)
+        detail = _switch_error_detail(r, cfg)
+        print(f"切换失败 rc={detail}", file=sys.stderr)
         return 1
     _invalidate_quota_snapshot()
     _record_switch_event(pid)
@@ -6269,7 +6353,8 @@ def _degrade_check_worker(holder, target_pid=None, target_email=None):
             holder["stage"] = f"切换至 {target_email or target_pid}…"
             r = run(["cc-switch", "-a", "codex", "provider", "switch", str(target_pid)], timeout=120)
             if r.returncode != 0:
-                raise _CheckUnavailable(f"切换到目标账号失败 (rc={r.returncode})")
+                raise _CheckUnavailable(
+                    f"切换到目标账号失败 ({_switch_error_detail(r, cfg_gate)})")
             holder["switched_to"] = target_pid
             _record_switch_event(target_pid)
         script = _degrade_script_path()
@@ -6333,8 +6418,11 @@ def _tui_switch_worker(holder, provider_id, email):
         holder["stage"] = s("executing", load_config()).format(email=email or provider_id)
         r = run(["cc-switch", "-a", "codex", "provider", "switch", str(provider_id)], timeout=120)
         if r.returncode != 0:
-            holder["result"] = ("err", str(r.returncode))
+            msg = _cc_switch_error_text(r)
+            holder["error"] = msg
+            holder["result"] = ("err", _switch_error_detail(r, load_config()))
             return
+        holder["error"] = None
         _record_switch_event(str(provider_id))
         cfg = load_config()
         restart_ok = True
@@ -6992,7 +7080,7 @@ def run_tui():
         delete_worker = {"thread": None, "result": None}
         degrade_worker = {"thread": None, "result": None}
         switch_worker = {"thread": None, "result": None, "q": None, "pid": None,
-                         "email": None, "stage": "", "started_at": 0}
+                         "email": None, "stage": "", "started_at": 0, "error": None}
         view_state = {"selectable": [], "sel": 0}
 
         def refresh_sys_state():
@@ -8103,7 +8191,12 @@ def run_tui():
                     message = s("switched", cfg_now).format(email=_swemail)
                 else:
                     message = s("switch_failed", cfg_now).format(rc=detail)
+                    _fail_msg = switch_worker.get("error") or ""
+                    if _apply_switch_failure_to_row(results, _swpid, _fail_msg):
+                        _sync_local_view()
+                        _mark_quota_snapshot_expired(_swpid, _fail_msg)
                 switch_worker["result"] = None
+                switch_worker["error"] = None
             for _w, _fallback in ((switch_worker, "switching"), (add_worker, "add_running"),
                                   (relogin_worker, "relogin_running"),
                                   (delete_worker, "delete_running"), (degrade_worker, "degrade_running")):
@@ -8550,6 +8643,7 @@ def run_tui():
                         switch_worker["email"] = _em
                         switch_worker["stage"] = ""
                         switch_worker["started_at"] = time.time()
+                        switch_worker["error"] = None
                         t = _th.Thread(target=_tui_switch_worker,
                                        args=(switch_worker, q["id"], _em), daemon=True)
                         switch_worker["thread"] = t

@@ -461,7 +461,10 @@ Quota data loads asynchronously: the screen renders immediately, a braille
 spinner marks every row being queried, and `r`/`R` never freeze input. All
 changes write the config file immediately (the watcher hot-reloads it); a
 manual switch from the TUI goes through `cc-switch provider switch` plus the
-configured daemon restart. The merged **Account ops** action picks a target with `←`/`→`: all expired
+configured daemon restart. A failed switch shows the actual `cc-switch` error
+(e.g. `Refresh Token 失效或已过期`) with a re-login hint; an expired login
+also marks that row and the quota snapshot as unavailable and removes it from
+the candidate list. The merged **Account ops** action picks a target with `←`/`→`: all expired
 accounts (runs `codex-auto-switch-relogin --auto --all`), a single account
 (`--auto --account`), or **Add account**. Re-login runs in a background
 thread, so the UI stays responsive and reports the completion/failure summary
