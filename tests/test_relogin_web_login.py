@@ -43,8 +43,9 @@ class FakeMK:
 
     def __init__(self, password="stored-pw", totp_code="654321",
                  chrome_first=False, pages=None, page_urls=None,
-                 accounts_preset=None, ws_options=None):
+                 accounts_preset=None, ws_options=None, stages=None):
         self.stage = 0
+        self.STAGES = stages or type(self).STAGES
         self.filled = {}
         self.clicks = 0
         self.tagged = None
@@ -265,5 +266,45 @@ mk10b = FakeMK(ws_options=[
      "label": "VM 个人账户 Vincent Martinez"}])
 res10b = mod._select_workspace_and_continue(mk10b, "pf1", "t1", "", "")
 assert res10b and res10b["value"] == "team-ws-id", res10b  # label heuristic
+
+# ---- 11. auth error page ("Operation timed out") auto-clicks Retry -------
+ERR_STAGE = {"url": "https://auth.openai.com/log-in/password",
+             "path": "/log-in/password", "title": "Error",
+             "text": "糟糕，出错了！ Operation timed out",
+             "login_btn": False, "email": False, "password": False,
+             "code_input": False, "code_val": "", "tel_val": "",
+             "logged_in": False}
+mk11 = FakeMK(password="stored-pw", totp_code="654321",
+              stages=[ERR_STAGE] + list(FakeMK.STAGES))
+tid11 = mod.ensure_chatgpt_web_login(mk11, "pf1", "user@example.com", manual_timeout=60)
+assert tid11 == "t1"
+assert [v for k, v in mk11.filled.items() if "type=email" in k] == ["user@example.com"], mk11.filled
+assert [v for k, v in mk11.filled.items() if "type=password" in k] == ["stored-pw"]
+
+# ---- 12. logged-out homepage: Log in button branch drives the login ------
+HOME_STAGE = {"url": "https://chatgpt.com/", "path": "/", "title": "ChatGPT",
+              "text": "Log in Sign up for free New chat",
+              "login_btn": True, "email": False, "password": False,
+              "code_input": False, "code_val": "", "tel_val": "",
+              "logged_in": False}
+mk12 = FakeMK(password="stored-pw", totp_code="654321",
+              stages=[HOME_STAGE] + list(FakeMK.STAGES))
+tid12 = mod.ensure_chatgpt_web_login(mk12, "pf1", "user@example.com", manual_timeout=60)
+assert tid12 == "t1"
+assert [v for k, v in mk12.filled.items() if "type=email" in k] == ["user@example.com"]
+
+# ---- 13. region-unsupported error page fails fast with a clear message ---
+REGION_STAGE = {"url": "https://auth.openai.com/oauth/authorize?client_id=x",
+                "path": "/oauth/authorize", "title": "Error",
+                "text": '{"error":{"code":"unsupported_country_region_territory"}}',
+                "login_btn": False, "email": False, "password": False,
+                "code_input": False, "code_val": "", "tel_val": "",
+                "logged_in": False}
+mk13 = FakeMK(password="stored-pw", stages=[REGION_STAGE])
+try:
+    mod.ensure_chatgpt_web_login(mk13, "pf1", "user@example.com", manual_timeout=60)
+    raise AssertionError("expected ReloginError")
+except mod.ReloginError as e:
+    assert "地区不支持" in str(e), e
 
 print("ALL RELOGIN WEB LOGIN TESTS PASSED")

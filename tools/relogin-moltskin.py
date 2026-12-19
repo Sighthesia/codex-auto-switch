@@ -1046,6 +1046,18 @@ def drive_browser_login(mk, pid, url, email, expected_ws, plan_type, timeout=90,
             nonlocal last_action_at, last_action_url
             last_action_at = time.time()
             last_action_url = u
+        if (("something went wrong" in low or "operation timed out" in low
+                or "出错了" in text or "出了点问题" in text) and not _act_throttled()):
+            try:
+                _rc = _click_continue(mk, pid, tid, "^重试$|^Retry$|^Try again$|^再试一次$")
+            except Exception:
+                _rc = "none"
+            if _rc != "none":
+                log(f"  检测到授权错误页，自动点击重试: {_rc!r}")
+                _mark_action()
+                deadline = max(deadline, time.time() + 120)
+                time.sleep(1.5)
+                continue
         if u.startswith(f"http://localhost:{CALLBACK_PORT}/auth/callback"):
             if "authorization received" in low or "授权" in text:
                 return tid, "callback"
@@ -1486,7 +1498,15 @@ def login_chatgpt_web(mk, pid, email, password, totp_secret, manual_timeout=600,
             except Exception:
                 continue
     if not tid:
-        tid = mk.new_page(pid, "https://chatgpt.com/", background=False)
+        tid = mk.new_page(pid, "https://chatgpt.com/")
+    _seen_pages = {tid}
+    try:
+        for _pg in mk.list_pages(pid):
+            _pt0 = _pg.get("target_id") or ""
+            if _pt0:
+                _seen_pages.add(_pt0)
+    except Exception:
+        pass
     deadline = time.time() + 180
     manual_key = None
     manual_deadline = None
@@ -1578,7 +1598,7 @@ def login_chatgpt_web(mk, pid, email, password, totp_secret, manual_timeout=600,
             _chrome_errs += 1
             if _chrome_errs > 3:
                 log("  WARN 页面连接反复失败（chrome-error），重新打开登录页面…")
-                tid = mk.new_page(pid, "https://chatgpt.com/", background=False)
+                tid = mk.new_page(pid, "https://chatgpt.com/")
                 last_action = 0.0
                 last_url = ""
                 manual_key = None
@@ -1598,6 +1618,8 @@ def login_chatgpt_web(mk, pid, email, password, totp_secret, manual_timeout=600,
             time.sleep(2.0)
             continue
         _chrome_errs = 0
+        if "unsupported_country_region_territory" in low or ("not supported" in low and "region" in low):
+            raise ReloginError("OpenAI 返回地区不支持（unsupported_country_region_territory）；请检查 Moltskin/Clash 代理。")
         path = str(st.get("path") or "")
         # Positive logged-in marker + stable double-check: the login SPA
         # briefly renders no inputs while navigating email -> password, which
@@ -1709,6 +1731,23 @@ def login_chatgpt_web(mk, pid, email, password, totp_secret, manual_timeout=600,
             continue
         manual_key = None
         manual_deadline = None
+        # Auth backend error page ("Oops, something went wrong" /
+        # "Operation timed out" with a Retry button): click Retry and
+        # resume instead of polling a dead page until the deadline.
+        if (("something went wrong" in low or "operation timed out" in low
+                or "出错了" in text or "出了点问题" in text)
+                and (time.time() - last_action >= 2.0 or url != last_url)):
+            try:
+                _rc = _click_continue(mk, pid, tid, "^重试$|^Retry$|^Try again$|^再试一次$")
+            except Exception:
+                _rc = "none"
+            if _rc != "none":
+                log(f"  检测到登录错误页，自动点击重试: {_rc!r}")
+                deadline = max(deadline, time.time() + 120)
+                last_action = time.time()
+                last_url = url
+                time.sleep(1.5)
+                continue
         # Throttle repeat clicks on the same URL while SPA navigates/verifies.
         if time.time() - last_action < 2.0 and url == last_url:
             time.sleep(0.4)
@@ -1780,6 +1819,25 @@ def login_chatgpt_web(mk, pid, email, password, totp_secret, manual_timeout=600,
                 clicked = _click_continue(mk, pid, tid, "^Log in$|^登录$|^Sign in$")
                 if clicked != "none":
                     acted = True
+                    # The landing-page Log in button may open the auth flow
+                    # in a NEW tab instead of navigating this one; adopt
+                    # that tab so the loop drives the real login page.
+                    try:
+                        for _pg in mk.list_pages(pid):
+                            _pt = _pg.get("target_id") or ""
+                            if not _pt or _pt == tid or _pt in _seen_pages:
+                                continue
+                            _pu, _ptx = _page_state(mk, pid, _pt)
+                            if _pu.startswith("chrome-error://"):
+                                continue
+                            if ("auth.openai.com/log-in" in _pu or "/oauth/authorize" in _pu
+                                    or _pu.startswith("https://chatgpt.com/auth")):
+                                tid = _pt
+                                _seen_pages.add(_pt)
+                                log("  复用新打开的登录页面继续登录")
+                                break
+                    except Exception:
+                        pass
                 else:
                     time.sleep(0.4)
             else:
@@ -1911,7 +1969,7 @@ def logout_chatgpt_web(mk, pid, email):
     page no longer reports a logged-in session. Returns True when the
     profile is logged out (including when it already was); raises
     ReloginError otherwise so callers can fall back / abort."""
-    tid = mk.new_page(pid, "https://chatgpt.com/", background=False)
+    tid = mk.new_page(pid, "https://chatgpt.com/")
     _PROFILE_CLICK = ("(()=>{" + _VIS_JS + """
       const bs=[...document.querySelectorAll('button,[role=button],a')].filter(isVis);
       const b=bs.find(x=>x.getAttribute('data-testid')==='accounts-profile-button'
