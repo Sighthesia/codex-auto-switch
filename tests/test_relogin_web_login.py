@@ -293,6 +293,23 @@ tid12 = mod.ensure_chatgpt_web_login(mk12, "pf1", "user@example.com", manual_tim
 assert tid12 == "t1"
 assert [v for k, v in mk12.filled.items() if "type=email" in k] == ["user@example.com"]
 
+# ---- 16. Introduce-yourself onboarding is skipped straight to OAuth -----
+INTRODUCE_STAGE = {"url": "https://chatgpt.com/onboarding", "path": "/onboarding",
+                   "title": "Welcome", "text": "Introduce yourself Add a name and "
+                   "photo your teammates will recognize. Your name Profile handle "
+                   "Your role Choose your role Continue",
+                   "login_btn": False, "email": False, "password": False,
+                   "code_input": False, "code_val": "", "tel_val": "",
+                   "logged_in": False}
+mk16 = FakeMK(password="stored-pw", stages=[INTRODUCE_STAGE])
+tid16 = mod.ensure_chatgpt_web_login(mk16, "pf1", "user@example.com", manual_timeout=60)
+assert tid16 == "t1"
+assert mk16.filled == {}, mk16.filled  # returned immediately, no fill attempts
+
+# ---- 17. click matching is case-insensitive (Continue vs continue) -------
+import inspect as _inspect
+assert "RegExp(p, 'i')" in _inspect.getsource(mod._click_continue)
+
 # ---- 13. region-unsupported error page fails fast with a clear message ---
 REGION_STAGE = {"url": "https://auth.openai.com/oauth/authorize?client_id=x",
                 "path": "/oauth/authorize", "title": "Error",

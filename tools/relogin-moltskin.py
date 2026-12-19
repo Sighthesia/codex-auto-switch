@@ -1356,7 +1356,7 @@ def _click_continue(mk, pid, tid, patterns="^Continue$|^继续$|^Verify$|^验证
     # not shadow the actual submit ("Continue") inside the login modal's
     # form/dialog, so prefer form/dialog submit buttons, then pattern order.
     expr = ("""(()=>{""" + _VIS_JS + """
-      const alts = %s.split('|').map(p=>new RegExp(p));
+      const alts = %s.split('|').map(p=>new RegExp(p, 'i'));
       const norm=s=>(s||'').replace(/\\s+/g,' ').trim();
       const bs=[...document.querySelectorAll('button,[role=button],input[type=submit]')]
         .filter(b=>isVis(b) && !b.disabled && b.getAttribute('aria-disabled')!=='true');
@@ -1633,6 +1633,13 @@ def login_chatgpt_web(mk, pid, email, password, totp_secret, manual_timeout=600,
                 log(f"  ChatGPT 已登录: {email}")
                 return tid
             continue
+        # New-workspace onboarding ("Introduce yourself" name/handle/role
+        # form) only appears for an authenticated session that just joined
+        # a workspace. Skip it entirely: the OAuth flow below does not need
+        # the web profile form completed.
+        if "introduce yourself" in low:
+            log(f"  已进入新工作区欢迎页，跳过资料完善直接继续 OAuth: {email}")
+            return tid
         # Page classification. Authenticator MFA pages also say "6-digit
         # code" — phone checks must be explicit before any TOTP logic.
         is_add_phone = (("/add-phone" in url) or ("add your phone number" in low)
@@ -1675,14 +1682,6 @@ def login_chatgpt_web(mk, pid, email, password, totp_secret, manual_timeout=600,
             need_manual = True
             reason = "2FA 验证码（未配置可用的 TOTP 自动填充）"
             mkey = "mfa:" + path
-        elif "introduce yourself" in low:
-            # New-workspace profile form (name/handle/role): the user's own
-            # identity choices, so wait in the visible window instead of
-            # inventing values; completion lands on the logged-in home.
-            # (The preceding Get-started step is auto-clicked above.)
-            need_manual = True
-            reason = "新工作区资料完善（Introduce yourself）"
-            mkey = "onboarding:" + path
         if need_manual:
             if manual_key != mkey or manual_deadline is None:
                 manual_key = mkey
