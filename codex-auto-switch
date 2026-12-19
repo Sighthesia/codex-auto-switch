@@ -1208,9 +1208,18 @@ def _cc_quota_cli(provider_id):
                     "queried_at": (d.get("queriedAt") or 0) / 1000 or time.time(),
                     "five": 0.0, "seven": thirty.get("utilization"),
                     "resets5": thirty.get("resetsAt"), "resets7": thirty.get("resetsAt")}
+        seven_only = by.get("seven_day") or {}
+        if seven_only.get("utilization") is not None:
+            # Business Premium (prolite) workspaces likewise expose only a
+            # weekly window (no 5h tier): same treatment as 30_day-only.
+            return {"id": provider_id, "name": name, "ok": True, "source": "cli",
+                    "quota_window": "seven_day_only",
+                    "queried_at": (d.get("queriedAt") or 0) / 1000 or time.time(),
+                    "five": 0.0, "seven": seven_only.get("utilization"),
+                    "resets5": seven_only.get("resetsAt"), "resets7": seven_only.get("resetsAt")}
         return {"id": provider_id, "name": name, "ok": False, "five": None,
                 "seven": None, "resets5": None, "resets7": None,
-                "error": "no five_hour/30_day tier in quota response",
+                "error": "no five_hour/30_day/seven_day tier in quota response",
                 "queried_at": (d.get("queriedAt") or 0) / 1000 or None}
     return {"id": provider_id, "name": name, "ok": True, "source": "cli",
             "queried_at": (d.get("queriedAt") or 0) / 1000 or time.time(),
