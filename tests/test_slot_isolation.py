@@ -1,0 +1,360 @@
+"""Isolated tests for the slot-isolation backend (Phases 1-4 core)."""
+import importlib.machinery
+import importlib.util
+import json
+import os
+import socket
+import sqlite3
+import stat
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+_tmp = Path(tempfile.mkdtemp(prefix="cas-slot-test-"))
+os.environ["CODEX_AUTO_SWITCH_STATE_DIR"] = str(_tmp / "state")
+os.environ["CODEX_AUTO_SWITCH_CONFIG"] = str(_tmp / "config.json")
+os.environ["CODEX_SLOTS_DIR"] = str(_tmp / "slots")
+
+
+def _load(name, path):
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+cas = _load("cas_slot", ROOT / "codex-auto-switch")
+deg = _load("deg_slot", ROOT / "tools" / "degrade-check.py")
+rel = _load("rel_slot", ROOT / "tools" / "relogin-moltskin.py")
+gw = _load("gw_slot", ROOT / "tools" / "slot-gateway.py")
+cas.log = lambda *a, **k: None
+cas.DRY_RUN = False
+
+
+def write_cfg(data):
+    cas.CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    cas.CONFIG_FILE.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    cas.CFG = cas.load_config()
+
+
+def jwts(email):
+    import base64
+    payload = base64.urlsafe_b64encode(json.dumps({"email": email}).encode()).decode().rstrip("=")
+    return "eyJhbGciOiJub25lIn0." + payload + "."
+
+
+# ---- 1. slot init / contract / verify isolation (AC-01) ----
+write_cfg({"account_backend": "cc-switch"})
+m1 = cas.slot_init("slot-01", email="a@example.test", account_id="acct-a")
+m2 = cas.slot_init("slot-02", email="b@example.test", account_id="acct-b",
+                   tz="Asia/Tokyo", lang="ja_JP.UTF-8")
+assert m1["schema_version"] == 1 and m1["proxy_mode"] == "direct" and m1["enabled"] is True
+assert (cas._slot_dir("slot-01").stat().st_mode & 0o777) == 0o700
+for p in (cas._slot_meta_path("slot-01"), cas._slot_dir("slot-01") / "machine-id",
+          cas._slot_dir("slot-01") / "dbus" / "machine-id",
+          cas._slot_home("slot-01") / "installation_id"):
+    assert (p.stat().st_mode & 0o777) == 0o600, p
+mid1 = (cas._slot_dir("slot-01") / "machine-id").read_text().strip()
+mid2 = (cas._slot_dir("slot-02") / "machine-id").read_text().strip()
+assert len(mid1) == 32 and mid1 != mid2
+iid1 = (cas._slot_home("slot-01") / "installation_id").read_text().strip()
+iid2 = (cas._slot_home("slot-02") / "installation_id").read_text().strip()
+assert iid1 != iid2 and len(iid1) == 36
+assert (cas._slots_root() / "shared" / "base-config.toml").exists()
+assert (cas._slot_home("slot-01") / "config.toml").exists()
+assert cas._slot_ids() == ["slot-01", "slot-02"]
+
+v1 = cas._slot_verify_isolation("slot-01")
+v2 = cas._slot_verify_isolation("slot-02")
+assert v1["ok"] and v2["ok"], (v1, v2)
+assert v1["observed"]["machine_etc"] == mid1
+assert v1["observed"]["machine_dbus"] == mid1
+assert v2["observed"]["machine_etc"] == mid2
+assert v2["observed"]["hostname"] == "ws-slot-02"
+assert v2["observed"]["tz"] == "Asia/Tokyo" and v2["observed"]["lang"] == "ja_JP.UTF-8"
+assert iid1 not in (mid1, mid2)
+
+# Fixed control-socket publish: host ~/.codex symlink follows the active slot.
+_fake_sock = _tmp / "daemon-test.sock"
+_fake_sock.write_text("")
+_ctrl_dir = cas._slot_home("slot-01") / "app-server-control"
+_ctrl_dir.mkdir(parents=True, exist_ok=True)
+(_ctrl_dir / "app-server-control.sock").symlink_to(str(_fake_sock))
+_host_home = _tmp / "host-home"
+assert cas._slot_publish_host_control("slot-01", host_home=_host_home) is True
+_host_link = _host_home / ".codex" / "app-server-control" / "app-server-control.sock"
+assert _host_link.is_symlink() and os.readlink(_host_link) == str(_fake_sock)
+# Missing slot link fails closed without changing the published host link.
+(_ctrl_dir / "app-server-control.sock").unlink()
+assert cas._slot_publish_host_control("slot-01", host_home=_host_home) is False
+assert os.readlink(_host_link) == str(_fake_sock)
+
+# contract validation errors
+assert cas._slot_validate_meta("slot-01", {**m1, "slot_id": "slot-99"})
+assert cas._slot_validate_meta("slot-01", {**m1, "proxy_mode": "bogus"})
+assert cas._slot_validate_meta("slot-01", {**m1, "proxy_mode": "slot_gateway",
+                                            "gateway_port": None})
+try:
+    cas.slot_init("bad-id", email="x@example.test")
+    raise AssertionError("bad slot id accepted")
+except ValueError:
+    pass
+
+# ---- 2. proxy policy fail-closed (AC-09 foundation) ----
+write_cfg({"account_backend": "slot"})
+try:
+    cas._slot_proxy_url("slot-01", {"slot_shared_proxy_url": None})
+    raise AssertionError("direct should be None")
+except Exception:
+    pass
+# shared requires configured URL
+m3 = cas.slot_init("slot-03", email="c@example.test", account_id="acct-c",
+                   proxy_mode="shared")
+try:
+    cas.slot_env("slot-03", {"slot_shared_proxy_url": None})
+    raise AssertionError("shared without url accepted")
+except RuntimeError:
+    pass
+env_shared = cas.slot_env("slot-03", {"slot_shared_proxy_url": "http://127.0.0.1:8888"})
+assert env_shared["HTTPS_PROXY"] == "http://127.0.0.1:8888"
+assert env_shared["NO_PROXY"] == "127.0.0.1,localhost,::1"
+# slot_gateway requires healthy local port
+m4 = cas.slot_init("slot-04", email="d@example.test", account_id="acct-d",
+                   proxy_mode="slot_gateway", gateway_port=28197)
+try:
+    cas.slot_env("slot-04", {})
+    raise AssertionError("unhealthy gateway accepted")
+except RuntimeError:
+    pass
+# duplicate port rejected
+try:
+    cas.slot_init("slot-05", email="e@example.test", account_id="acct-e",
+                  proxy_mode="slot_gateway", gateway_port=28197)
+    raise AssertionError("duplicate gateway port accepted")
+except ValueError:
+    pass
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", 28197))
+srv.listen(1)
+try:
+    env_gw = cas.slot_env("slot-04", {})
+    assert env_gw["HTTPS_PROXY"] == "http://127.0.0.1:28197"
+    argv = cas._slot_bwrap_argv("slot-04", ["codex", "app-server", "daemon", "version"], {})
+    assert "--ro-bind" in argv and "/etc/machine-id" in argv and "/var/lib/dbus" in argv
+    assert "--unshare-uts" in argv and "ws-slot-04" in argv and "CODEX_HOME" in argv
+    assert "HTTP_PROXY" in argv and "http://127.0.0.1:28197" in argv
+    # direct mode unsets proxy vars
+    argv_direct = cas._slot_bwrap_argv("slot-01", ["true"], {})
+    assert "--unsetenv" in argv_direct and "HTTPS_PROXY" in argv_direct
+finally:
+    srv.close()
+
+# ---- 3. backend dispatch + slot.json enabled authority ----
+write_cfg({"account_backend": "slot"})
+cas._slot_set_active("slot-01")
+provs = cas.official_providers()
+assert [p[0] for p in provs] == ["slot-01", "slot-02", "slot-03", "slot-04"]
+assert cas.current_provider_id() == "slot-01"
+prof = cas.account_profile("slot-02")
+assert prof["email"] == "b@example.test" and prof["providers"] == 1
+assert cas.account_email("slot-02", "ignored") == "b@example.test"
+cfg = cas.load_config()
+assert cas.account_cfg_for({"id": "slot-02", "name": "slot-02"}, cfg)["enabled"] is True
+cas._slot_set_enabled("slot-02", False, "degraded")
+cfg = cas.load_config()
+acfg = cas.account_cfg_for({"id": "slot-02", "name": "slot-02"}, cfg)
+assert acfg["enabled"] is False and acfg["disabled_reason"] == "degraded"
+assert cas._is_slot_backend({"account_backend": "cc-switch"}) is False
+# slot list verify via CLI parser path (no daemon)
+assert cas.cmd_slot(["list", "--json"]) == 0
+
+# ---- 4. cross-slot single-session migration (AC-06 core) ----
+def make_state_db(path, rows):
+    con = sqlite3.connect(str(path))
+    con.execute("""CREATE TABLE threads (
+        id TEXT PRIMARY KEY, rollout_path TEXT NOT NULL, created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL, source TEXT NOT NULL, model_provider TEXT NOT NULL,
+        cwd TEXT NOT NULL, title TEXT NOT NULL, sandbox_policy TEXT NOT NULL,
+        approval_mode TEXT NOT NULL, tokens_used INTEGER NOT NULL DEFAULT 0,
+        has_user_event INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0,
+        cli_version TEXT NOT NULL DEFAULT '', first_user_message TEXT NOT NULL DEFAULT '',
+        preview TEXT NOT NULL DEFAULT '', creator_user_id TEXT, creator_account_id TEXT)""")
+    for r in rows:
+        cols = ",".join(r.keys())
+        con.execute(f"INSERT INTO threads ({cols}) VALUES ({','.join('?'*len(r))})", list(r.values()))
+    con.commit(); con.close()
+
+sess_dir = cas._slot_home("slot-01") / "sessions" / "2026" / "12" / "19"
+sess_dir.mkdir(parents=True, exist_ok=True)
+parent_meta = {"type": "session_meta", "payload": {
+    "id": "sess-parent", "cwd": "/tmp/p", "creator_account_id": "acct-a",
+    "creator_user_id": "user-a", "account_scoped": True}}
+parent_rollout = sess_dir / "parent.jsonl"
+parent_raw = (json.dumps(parent_meta, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
+parent_raw += b'{"type":"response_item","payload":{"role":"user","content":"hi"}}\n'
+parent_rollout.write_bytes(parent_raw)
+# strip removes creator_* keys -> compute expected delta by test logic
+stripped_parent = json.dumps({"type": "session_meta", "payload": {
+    "id": "sess-parent", "cwd": "/tmp/p"}}, ensure_ascii=False, separators=(",", ":")).encode() + b"\n"
+parent_delta = len(parent_meta and (json.dumps(parent_meta, ensure_ascii=False, separators=(",", ":")) + "\n").encode()) - len(stripped_parent)
+child_meta = {"type": "session_meta", "payload": {
+    "id": "sess-child", "cwd": "/tmp/p", "creator_account_id": "acct-a",
+    "history_base": {"thread_id": "sess-parent", "end_byte_offset": len(parent_raw)}}}
+child_rollout = sess_dir / "child.jsonl"
+child_raw = (json.dumps(child_meta, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
+child_raw += b'{"type":"response_item","payload":{"role":"user","content":"fork"}}\n'
+child_rollout.write_bytes(child_raw)
+make_state_db(cas._slot_home("slot-01") / "state_5.sqlite", [
+    {"id": "sess-parent", "rollout_path": str(parent_rollout), "created_at": 1,
+     "updated_at": 1, "source": "cli", "model_provider": "openai", "cwd": "/tmp/p",
+     "title": "p", "sandbox_policy": "x", "approval_mode": "never",
+     "creator_account_id": "acct-a", "creator_user_id": "user-a"},
+    {"id": "sess-child", "rollout_path": str(child_rollout), "created_at": 2,
+     "updated_at": 2, "source": "cli", "model_provider": "openai", "cwd": "/tmp/p",
+     "title": "c", "sandbox_policy": "x", "approval_mode": "never",
+     "creator_account_id": "acct-a", "creator_user_id": "user-a"},
+])
+# slot-02 keeps its own installation_id and no logs db
+iid2_before = (cas._slot_home("slot-02") / "installation_id").read_text()
+res = cas.slot_migrate_session("slot-01", "slot-02", "sess-child")
+assert res["ok"], res
+assert set(res["migrated_ids"]) == {"sess-parent", "sess-child"}
+assert res["creator_lines_cleaned"] >= 2
+assert res["backup_dir"] and Path(res["backup_dir"]).exists()
+dst_parent = Path(res["backup_dir"])  # silence unused
+dst_parent_file = cas._slot_home("slot-02") / "sessions" / "2026" / "12" / "19" / "parent.jsonl"
+dst_child_file = cas._slot_home("slot-02") / "sessions" / "2026" / "12" / "19" / "child.jsonl"
+p_obj = json.loads(dst_parent_file.read_text().splitlines()[0])
+c_obj = json.loads(dst_child_file.read_text().splitlines()[0])
+assert "creator_account_id" not in p_obj["payload"]
+assert "creator_account_id" not in c_obj["payload"]
+assert c_obj["payload"]["history_base"]["end_byte_offset"] == len(parent_raw) - parent_delta
+con = sqlite3.connect(str(cas._slot_home("slot-02") / "state_5.sqlite"))
+con.row_factory = sqlite3.Row
+row = con.execute("SELECT * FROM threads WHERE id='sess-child'").fetchone()
+assert row["creator_account_id"] is None and row["creator_user_id"] is None
+assert Path(row["rollout_path"]).exists()
+assert con.execute("SELECT COUNT(*) FROM threads").fetchone()[0] == 2
+con.close()
+assert (cas._slot_home("slot-02") / "installation_id").read_text() == iid2_before
+assert not (cas._slot_home("slot-02") / "logs_2.sqlite").exists()
+
+# ---- 5. gateway renderer fail-closed + domain split (AC-09/AC-10 config) ----
+groot = _tmp / "gw-slots"
+groot.mkdir()
+def mk_gw_slot(sid, port, secret=True):
+    d = groot / sid
+    (d / "codex-home").mkdir(parents=True)
+    meta = {"schema_version": 1, "slot_id": sid, "label": sid, "account_email": "x@example.test",
+            "account_id": "a", "moltskin_profile_id": None, "hostname": "h", "tz": "UTC",
+            "lang": "en_US.UTF-8", "proxy_mode": "slot_gateway", "gateway_port": port,
+            "enabled": True, "created_at": "t", "updated_at": "t"}
+    (d / "slot.json").write_text(json.dumps(meta))
+    if secret:
+        (d / "proxy.secret.json").write_text(json.dumps({
+            "schema_version": 1, "type": "http", "host": "proxy.invalid",
+            "port": 8080, "username": "u", "password": "p"}))
+    return d
+mk_gw_slot("slot-01", 28101)
+(groot / "slots.json").write_text(json.dumps({"schema_version": 1, "active_slot": None,
+                                              "slots": ["slot-01"]}))
+out = gw.cmd_render(type("A", (), {"slots_dir": str(groot), "check": False})())
+assert out == 0
+cfg_gw = json.loads((groot / "gateway" / "sing-box.json").read_text())
+assert cfg_gw["route"]["final"] == "direct"
+assert any(r.get("outbound") == "up-slot-01" and "openai.com" in r.get("domain_suffix", [])
+           for r in cfg_gw["route"]["rules"])
+assert all(r.get("outbound") != "direct" for r in cfg_gw["route"]["rules"])
+assert any(o["tag"] == "up-slot-01" and o["server"] == "proxy.invalid"
+           for o in cfg_gw["outbounds"])
+assert (groot / "gateway" / "sing-box.json").stat().st_mode & 0o777 == 0o600
+# missing secret -> fail closed
+mk_gw_slot("slot-02", 28102, secret=False)
+(groot / "slots.json").write_text(json.dumps({"schema_version": 1, "active_slot": None,
+                                              "slots": ["slot-01", "slot-02"]}))
+assert gw.cmd_render(type("A", (), {"slots_dir": str(groot), "check": False})()) == 1
+# duplicate port -> fail closed
+mk_gw_slot("slot-03", 28101)
+(groot / "slots.json").write_text(json.dumps({"schema_version": 1, "active_slot": None,
+                                              "slots": ["slot-01", "slot-03"]}))
+assert gw.cmd_render(type("A", (), {"slots_dir": str(groot), "check": False})()) == 1
+# check fails when ports are not listening
+assert gw.cmd_check(type("A", (), {"slots_dir": str(groot), "json": True})()) == 1
+
+# ---- 6. degrade-check per-slot target resolution fail-closed ----
+os.environ["CODEX_SLOTS_DIR"] = str(cas._slots_root())
+(cas._slot_home("slot-01") / "auth.json").write_text(json.dumps(
+    {"tokens": {"access_token": "t", "account_id": "acct-a"}}))
+(cas._slot_home("slot-03") / "auth.json").write_text(json.dumps(
+    {"tokens": {"access_token": "t3", "account_id": "acct-c"}}))
+auth_path, proxy, email = deg.resolve_slot_target("slot-01", {"slot_shared_proxy_url": None})
+assert str(auth_path).endswith("slot-01/codex-home/auth.json") and proxy is None
+try:
+    deg.resolve_slot_target("slot-04", {})
+    raise AssertionError("unhealthy gateway accepted by degrade-check")
+except deg._CheckUnavailable:
+    pass
+try:
+    deg.resolve_slot_target("slot-03", {"slot_shared_proxy_url": None})
+    raise AssertionError("missing shared proxy accepted by degrade-check")
+except deg._CheckUnavailable:
+    pass
+auth_path, proxy, email = deg.resolve_slot_target("slot-03", {"slot_shared_proxy_url": "http://127.0.0.1:8889"})
+assert proxy == "http://127.0.0.1:8889"
+# auth_file override works without touching host ~/.codex
+af = _tmp / "auth-override.json"
+af.write_text(json.dumps({"tokens": {"access_token": "tok", "account_id": "acc"}}))
+assert deg._check_credentials("codex", auth_file=af)[:2] == ("tok", "acc")
+# CLI --slot missing slot exits 2 (fail-closed before probes)
+import subprocess
+env_cli = dict(os.environ)
+env_cli["CODEX_SLOTS_DIR"] = str(_tmp / "slots")
+env_cli["CODEX_AUTO_SWITCH_STATE_DIR"] = str(_tmp / "state")
+r = subprocess.run([sys.executable, str(ROOT / "tools" / "degrade-check.py"),
+                    "--slot", "slot-99", "--no-save"], env=env_cli,
+                   capture_output=True, text=True, timeout=30)
+assert r.returncode == 2, (r.returncode, r.stderr)
+
+# ---- 7. relogin slot commit writes auth.json + slot.json only ----
+from types import SimpleNamespace
+fake_args = SimpleNamespace(moltskin_data=str(_tmp / "moltskin"),
+                            oauth_store=str(_tmp / "none-cc-oauth.json"),
+                            cc_db=str(_tmp / "none-cc.db"))
+fake_tokens = {"access_token": "new-access", "refresh_token": "new-refresh",
+               "id_token": jwts("a@example.test")}
+meta_after = rel.commit_slot_oauth_login(fake_args, "slot-01", fake_tokens, profile_id="prof-1")
+assert meta_after["moltskin_profile_id"] == "prof-1"
+auth_doc = json.loads((cas._slot_home("slot-01") / "auth.json").read_text())
+assert auth_doc["tokens"]["access_token"] == "new-access"
+assert (cas._slot_home("slot-01") / "auth.json").stat().st_mode & 0o777 == 0o600
+assert not (_tmp / "none-cc-oauth.json").exists() and not (_tmp / "none-cc.db").exists()
+# mismatched email rejected
+wrong = {"access_token": "x", "refresh_token": "y", "id_token": jwts("other@example.test")}
+try:
+    rel.commit_slot_oauth_login(fake_args, "slot-01", wrong)
+    raise AssertionError("email mismatch accepted")
+except rel.ReloginError:
+    pass
+
+# Moltskin proxy binding for slot_gateway
+mk_db = _tmp / "moltskin"
+mk_db.mkdir()
+con = sqlite3.connect(str(mk_db / "moltskin.db"))
+con.execute("CREATE TABLE proxies (id TEXT PRIMARY KEY, name TEXT NOT NULL, protocol TEXT NOT NULL, host TEXT NOT NULL, port INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'unchecked', created_at TEXT NOT NULL, updated_at TEXT NOT NULL)")
+con.execute("CREATE TABLE profiles (id TEXT PRIMARY KEY, name TEXT NOT NULL, proxy_id TEXT, webrtc_policy TEXT)")
+con.execute("INSERT INTO profiles (id, name) VALUES ('prof-4', 'd')")
+con.commit(); con.close()
+ok_bind = rel._sync_slot_moltskin_proxy(
+    "slot-04", {"proxy_mode": "slot_gateway", "gateway_port": 28197},
+    str(mk_db), profile_id="prof-4")
+assert ok_bind is True
+con = sqlite3.connect(str(mk_db / "moltskin.db"))
+row = con.execute("SELECT p.host, p.port, pf.proxy_id, pf.webrtc_policy FROM profiles pf JOIN proxies p ON p.id=pf.proxy_id WHERE pf.id='prof-4'").fetchone()
+con.close()
+assert row == ("127.0.0.1", 28197, row[2], "proxy_only")
+
+print("slot isolation tests OK")

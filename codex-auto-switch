@@ -17,8 +17,8 @@ loop. The explicit `watch` subcommand runs the loop. Subcommands:
 status, tui, config, pool, switch, sessions, check (account degrade check).
 See README "Configuration".
 """
-import argparse, base64, json, os, re, shutil, signal, sqlite3, stat, statistics, subprocess, sys, tempfile, threading, time, unicodedata
-import urllib.request, urllib.error
+import argparse, base64, contextlib, json, os, re, shutil, signal, socket, sqlite3, stat, statistics, subprocess, sys, tempfile, threading, time, unicodedata, uuid
+import urllib.request, urllib.error, urllib.parse
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -114,6 +114,14 @@ DEFAULT_CONFIG = {
     "relogin_manual_timeout": 600,  # seconds to wait for manual verification during --add
     "relogin_email_profile": None,  # Moltskin mail-profile id/name for email OTP autofill
     "relogin_no_restart_gui": False,  # refuse to temporarily restart a running CC Switch GUI
+    # Slot isolation backend (see .specs/slot-isolation.md). "cc-switch" keeps
+    # the historical behaviour; "slot" runs one active slot at a time inside
+    # bwrap with its own CODEX_HOME/machine-id/installation_id.
+    "account_backend": "cc-switch",
+    "slot_shared_proxy_url": None,  # used by proxy_mode=shared slots (fail-closed if missing)
+    "slot_gateway_health_timeout_sec": 2,  # TCP connect timeout for slot_gateway health
+    "slot_switch_grace_sec": 30,  # wait for old slot daemon to exit before starting new
+    "slot_migrate_sessions_on_switch": True,  # carry the active session into the new slot
     "accounts": {},
 }
 # Fallback aliases (config values always take precedence).
@@ -125,7 +133,7 @@ BOOL_KEYS = ("auto_switch", "auto_continue", "restart_daemon", "exit_when_idle",
              "merge_sessions_on_switch", "degrade_check_on_switch",
              "auto_switch_on_limit", "auto_switch_on_capacity",
              "auto_switch_on_degraded", "pause_on_non_official",
-             "relogin_no_restart_gui")
+             "relogin_no_restart_gui", "slot_migrate_sessions_on_switch")
 DEGRADE_LEVELS = ("latency", "fingerprint", "full")
 INT_RANGES = {
     "min_five_hour_remaining": (0, 100), "min_weekly_remaining": (0, 100),
@@ -140,8 +148,11 @@ INT_RANGES = {
     "degrade_check_min_interval_sec": (0, 86400),
     "degrade_check_request_interval_sec": (0, 60),
     "relogin_manual_timeout": (30, 3600),
+    "slot_gateway_health_timeout_sec": (1, 30),
+    "slot_switch_grace_sec": (1, 600),
 }
-STR_KEYS = ("continue_prompt", "pinned_account", "relogin_email_profile")
+STR_KEYS = ("continue_prompt", "pinned_account", "relogin_email_profile",
+            "slot_shared_proxy_url")
 
 VERSION = "0.2.0"
 DRY_RUN = False
@@ -483,8 +494,11 @@ def _valid_value(key, value):
         lo, hi = INT_RANGES[key]
         return isinstance(value, int) and not isinstance(value, bool) and lo <= value <= hi
     if key in STR_KEYS:
-        return ((value is None and key in ("pinned_account", "relogin_email_profile"))
+        return ((value is None and key in ("pinned_account", "relogin_email_profile",
+                                           "slot_shared_proxy_url"))
                 or isinstance(value, str))
+    if key == "account_backend":
+        return value in ("cc-switch", "slot")
     if key == "selection":
         return value in SELECTIONS
     if key == "resume_backend":
@@ -932,6 +946,14 @@ def account_cfg_for(q, cfg):
     if not q:
         return {}
     entry = {}
+    if _is_slot_backend(cfg):
+        meta = _load_slot_meta(q.get("id"))
+        if meta is not None:
+            entry["enabled"] = bool(meta.get("enabled", True))
+            if meta.get("disabled_reason"):
+                entry["disabled_reason"] = meta.get("disabled_reason")
+            if isinstance(meta.get("disabled_at"), (int, float)):
+                entry["disabled_at"] = meta.get("disabled_at")
     email = account_email(q["id"], q.get("name", ""))
     for key in (q["id"], email, q.get("name", "")):
         hit = cfg.get("accounts", {}).get(key)
@@ -1110,9 +1132,1398 @@ def save_state(st):
         except Exception:
             pass
 
+# ---------------- Slot isolation backend ----------------
+# One slot = one official ChatGPT account with an isolated local identity:
+#   <slots>/slot-XX/{slot.json,machine-id,dbus/machine-id,auth.lock,
+#                    codex-home/{auth.json,installation_id,config.toml,...}}
+# The active slot runs `codex app-server daemon` inside bwrap with its own
+# CODEX_HOME, machine-id (both paths), installation_id, TZ/LANG/hostname.
+# See .specs/slot-isolation.md for the full contract.
+
+SLOT_ID_RE = re.compile(r"^slot-[0-9]{2,}$")
+SLOT_PROXY_MODES = ("direct", "shared", "slot_gateway")
+SLOT_GATEWAY_PORT_RANGE = (28101, 28199)
+SLOT_OAUTH_TOKEN_URL = "https://auth.openai.com/oauth/token"
+SLOT_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
+SLOT_OAUTH_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
+SLOT_CREATOR_KEYS = ("creator_account_id", "creator_user_id", "account_scoped")
+_PROXY_ENV_KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+                   "http_proxy", "https_proxy", "all_proxy")
+
+def _slots_root():
+    env = os.environ.get("CODEX_SLOTS_DIR")
+    if env:
+        return Path(env)
+    return Path.home() / "codex-slots"
+
+def _slots_index_path():
+    return _slots_root() / "slots.json"
+
+def _slots_lock_path():
+    return _slots_root() / "slots.lock"
+
+def _slot_dir(slot_id):
+    return _slots_root() / str(slot_id)
+
+def _slot_home(slot_id):
+    return _slot_dir(slot_id) / "codex-home"
+
+def _slot_meta_path(slot_id):
+    return _slot_dir(slot_id) / "slot.json"
+
+def _slot_auth_path(slot_id):
+    return _slot_home(slot_id) / "auth.json"
+
+def _slot_ensure_dir(path, mode=0o700):
+    path = Path(path)
+    path.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(path, mode)
+    except OSError:
+        pass
+    return path
+
+def _slot_atomic_write(path, text, mode=0o600):
+    """Write text atomically with final permissions (tmp + fsync + replace)."""
+    path = Path(path)
+    _slot_ensure_dir(path.parent, 0o700)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+        f.flush()
+        try:
+            os.fsync(f.fileno())
+        except OSError:
+            pass
+    try:
+        os.chmod(tmp, mode)
+    except OSError:
+        pass
+    os.replace(tmp, path)
+    try:
+        os.chmod(path, mode)
+    except OSError:
+        pass
+    return path
+
+def _slot_atomic_json(path, data, mode=0o600):
+    return _slot_atomic_write(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n", mode)
+
+@contextmanager
+def _slot_lock(timeout=60):
+    """Cross-process lock for slots.json / active_slot / slot.json mutations."""
+    _slot_ensure_dir(_slots_root(), 0o700)
+    lf = open(_slots_lock_path(), "a+")
+    locked = False
+    if fcntl is not None:
+        deadline = time.time() + timeout
+        while True:
+            try:
+                fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except OSError:
+                if time.time() >= deadline:
+                    break
+                time.sleep(0.1)
+    try:
+        yield locked
+    finally:
+        if locked:
+            try:
+                fcntl.flock(lf, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        try:
+            lf.close()
+        except OSError:
+            pass
+
+def _load_slots_index():
+    p = _slots_index_path()
+    try:
+        d = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(d, dict):
+            raise ValueError("index is not an object")
+    except FileNotFoundError:
+        d = {}
+    except Exception as e:
+        log(f"WARN slots index read {p}: {e}")
+        d = {}
+    slots = d.get("slots") if isinstance(d.get("slots"), list) else []
+    slots = [s for s in slots if isinstance(s, str) and SLOT_ID_RE.match(s)]
+    active = d.get("active_slot")
+    if not isinstance(active, str) or active not in slots:
+        active = None
+    return {"schema_version": 1, "active_slot": active, "slots": slots}
+
+def _save_slots_index(idx):
+    idx = {"schema_version": 1,
+           "active_slot": idx.get("active_slot"),
+           "slots": list(idx.get("slots") or [])}
+    return _slot_atomic_json(_slots_index_path(), idx, 0o600)
+
+def _now_iso():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+def _slot_validate_meta(slot_id, meta):
+    """Return a list of contract violations for a slot.json payload."""
+    errs = []
+    if not isinstance(meta, dict):
+        return ["slot.json is not an object"]
+    if meta.get("schema_version") != 1:
+        errs.append("schema_version must be 1")
+    if meta.get("slot_id") != slot_id:
+        errs.append("slot_id must equal directory name")
+    if not isinstance(meta.get("label"), str) or not meta.get("label"):
+        errs.append("label must be a non-empty string")
+    for k in ("account_email", "account_id"):
+        if not isinstance(meta.get(k), str):
+            errs.append(f"{k} must be a string")
+    if meta.get("moltskin_profile_id") is not None and not isinstance(meta.get("moltskin_profile_id"), str):
+        errs.append("moltskin_profile_id must be string or null")
+    for k in ("hostname", "tz", "lang"):
+        if not isinstance(meta.get(k), str) or not meta.get(k):
+            errs.append(f"{k} must be a non-empty string")
+    if meta.get("proxy_mode") not in SLOT_PROXY_MODES:
+        errs.append("proxy_mode must be direct|shared|slot_gateway")
+    port = meta.get("gateway_port")
+    if meta.get("proxy_mode") == "slot_gateway":
+        if not isinstance(port, int) or isinstance(port, bool) or not (
+                SLOT_GATEWAY_PORT_RANGE[0] <= port <= SLOT_GATEWAY_PORT_RANGE[1]):
+            errs.append(f"gateway_port must be {SLOT_GATEWAY_PORT_RANGE[0]}..{SLOT_GATEWAY_PORT_RANGE[1]} for slot_gateway")
+    elif port is not None and (not isinstance(port, int) or isinstance(port, bool)
+                               or not (SLOT_GATEWAY_PORT_RANGE[0] <= port <= SLOT_GATEWAY_PORT_RANGE[1])):
+        errs.append(f"gateway_port must be null or {SLOT_GATEWAY_PORT_RANGE[0]}..{SLOT_GATEWAY_PORT_RANGE[1]}")
+    if not isinstance(meta.get("enabled"), bool):
+        errs.append("enabled must be boolean")
+    for k in ("created_at", "updated_at"):
+        if not isinstance(meta.get(k), str) or not meta.get(k):
+            errs.append(f"{k} must be a string")
+    return errs
+
+def _load_slot_meta(slot_id):
+    p = _slot_meta_path(slot_id)
+    try:
+        d = json.loads(p.read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else None
+    except Exception:
+        return None
+
+def _save_slot_meta(slot_id, meta):
+    if "updated_at" in meta:
+        meta["updated_at"] = _now_iso()
+    return _slot_atomic_json(_slot_meta_path(slot_id), meta, 0o600)
+
+def _slot_ids():
+    idx = _load_slots_index()
+    out = []
+    for sid in idx["slots"]:
+        if _slot_meta_path(sid).exists():
+            out.append(sid)
+    return out
+
+def _slot_active():
+    return _load_slots_index().get("active_slot")
+
+def _slot_set_active(slot_id):
+    if slot_id is not None and not SLOT_ID_RE.match(str(slot_id)):
+        raise ValueError(f"invalid slot id: {slot_id}")
+    with _slot_lock():
+        idx = _load_slots_index()
+        if slot_id is not None and slot_id not in idx["slots"]:
+            raise ValueError(f"unknown slot: {slot_id}")
+        idx["active_slot"] = slot_id
+        _save_slots_index(idx)
+        return idx
+
+def _slot_check_gateway_port_unique(slot_id, port, meta=None):
+    for other in _slot_ids():
+        if other == slot_id:
+            continue
+        om = _load_slot_meta(other) or {}
+        if isinstance(port, int) and om.get("gateway_port") == port:
+            raise ValueError(f"gateway_port {port} already used by {other}")
+
+def _slot_generate_machine_id():
+    return os.urandom(16).hex()
+
+def _slot_base_config_path():
+    return _slots_root() / "shared" / "base-config.toml"
+
+def _slot_sync_config(slot_id):
+    """Materialize <slot>/codex-home/config.toml from shared/base-config.toml."""
+    src = _slot_base_config_path()
+    if not src.exists():
+        src = Path.home() / ".codex" / "config.toml"
+    try:
+        text = src.read_text(encoding="utf-8") if src.exists() else ""
+    except Exception as e:
+        log(f"WARN slot config read {src}: {e}")
+        text = ""
+    dst = _slot_home(slot_id) / "config.toml"
+    if dst.exists():
+        try:
+            if dst.read_text(encoding="utf-8") == text:
+                return dst
+        except OSError:
+            pass
+    return _slot_atomic_write(dst, text, 0o600)
+
+def slot_init(slot_id, email="", account_id="", label="", hostname="", tz="UTC",
+              lang="en_US.UTF-8", proxy_mode="direct", gateway_port=None,
+              enabled=True, auth_file=None):
+    """Create one isolated slot directory + metadata + identity files."""
+    if not SLOT_ID_RE.match(str(slot_id)):
+        raise ValueError("slot id must match ^slot-[0-9]{2,}$")
+    if proxy_mode not in SLOT_PROXY_MODES:
+        raise ValueError("proxy_mode must be direct|shared|slot_gateway")
+    if gateway_port is not None:
+        if isinstance(gateway_port, str):
+            gateway_port = int(gateway_port)
+        if not (SLOT_GATEWAY_PORT_RANGE[0] <= int(gateway_port) <= SLOT_GATEWAY_PORT_RANGE[1]):
+            raise ValueError("gateway_port must be 28101..28199")
+    if proxy_mode == "slot_gateway" and gateway_port is None:
+        raise ValueError("slot_gateway requires --gateway-port")
+    sdir = _slot_dir(slot_id)
+    if _slot_meta_path(slot_id).exists():
+        raise ValueError(f"slot already exists: {slot_id}")
+    with _slot_lock():
+        idx = _load_slots_index()
+        if slot_id in idx["slots"]:
+            raise ValueError(f"slot already registered: {slot_id}")
+        _slot_check_gateway_port_unique(slot_id, gateway_port)
+        _slot_ensure_dir(_slots_root(), 0o700)
+        _slot_ensure_dir(sdir, 0o700)
+        _slot_ensure_dir(_slot_home(slot_id), 0o700)
+        # Independent machine-id + dbus directory bind source.
+        mid = _slot_generate_machine_id()
+        _slot_atomic_write(sdir / "machine-id", mid + "\n", 0o600)
+        _slot_ensure_dir(sdir / "dbus", 0o700)
+        _slot_atomic_write(sdir / "dbus" / "machine-id", mid + "\n", 0o600)
+        # Independent installation_id (created once, never shared).
+        iid = _slot_home(slot_id) / "installation_id"
+        if not iid.exists():
+            _slot_atomic_write(iid, str(uuid.uuid4()) + "\n", 0o600)
+        # Symlinks to shared host read-only assets (best effort).
+        try:
+            agents_src = Path.home() / ".agents" / "AGENTS.md"
+            agents_dst = _slot_home(slot_id) / "AGENTS.md"
+            if agents_src.exists() and not agents_dst.exists() and not agents_dst.is_symlink():
+                os.symlink(str(agents_src), str(agents_dst))
+            themes_src = Path.home() / ".codex" / "themes"
+            themes_dst = _slot_home(slot_id) / "themes"
+            if themes_src.exists() and not themes_dst.exists() and not themes_dst.is_symlink():
+                os.symlink(str(themes_src), str(themes_dst))
+        except OSError:
+            pass
+        # Shared base-config.toml: seed from host config once, then never own
+        # account-specific values. Each slot gets a materialized copy.
+        base = _slot_base_config_path()
+        if not base.exists():
+            _slot_ensure_dir(base.parent, 0o700)
+            host_cfg = Path.home() / ".codex" / "config.toml"
+            try:
+                base_text = host_cfg.read_text(encoding="utf-8") if host_cfg.exists() else "# shared slot base config\n"
+            except Exception:
+                base_text = "# shared slot base config\n"
+            _slot_atomic_write(base, base_text, 0o600)
+        _slot_sync_config(slot_id)
+        # Optional initial auth.json (copy only, never printed).
+        if auth_file:
+            try:
+                doc = json.loads(Path(auth_file).read_text(encoding="utf-8"))
+                if not isinstance(doc, dict):
+                    raise ValueError("auth file is not an object")
+                toks = doc.get("tokens") if isinstance(doc.get("tokens"), dict) else {}
+                if not account_id:
+                    account_id = str(toks.get("account_id") or "")
+                if not email:
+                    claims = _jwt_claims(str(toks.get("id_token") or ""))
+                    email = str(claims.get("email") or "").strip()
+                _slot_atomic_write(_slot_auth_path(slot_id),
+                                   json.dumps(doc, ensure_ascii=False, indent=2), 0o600)
+            except Exception as e:
+                raise ValueError(f"cannot import auth file: {type(e).__name__}: {e}")
+        now = _now_iso()
+        meta = {
+            "schema_version": 1,
+            "slot_id": slot_id,
+            "label": label or slot_id,
+            "account_email": email or "",
+            "account_id": account_id or "",
+            "moltskin_profile_id": None,
+            "hostname": hostname or f"ws-{slot_id}",
+            "tz": tz or "UTC",
+            "lang": lang or "en_US.UTF-8",
+            "proxy_mode": proxy_mode,
+            "gateway_port": int(gateway_port) if gateway_port is not None else None,
+            "enabled": bool(enabled),
+            "created_at": now,
+            "updated_at": now,
+        }
+        errs = _slot_validate_meta(slot_id, meta)
+        if errs:
+            raise ValueError("invalid slot metadata: " + "; ".join(errs))
+        _save_slot_meta(slot_id, meta)
+        idx["slots"].append(slot_id)
+        idx["slots"].sort()
+        _save_slots_index(idx)
+    return meta
+
+def _slot_update_meta(slot_id, patch):
+    with _slot_lock():
+        meta = _load_slot_meta(slot_id)
+        if meta is None:
+            raise ValueError(f"unknown slot: {slot_id}")
+        if "gateway_port" in patch and patch["gateway_port"] is not None:
+            _slot_check_gateway_port_unique(slot_id, patch["gateway_port"])
+        meta.update(patch)
+        meta["updated_at"] = _now_iso()
+        errs = _slot_validate_meta(slot_id, meta)
+        if errs:
+            raise ValueError("invalid slot metadata: " + "; ".join(errs))
+        _save_slot_meta(slot_id, meta)
+        return meta
+
+# ---- Slot proxy policy (fail-closed) ----
+
+def _slot_gateway_healthy(port, cfg=None):
+    if not isinstance(port, int) or isinstance(port, bool) or not (
+            SLOT_GATEWAY_PORT_RANGE[0] <= port <= SLOT_GATEWAY_PORT_RANGE[1]):
+        return False
+    timeout = float((cfg or {}).get("slot_gateway_health_timeout_sec", 2) or 2)
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+def _slot_proxy_url(slot_id, cfg=None, meta=None):
+    """Resolve the slot's outbound proxy URL; fail-closed on any gap."""
+    cfg = cfg if cfg is not None else (CFG or {})
+    meta = meta if meta is not None else (_load_slot_meta(slot_id) or {})
+    mode = meta.get("proxy_mode", "direct")
+    if mode == "direct":
+        return None
+    if mode == "shared":
+        url = cfg.get("slot_shared_proxy_url")
+        if not isinstance(url, str) or not re.match(r"^(https?|socks5h?)://[^\s]+$", url.strip()):
+            raise RuntimeError("slot proxy_mode=shared requires a valid slot_shared_proxy_url (fail-closed)")
+        return url.strip()
+    if mode == "slot_gateway":
+        port = meta.get("gateway_port")
+        if not _slot_gateway_healthy(port, cfg):
+            raise RuntimeError(f"slot gateway 127.0.0.1:{port} is not healthy (fail-closed)")
+        return f"http://127.0.0.1:{port}"
+    raise RuntimeError(f"unknown proxy_mode {mode!r} (fail-closed)")
+
+def slot_env(slot_id, cfg=None):
+    """Environment injected into slot processes (CODEX_HOME/TZ/LANG/proxy)."""
+    cfg = cfg if cfg is not None else (CFG or {})
+    meta = _load_slot_meta(slot_id)
+    if meta is None:
+        raise RuntimeError(f"unknown slot: {slot_id}")
+    env = {
+        "CODEX_HOME": str(_slot_home(slot_id)),
+        "SLOT_ID": slot_id,
+        "TZ": meta.get("tz") or "UTC",
+        "LANG": meta.get("lang") or "en_US.UTF-8",
+    }
+    proxy = _slot_proxy_url(slot_id, cfg, meta)
+    if proxy:
+        for k in _PROXY_ENV_KEYS:
+            env[k] = proxy
+        env["NO_PROXY"] = "127.0.0.1,localhost,::1"
+        env["no_proxy"] = "127.0.0.1,localhost,::1"
+    return env
+
+def _slot_bwrap_argv(slot_id, inner_cmd, cfg=None):
+    """Full bwrap command line running inner_cmd inside the slot sandbox."""
+    meta = _load_slot_meta(slot_id)
+    if meta is None:
+        raise RuntimeError(f"unknown slot: {slot_id}")
+    errs = _slot_validate_meta(slot_id, meta)
+    if errs:
+        raise RuntimeError("invalid slot metadata: " + "; ".join(errs))
+    bwrap = shutil.which("bwrap") or "/usr/bin/bwrap"
+    sdir = _slot_dir(slot_id)
+    shome = _slot_home(slot_id)
+    mid = sdir / "machine-id"
+    dbus_dir = sdir / "dbus"
+    if not mid.exists() or not dbus_dir.exists():
+        raise RuntimeError(f"slot {slot_id} machine-id files missing")
+    # Keep the persistent slot home writable across restarts.
+    for sub in ("sessions",):
+        _slot_ensure_dir(shome / sub, 0o700)
+    env = slot_env(slot_id, cfg)
+    argv = [bwrap,
+            "--ro-bind", "/", "/",
+            "--dev", "/dev",
+            "--proc", "/proc",
+            "--bind", str(Path.home()), str(Path.home()),
+            "--bind", "/tmp", "/tmp",
+            "--bind", str(shome), str(shome),
+            "--ro-bind", str(mid), "/etc/machine-id",
+            "--ro-bind", str(dbus_dir), "/var/lib/dbus",
+            "--unshare-uts", "--hostname", meta.get("hostname") or f"ws-{slot_id}"]
+    host_codex = Path.home() / ".codex"
+    if host_codex.exists():
+        argv += ["--ro-bind", str(host_codex), str(host_codex)]
+    argv += ["--setenv", "CODEX_HOME", env["CODEX_HOME"],
+             "--setenv", "SLOT_ID", slot_id,
+             "--setenv", "TZ", env["TZ"],
+             "--setenv", "LANG", env["LANG"]]
+    if any(k in env for k in _PROXY_ENV_KEYS):
+        for k in _PROXY_ENV_KEYS:
+            argv += ["--setenv", k, env[k]]
+        argv += ["--setenv", "NO_PROXY", env["NO_PROXY"],
+                 "--setenv", "no_proxy", env["no_proxy"]]
+    else:
+        for k in _PROXY_ENV_KEYS + ("NO_PROXY", "no_proxy"):
+            argv += ["--unsetenv", k]
+    argv += ["--"] + list(inner_cmd)
+    return argv
+
+def _slot_run(slot_id, cmd, cfg=None, timeout=60, env=None):
+    argv = _slot_bwrap_argv(slot_id, cmd, cfg)
+    run_env = dict(os.environ)
+    if env:
+        run_env.update(env)
+    return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, env=run_env)
+
+def slot_daemon_info(slot_id, cfg=None):
+    """Parsed `codex app-server daemon version` JSON for this slot, or None."""
+    try:
+        r = _slot_run(slot_id, ["codex", "app-server", "daemon", "version"],
+                      cfg=cfg, timeout=30)
+        if r.returncode != 0:
+            return None
+        d = json.loads((r.stdout or "").strip().splitlines()[-1])
+        return d if isinstance(d, dict) else None
+    except Exception:
+        return None
+
+def slot_daemon_running(slot_id, cfg=None):
+    d = slot_daemon_info(slot_id, cfg)
+    return bool(d and d.get("status") == "running")
+
+def _slot_publish_host_control(slot_id, host_home=None):
+    """Repoint the host ~/.codex control-socket symlink at this slot's daemon.
+
+    Normal Codex clients keep using their default CODEX_HOME but discover the
+    daemon through $CODEX_HOME/app-server-control/app-server-control.sock.
+    Publishing the active slot's socket target there lets existing TUI/CLI
+    clients reconnect after a slot switch without restarting them.
+    """
+    link_src = _slot_home(slot_id) / "app-server-control" / "app-server-control.sock"
+    try:
+        target = os.readlink(link_src) if link_src.is_symlink() else ""
+    except OSError:
+        target = ""
+    if not target or not os.path.exists(target):
+        log(f"WARN slot {slot_id} control socket link/target missing; host link unchanged")
+        return False
+    link = (Path(host_home) if host_home is not None else Path.home()) \
+        / ".codex" / "app-server-control" / "app-server-control.sock"
+    try:
+        link.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(link.parent, 0o700)
+        except OSError:
+            pass
+        tmp = link.parent / f".control.sock.tmp.{os.getpid()}"
+        try:
+            if tmp.exists() or tmp.is_symlink():
+                tmp.unlink()
+        except OSError:
+            pass
+        os.symlink(target, tmp)
+        os.replace(tmp, link)
+        return True
+    except Exception as e:
+        log(f"WARN publish host control link {slot_id}: {type(e).__name__}: {e}")
+        return False
+
+def _slot_wait_running(slot_id, cfg=None, timeout=60, want=True):
+    deadline = time.time() + timeout
+    while True:
+        ok = slot_daemon_running(slot_id, cfg)
+        if ok == want:
+            return True
+        if time.time() >= deadline:
+            return False
+        time.sleep(1)
+
+def _slot_proc_pids(slot_id):
+    """PIDs whose cmdline references this slot's CODEX_HOME (best effort)."""
+    shome = str(_slot_home(slot_id))
+    pids = []
+    if not os.path.isdir("/proc"):
+        return pids
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        if pid == os.getpid():
+            continue
+        try:
+            raw = Path(f"/proc/{pid}/environ").read_bytes()
+        except OSError:
+            continue
+        if (f"CODEX_HOME={shome}".encode()) not in raw.split(b"\0"):
+            continue
+        try:
+            cmd = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode("utf-8", "ignore")
+        except OSError:
+            cmd = ""
+        # Only codex app-server processes (managed daemon / its pid-update
+        # helper); never count git clones or shell/tool children that merely
+        # inherited the slot's CODEX_HOME environment.
+        if "app-server" in cmd and "codex" in cmd:
+            pids.append(pid)
+    return pids
+
+def _slot_kill_pids(pids, grace=10):
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    deadline = time.time() + grace
+    alive = list(pids)
+    while alive and time.time() < deadline:
+        alive = [p for p in alive if _pid_alive(p)]
+        if alive:
+            time.sleep(0.3)
+    for pid in alive:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    time.sleep(0.3)
+    return not any(_pid_alive(p) for p in pids)
+
+def slot_stop(slot_id, cfg=None, timeout=45):
+    """Stop this slot's app-server daemon and verify no slot process remains."""
+    try:
+        _slot_run(slot_id, ["codex", "app-server", "daemon", "stop"], cfg=cfg, timeout=timeout)
+    except Exception as e:
+        log(f"WARN slot stop {slot_id}: {type(e).__name__}: {e}")
+    _slot_wait_running(slot_id, cfg, timeout=15, want=False)
+    # Clean up any remaining codex app-server helpers (e.g. the daemon's
+    # pid-update-loop) that survive the daemon stop and keep the slot's
+    # CODEX_HOME environment alive.
+    pids = _slot_proc_pids(slot_id)
+    if pids:
+        log(f"slot {slot_id}: terminating leftover helper pids={pids}")
+        _slot_kill_pids(pids, grace=4)
+    try:
+        cleanup_stale_daemon_sockets(codex_home=_slot_home(slot_id))
+    except Exception as e:
+        log(f"WARN slot stale socket cleanup {slot_id}: {e}")
+    ok = not slot_daemon_running(slot_id, cfg) and not _slot_proc_pids(slot_id)
+    if not ok:
+        log(f"ERROR slot {slot_id} failed to stop cleanly")
+    return ok
+
+def slot_start(slot_id, cfg=None, timeout=60):
+    """Start this slot's daemon inside bwrap and verify `daemon version`."""
+    cfg = cfg if cfg is not None else (CFG or {})
+    meta = _load_slot_meta(slot_id)
+    if meta is None:
+        raise RuntimeError(f"unknown slot: {slot_id}")
+    # Fail-closed proxy/health validation before touching any process.
+    _ = slot_env(slot_id, cfg)
+    _slot_ensure_dir(_slot_dir(slot_id) / "dbus", 0o700)
+    if not (_slot_home(slot_id) / "installation_id").exists():
+        _slot_atomic_write(_slot_home(slot_id) / "installation_id", str(uuid.uuid4()) + "\n", 0o600)
+    _slot_sync_config(slot_id)
+    if slot_daemon_running(slot_id, cfg):
+        if _slot_active() == slot_id:
+            _slot_publish_host_control(slot_id)
+        return True
+    # Single-active invariant: no other slot daemon may be running.
+    for other in _slot_ids():
+        if other != slot_id and slot_daemon_running(other, cfg):
+            raise RuntimeError(f"another slot daemon is running: {other} (stop it first)")
+    log(f"ACTION slot start {slot_id}")
+    try:
+        r = _slot_run(slot_id, ["codex", "app-server", "daemon", "start"],
+                      cfg=cfg, timeout=300)
+        if r.returncode != 0:
+            log(f"WARN slot start {slot_id} rc={r.returncode} err={(r.stderr or '')[-200:]}")
+    except Exception as e:
+        log(f"WARN slot start {slot_id}: {type(e).__name__}: {e}")
+    if _slot_wait_running(slot_id, cfg, timeout=timeout, want=True):
+        if _slot_active() == slot_id:
+            _slot_publish_host_control(slot_id)
+        return True
+    log(f"WARN slot {slot_id} not running after start; trying restart")
+    try:
+        _slot_run(slot_id, ["codex", "app-server", "daemon", "restart"],
+                  cfg=cfg, timeout=300)
+    except Exception as e:
+        log(f"WARN slot restart {slot_id}: {type(e).__name__}: {e}")
+    ok = _slot_wait_running(slot_id, cfg, timeout=60, want=True)
+    if ok and _slot_active() == slot_id:
+        _slot_publish_host_control(slot_id)
+    return ok
+
+def _slot_verify_isolation(slot_id, cfg=None):
+    """Run in-sandbox probes: machine-id, installation_id, hostname, env."""
+    meta = _load_slot_meta(slot_id) or {}
+    script = (
+        "printf 'machine_etc=%s\\n' \"$(cat /etc/machine-id)\";"
+        "printf 'machine_dbus=%s\\n' \"$(cat /var/lib/dbus/machine-id)\";"
+        "printf 'hostname=%s\\n' \"$(uname -n)\";"
+        "printf 'codex_home=%s\\n' \"$CODEX_HOME\";"
+        "printf 'installation_id=%s\\n' \"$(cat \"$CODEX_HOME/installation_id\" 2>/dev/null)\";"
+        "printf 'tz=%s\\n' \"$TZ\";printf 'lang=%s\\n' \"$LANG\";"
+        "printf 'proxy=%s\\n' \"${HTTPS_PROXY:-}\""
+    )
+    r = _slot_run(slot_id, ["bash", "-c", script], cfg=cfg, timeout=30)
+    out = {}
+    for line in (r.stdout or "").splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            out[k.strip()] = v.strip()
+    checks = {
+        "machine_etc": out.get("machine_etc") == (meta.get("machine_id") or
+                         ((_slot_dir(slot_id) / "machine-id").read_text().strip()
+                          if (_slot_dir(slot_id) / "machine-id").exists() else "")),
+        "machine_dbus": out.get("machine_etc") == out.get("machine_dbus"),
+        "hostname": out.get("hostname") == (meta.get("hostname") or ""),
+        "codex_home": out.get("codex_home") == str(_slot_home(slot_id)),
+        "installation_id": bool(out.get("installation_id")),
+        "tz": out.get("tz") == (meta.get("tz") or ""),
+        "lang": out.get("lang") == (meta.get("lang") or ""),
+    }
+    return {"ok": all(checks.values()) and r.returncode == 0,
+            "checks": checks, "observed": out, "rc": r.returncode,
+            "stderr": (r.stderr or "")[-300:]}
+
+# ---- Slot auth + native quota (no CC Switch DB / OAuth store access) ----
+
+@contextmanager
+def _slot_auth_lock(slot_id, timeout=120):
+    """Serialize this slot's OAuth refresh-token rotation across processes."""
+    _slot_ensure_dir(_slot_dir(slot_id), 0o700)
+    lf = open(_slot_dir(slot_id) / "auth.lock", "a+")
+    locked = False
+    if fcntl is not None:
+        deadline = time.time() + timeout
+        while True:
+            try:
+                fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except OSError:
+                if time.time() >= deadline:
+                    break
+                time.sleep(0.1)
+    try:
+        yield locked
+    finally:
+        if locked:
+            try:
+                fcntl.flock(lf, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        try:
+            lf.close()
+        except OSError:
+            pass
+
+def _slot_read_auth(slot_id):
+    try:
+        d = json.loads(_slot_auth_path(slot_id).read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+def _slot_write_auth(slot_id, doc):
+    _slot_atomic_write(_slot_auth_path(slot_id),
+                       json.dumps(doc, ensure_ascii=False, indent=2) + "\n", 0o600)
+
+def _slot_opener(proxy_url=None):
+    if proxy_url:
+        return urllib.request.build_opener(
+            urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url}))
+    return urllib.request.build_opener()
+
+def _slot_http_json(url, headers=None, data=None, method=None, proxy_url=None, timeout=30):
+    req = urllib.request.Request(url, data=data, headers=headers or {}, method=method)
+    with _slot_opener(proxy_url).open(req, timeout=timeout) as resp:
+        raw = resp.read().decode("utf-8", "replace")
+    return json.loads(raw) if raw else {}
+
+def _slot_refresh_oauth(slot_id, auth_doc, cfg=None):
+    """Refresh tokens via auth.openai.com under auth.lock; atomic write."""
+    cfg = cfg if cfg is not None else (CFG or {})
+    proxy = _slot_proxy_url(slot_id, cfg)
+    toks = auth_doc.get("tokens") or {}
+    rt = str(toks.get("refresh_token") or "")
+    if not rt:
+        raise RuntimeError("slot auth.json has no refresh_token")
+    body = urllib.parse.urlencode({
+        "grant_type": "refresh_token",
+        "refresh_token": rt,
+        "client_id": SLOT_OAUTH_CLIENT_ID,
+    }).encode()
+    data = _slot_http_json(
+        SLOT_OAUTH_TOKEN_URL,
+        headers={"Content-Type": "application/x-www-form-urlencoded",
+                 "Accept": "application/json"},
+        data=body, method="POST", proxy_url=proxy, timeout=45)
+    if not isinstance(data, dict) or not data.get("access_token"):
+        raise RuntimeError("oauth refresh returned no access_token")
+    new_toks = dict(toks)
+    new_toks["access_token"] = data["access_token"]
+    if data.get("refresh_token"):
+        new_toks["refresh_token"] = data["refresh_token"]
+    if data.get("id_token"):
+        new_toks["id_token"] = data["id_token"]
+        claims = _jwt_claims(data["id_token"])
+        auth = claims.get("https://api.openai.com/auth") or {}
+        if auth.get("chatgpt_account_id"):
+            new_toks["account_id"] = auth["chatgpt_account_id"]
+    new_doc = dict(auth_doc)
+    new_doc["tokens"] = new_toks
+    new_doc["last_refresh"] = _now_iso()
+    _slot_write_auth(slot_id, new_doc)
+    return new_doc
+
+def _slot_win_iso(reset_at, reset_after=None, now=None):
+    now = now or time.time()
+    if isinstance(reset_at, (int, float)) and not isinstance(reset_at, bool) and reset_at > 0:
+        try:
+            return datetime.fromtimestamp(float(reset_at), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        except Exception:
+            return None
+    if isinstance(reset_after, (int, float)) and not isinstance(reset_after, bool):
+        try:
+            return datetime.fromtimestamp(now + float(reset_after), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        except Exception:
+            return None
+    return None
+
+def _slot_parse_usage(slot_id, data, cfg=None):
+    """Map wham/usage response onto the quota dict used by the watcher."""
+    meta = _load_slot_meta(slot_id) or {}
+    name = meta.get("label") or slot_id
+    if not isinstance(data, dict):
+        return {"id": slot_id, "name": name, "ok": False, "five": None, "seven": None,
+                "resets5": None, "resets7": None, "error": "invalid usage response",
+                "slot_id": slot_id}
+    rl = data.get("rate_limit") if isinstance(data.get("rate_limit"), dict) else {}
+    now = time.time()
+    buckets = {"five": None, "seven": None, "thirty": None}
+    for key in ("primary_window", "secondary_window"):
+        w = rl.get(key)
+        if not isinstance(w, dict):
+            continue
+        used = w.get("used_percent")
+        if not isinstance(used, (int, float)) or isinstance(used, bool):
+            continue
+        secs = w.get("limit_window_seconds")
+        secs = float(secs) if isinstance(secs, (int, float)) and not isinstance(secs, bool) else 0
+        reset = _slot_win_iso(w.get("reset_at"), w.get("reset_after_seconds"), now)
+        if secs and secs <= 6 * 3600:
+            kind = "five"
+        elif secs >= 20 * 86400:
+            kind = "thirty"
+        elif secs >= 5 * 86400:
+            kind = "seven"
+        else:
+            kind = "five" if key == "primary_window" else "seven"
+        if buckets[kind] is None:
+            buckets[kind] = (float(used), reset)
+    five, seven, thirty = buckets["five"], buckets["seven"], buckets["thirty"]
+    window_note = None
+    if five is None and seven is not None:
+        five = (0.0, seven[1])
+        window_note = "seven_day_only"
+    elif five is None and thirty is not None:
+        five = (0.0, thirty[1])
+        seven = thirty
+        window_note = "30_day"
+    if five is None:
+        return {"id": slot_id, "name": name, "ok": False, "five": None, "seven": None,
+                "resets5": None, "resets7": None,
+                "error": "no usable quota window in response", "slot_id": slot_id}
+    out = {"id": slot_id, "name": name, "ok": True, "source": "slot",
+           "queried_at": now, "five": five[0],
+           "seven": seven[0] if seven is not None else None,
+           "resets5": five[1], "resets7": seven[1] if seven is not None else None,
+           "slot_id": slot_id}
+    if window_note:
+        out["quota_window"] = window_note
+    return out
+
+def _slot_quota_cli(slot_id, cfg=None):
+    """Native per-slot quota query (wham/usage) with locked OAuth refresh."""
+    cfg = cfg if cfg is not None else (CFG or {})
+    meta = _load_slot_meta(slot_id) or {}
+    name = meta.get("label") or slot_id
+    def _fail(msg):
+        return {"id": slot_id, "name": name, "ok": False, "five": None, "seven": None,
+                "resets5": None, "resets7": None, "error": str(msg)[:200],
+                "slot_id": slot_id}
+    try:
+        proxy = _slot_proxy_url(slot_id, cfg)
+    except Exception as e:
+        return _fail(e)
+    try:
+        with _slot_auth_lock(slot_id, timeout=180):
+            doc = _slot_read_auth(slot_id)
+            toks = doc.get("tokens") if isinstance(doc.get("tokens"), dict) else {}
+            if not toks.get("access_token") or not (toks.get("account_id") or meta.get("account_id")):
+                return _fail("slot auth.json missing access_token/account_id")
+            def _fetch(t):
+                return _slot_http_json(
+                    SLOT_USAGE_URL,
+                    headers={"Authorization": f"Bearer {t['access_token']}",
+                             "ChatGPT-Account-ID": str(t.get("account_id") or meta.get("account_id") or ""),
+                             "Accept": "application/json",
+                             "User-Agent": "codex_cli_rs"},
+                    proxy_url=proxy, timeout=30)
+            try:
+                data = _fetch(toks)
+            except urllib.error.HTTPError as e:
+                if e.code in (401, 403):
+                    doc = _slot_refresh_oauth(slot_id, doc, cfg)
+                    toks = doc.get("tokens") or {}
+                    data = _fetch(toks)
+                else:
+                    raise
+        return _slot_parse_usage(slot_id, data, cfg)
+    except urllib.error.HTTPError as e:
+        return _fail(f"HTTP {e.code}")
+    except Exception as e:
+        return _fail(f"{type(e).__name__}: {e}")
+
+def _slot_quota(slot_id, cfg=None, max_age=10):
+    cfg = cfg if cfg is not None else (CFG or {})
+    now = time.time()
+    key = f"slot:{slot_id}"
+    if max_age:
+        hit = _QUOTA_RECENT.get(key)
+        if hit and now - hit[0] < max_age:
+            return dict(hit[1])
+    q = _slot_quota_cli(slot_id, cfg)
+    _QUOTA_RECENT[key] = (time.time(), dict(q))
+    return q
+
+def _slot_providers(cfg=None):
+    out = []
+    for sid in _slot_ids():
+        meta = _load_slot_meta(sid) or {}
+        out.append((sid, meta.get("label") or sid))
+    return out
+
+def _slot_set_enabled(slot_id, enabled, reason=None):
+    try:
+        meta = _load_slot_meta(slot_id)
+        if meta is None:
+            return False
+        patch = {"enabled": bool(enabled)}
+        if enabled:
+            patch["disabled_reason"] = None
+            patch["disabled_at"] = None
+        else:
+            if reason:
+                patch["disabled_reason"] = reason
+                patch["disabled_at"] = time.time()
+        _slot_update_meta(slot_id, patch)
+        return True
+    except Exception as e:
+        log(f"WARN slot set enabled {slot_id}: {e}")
+        return False
+
+# ---- Session handoff between slots ----
+
+def _slot_backup_dir(tag="slot-migrate"):
+    d = STATE_DIR / "backups" / f"{tag}-{time.strftime('%Y%m%d-%H%M%S')}"
+    _slot_ensure_dir(d, 0o700)
+    return d
+
+def _slot_sqlite_backup(src_path, dst_path):
+    try:
+        if not Path(src_path).exists():
+            return False
+        src = sqlite3.connect(f"file:{src_path}?mode=ro", uri=True)
+        dst = sqlite3.connect(str(dst_path))
+        src.backup(dst)
+        dst.close(); src.close()
+        return True
+    except Exception as e:
+        log(f"WARN sqlite backup {src_path}: {e}")
+        return False
+
+def _slot_ensure_state_schema(src_db, dst_db):
+    """Create missing tables/indexes in dst_db using src_db's schema."""
+    src = sqlite3.connect(f"file:{src_db}?mode=ro", uri=True)
+    try:
+        objs = src.execute(
+            "SELECT type, name, sql FROM sqlite_master WHERE sql IS NOT NULL "
+            "AND name NOT LIKE 'sqlite_%' ORDER BY CASE type WHEN 'table' THEN 0 ELSE 1 END"
+        ).fetchall()
+    finally:
+        src.close()
+    dst = sqlite3.connect(str(dst_db))
+    try:
+        have = {r[0] for r in dst.execute(
+            "SELECT name FROM sqlite_master WHERE type IN ('table','index','trigger')")}
+        for typ, name, sql in objs:
+            if name in have:
+                continue
+            try:
+                dst.execute(sql)
+            except Exception:
+                pass
+        dst.commit()
+    finally:
+        dst.close()
+
+def _slot_strip_creator_rollout(src_path, dst_path, parent_delta=0):
+    """Copy a rollout stripping creator_* keys from leading meta lines.
+
+    When this is a fork child, subtract the parent's stripped-byte delta
+    from history_base.end_byte_offset (so thread/resume does not fail with
+    "cutoff byte offset is past the source rollout"). Returns
+    (changed_lines, byte_delta).
+    """
+    src_path, dst_path = Path(src_path), Path(dst_path)
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    changed = 0
+    delta_bytes = 0
+    with open(src_path, "rb") as fin, open(dst_path, "wb") as fout:
+        for idx, raw in enumerate(fin):
+            if idx < 5:
+                try:
+                    obj = json.loads(raw.decode("utf-8", "ignore"))
+                except Exception:
+                    obj = None
+                if isinstance(obj, dict) and obj.get("type") == "session_meta":
+                    pay = obj.get("payload")
+                    modified = False
+                    if isinstance(pay, dict):
+                        if any(k in pay for k in SLOT_CREATOR_KEYS):
+                            for k in SLOT_CREATOR_KEYS:
+                                pay.pop(k, None)
+                            modified = True
+                        hb = pay.get("history_base")
+                        if isinstance(hb, dict) and isinstance(hb.get("end_byte_offset"), int):
+                            if parent_delta:
+                                new_off = hb["end_byte_offset"] - parent_delta
+                                if new_off < 0:
+                                    raise ValueError("fork parent byte offset became negative after strip")
+                                hb["end_byte_offset"] = new_off
+                                modified = True
+                    if modified:
+                        new_raw = (json.dumps(obj, ensure_ascii=False,
+                                              separators=(",", ":")) + "\n").encode("utf-8")
+                        delta_bytes += len(raw) - len(new_raw)
+                        raw = new_raw
+                        changed += 1
+            fout.write(raw)
+    st = src_path.stat()
+    try:
+        os.chmod(dst_path, st.st_mode & 0o777)
+    except OSError:
+        pass
+    return changed, delta_bytes
+
+def slot_migrate_session(src_slot, dst_slot, session_id, cfg=None):
+    """Copy one closed session (rollout + threads row) into the destination slot.
+
+    Never shares sessions/ or the whole state DB; only the requested session's
+    rollout (plus any fork-parent lineage) and threads rows are exported with
+    creator_* stripped and fork byte offsets corrected. Returns a result dict.
+    """
+    src_home = _slot_home(src_slot)
+    dst_home = _slot_home(dst_slot)
+    src_db = src_home / "state_5.sqlite"
+    dst_db = dst_home / "state_5.sqlite"
+    src_sessions = src_home / "sessions"
+    result = {"ok": False, "session_id": session_id, "src": src_slot,
+              "dst": dst_slot, "backup_dir": None, "creator_lines_cleaned": 0,
+              "migrated_ids": []}
+    if not src_db.exists():
+        result["error"] = "source state_5.sqlite missing"
+        return result
+    backup_dir = _slot_backup_dir("slot-migrate")
+    _slot_sqlite_backup(src_db, backup_dir / f"{src_slot}-state_5.sqlite")
+    if dst_db.exists():
+        _slot_sqlite_backup(dst_db, backup_dir / f"{dst_slot}-state_5.sqlite")
+    result["backup_dir"] = str(backup_dir)
+    seen = set()
+    deltas = {}
+
+    def _migrate_one(sid):
+        if sid in seen:
+            return True, 0, ""
+        seen.add(sid)
+        con = sqlite3.connect(f"file:{src_db}?mode=ro", uri=True)
+        con.row_factory = sqlite3.Row
+        try:
+            row = con.execute("SELECT * FROM threads WHERE id=?", (sid,)).fetchone()
+            cols = [r[1] for r in con.execute("PRAGMA table_info(threads)").fetchall()]
+        finally:
+            con.close()
+        if not row:
+            return False, 0, "session not found in source slot"
+        rec = dict(row)
+        rollout_src = Path(rec.get("rollout_path") or "")
+        if not rollout_src.exists():
+            return False, 0, "rollout file missing"
+        # Inspect leading meta for a fork parent; migrate the lineage first
+        # so offsets stay valid in the destination CODEX_HOME.
+        parent_id, parent_delta = None, 0
+        try:
+            with open(rollout_src, "rb") as fh:
+                for idx, raw in enumerate(fh):
+                    if idx >= 5:
+                        break
+                    try:
+                        obj = json.loads(raw.decode("utf-8", "ignore"))
+                    except Exception:
+                        break
+                    if obj.get("type") != "session_meta":
+                        break
+                    hb = (obj.get("payload") or {}).get("history_base")
+                    if isinstance(hb, dict) and hb.get("thread_id") and hb.get("thread_id") != sid:
+                        parent_id = str(hb["thread_id"])
+                        break
+        except OSError as e:
+            return False, 0, f"rollout read failed: {e}"
+        if parent_id:
+            if parent_id in deltas:
+                parent_delta = deltas[parent_id]
+            else:
+                okp, pd, errp = _migrate_one(parent_id)
+                if not okp:
+                    return False, 0, f"fork parent migration failed: {errp}"
+                deltas[parent_id] = pd
+                parent_delta = pd
+        try:
+            rel = rollout_src.resolve().relative_to(src_sessions.resolve())
+        except Exception:
+            rel = Path("migrated") / rollout_src.name
+        rollout_dst = dst_home / "sessions" / rel
+        _slot_ensure_dir(rollout_dst.parent, 0o700)
+        try:
+            cleaned, delta = _slot_strip_creator_rollout(rollout_src, rollout_dst,
+                                                         parent_delta=parent_delta)
+        except Exception as e:
+            return False, 0, f"rollout copy failed: {type(e).__name__}: {e}"
+        deltas[sid] = delta
+        try:
+            _slot_ensure_state_schema(src_db, dst_db)
+            rec["rollout_path"] = str(rollout_dst)
+            for k in SLOT_CREATOR_KEYS:
+                if k in cols:
+                    rec[k] = None
+            keys = [k for k in rec.keys() if k in cols]
+            placeholders = ",".join("?" for _ in keys)
+            con = sqlite3.connect(str(dst_db))
+            try:
+                con.execute("BEGIN IMMEDIATE")
+                con.execute(f"INSERT OR REPLACE INTO threads ({','.join(keys)}) VALUES ({placeholders})",
+                            [rec[k] for k in keys])
+                con.commit()
+            except Exception:
+                con.rollback()
+                raise
+            finally:
+                con.close()
+        except Exception as e:
+            return False, 0, f"state db import failed: {type(e).__name__}: {e}"
+        result["migrated_ids"].append(sid)
+        result["creator_lines_cleaned"] += cleaned
+        result["rollout_dst"] = str(rollout_dst)
+        return True, delta, ""
+
+    ok, _delta, err = _migrate_one(session_id)
+    if not ok:
+        result["error"] = err
+        return result
+    with open(backup_dir / "ledger.jsonl", "a", encoding="utf-8") as lf:
+        lf.write(json.dumps(result, ensure_ascii=False) + "\n")
+    result["ok"] = True
+    return result
+
+def slot_activate(slot_id, cfg=None, st=None, migrate_sessions=()):
+    """Single-active switch: stop old slot -> migrate sessions -> start new slot."""
+    cfg = cfg if cfg is not None else (CFG or {})
+    meta = _load_slot_meta(slot_id)
+    if meta is None:
+        return False, f"unknown slot: {slot_id}"
+    try:
+        # Validate proxy policy before stopping anything.
+        _ = slot_env(slot_id, cfg)
+    except Exception as e:
+        return False, str(e)
+    if not meta.get("enabled", True):
+        return False, f"slot disabled: {slot_id}"
+    old = _slot_active()
+    if old and old != slot_id and slot_daemon_running(old, cfg):
+        log(f"slot switch: stopping old slot {old}")
+        if not slot_stop(old, cfg):
+            # Do not start the new slot while the old one is alive (single-active).
+            if slot_daemon_running(old, cfg):
+                return False, f"old slot {old} did not stop (single-active invariant)"
+    elif old and old != slot_id:
+        # Ensure no lingering old-slot process remains.
+        if _slot_proc_pids(old):
+            _slot_kill_pids(_slot_proc_pids(old), grace=8)
+    for sid in migrate_sessions:
+        if not sid or old == slot_id:
+            continue
+        try:
+            res = slot_migrate_session(old, slot_id, sid, cfg=cfg) if old else {"ok": False, "error": "no active slot"}
+            log(f"slot migrate session {sid}: ok={res.get('ok')} err={res.get('error', '')} backup={res.get('backup_dir')}")
+        except Exception as e:
+            log(f"WARN slot migrate session {sid}: {type(e).__name__}: {e}")
+    _slot_set_active(slot_id)
+    ok = slot_start(slot_id, cfg)
+    if not ok:
+        # Best effort rollback: restore the previously active slot if it was
+        # running before this attempt (single-active invariant stays intact).
+        if old and old != slot_id:
+            try:
+                if slot_start(old, cfg):
+                    _slot_set_active(old)
+                    _slot_publish_host_control(old)
+                    if st is not None:
+                        st["active_slot"] = old
+            except Exception as e:
+                log(f"WARN slot rollback to {old} failed: {e}")
+        return False, f"slot {slot_id} daemon failed to start"
+    if st is not None:
+        st["active_slot"] = slot_id
+    return True, "ok"
+
+def _slot_summary(slot_id, cfg=None):
+    meta = _load_slot_meta(slot_id) or {}
+    running = slot_daemon_running(slot_id, cfg)
+    q = _slot_quota(slot_id, cfg, max_age=10)
+    return {"slot_id": slot_id, "meta": meta, "running": running,
+            "active": _slot_active() == slot_id, "quota": q}
+
+def cmd_slot(args):
+    """CLI: slot init/list/inspect/verify/start/stop/activate/update."""
+    cfg = load_config()
+    if not args:
+        print("用法: codex-auto-switch slot init|list|inspect|verify|start|stop|activate|update ...", file=sys.stderr)
+        return 2
+    cmd = args[0]
+    rest = args[1:]
+    def _opt(name, default=None):
+        if name in rest:
+            i = rest.index(name)
+            if i + 1 < len(rest):
+                return rest[i + 1]
+        return default
+    def _flag(name):
+        return name in rest
+    pos = []
+    skip_next = False
+    for a in rest:
+        if skip_next:
+            skip_next = False
+            continue
+        if a.startswith("--"):
+            if a in ("--email", "--account-id", "--label", "--hostname", "--tz", "--lang",
+                     "--proxy-mode", "--gateway-port", "--auth-file"):
+                skip_next = True
+            continue
+        pos.append(a)
+    if cmd == "init":
+        if not pos:
+            print("用法: slot init <slot-id> [--email X] [--account-id Y] [--from-host-auth|--auth-file PATH]", file=sys.stderr)
+            return 2
+        sid = pos[0]
+        auth_file = _opt("--auth-file")
+        if _flag("--from-host-auth") and not auth_file:
+            auth_file = str(Path.home() / ".codex" / "auth.json")
+        try:
+            meta = slot_init(
+                sid, email=_opt("--email", "") or "", account_id=_opt("--account-id", "") or "",
+                label=_opt("--label", "") or "", hostname=_opt("--hostname", "") or "",
+                tz=_opt("--tz", "UTC") or "UTC", lang=_opt("--lang", "en_US.UTF-8") or "en_US.UTF-8",
+                proxy_mode=_opt("--proxy-mode", "direct") or "direct",
+                gateway_port=_opt("--gateway-port"),
+                enabled=not _flag("--disabled"), auth_file=auth_file)
+        except Exception as e:
+            print(f"slot init 失败: {e}", file=sys.stderr)
+            return 1
+        print(json.dumps(meta, indent=1, ensure_ascii=False))
+        return 0
+    if cmd == "list":
+        rows = []
+        active = _slot_active()
+        for sid in _slot_ids():
+            m = _load_slot_meta(sid) or {}
+            mid = ""
+            try:
+                mid = (m.get("machine_id") or
+                       ((_slot_dir(sid) / "machine-id").read_text(encoding="utf-8").strip()
+                        if (_slot_dir(sid) / "machine-id").exists() else ""))
+            except OSError:
+                mid = ""
+            rows.append({"slot_id": sid, "label": m.get("label"), "email": m.get("account_email"),
+                         "proxy_mode": m.get("proxy_mode"), "gateway_port": m.get("gateway_port"),
+                         "enabled": m.get("enabled"), "active": sid == active,
+                         "machine_id": mid})
+        if "--json" in rest:
+            print(json.dumps(rows, indent=1, ensure_ascii=False))
+        else:
+            for r in rows:
+                mark = "*" if r["active"] else " "
+                print(f"{mark} {r['slot_id']:8} {r['email'] or '-':32} mode={r['proxy_mode'] or '-':12} "
+                      f"port={r['gateway_port'] or '-':5} enabled={r['enabled']}")
+        return 0
+    if cmd == "inspect":
+        if not pos:
+            print("用法: slot inspect <slot-id> [--json]", file=sys.stderr)
+            return 2
+        sid = pos[0]
+        meta = _load_slot_meta(sid)
+        if meta is None:
+            print(f"未找到槽位: {sid}", file=sys.stderr)
+            return 2
+        # Never print tokens; report only presence flags.
+        auth = _slot_read_auth(sid)
+        toks = auth.get("tokens") if isinstance(auth.get("tokens"), dict) else {}
+        if "--json" in rest:
+            out = dict(meta)
+            out["has_auth"] = bool(toks.get("access_token"))
+            out["has_refresh"] = bool(toks.get("refresh_token"))
+            out["running"] = slot_daemon_running(sid, cfg)
+            out["active"] = _slot_active() == sid
+            print(json.dumps(out, indent=1, ensure_ascii=False))
+        else:
+            print(f"slot_id: {sid}")
+            for k in ("label", "account_email", "account_id", "moltskin_profile_id",
+                      "hostname", "tz", "lang", "proxy_mode", "gateway_port", "enabled",
+                      "created_at", "updated_at"):
+                print(f"{k}: {meta.get(k)}")
+            print(f"running: {slot_daemon_running(sid, cfg)}  active: {_slot_active() == sid}")
+            print(f"has_auth: {bool(toks.get('access_token'))}  has_refresh: {bool(toks.get('refresh_token'))}")
+        return 0
+    if cmd == "verify":
+        if not pos:
+            print("用法: slot verify <slot-id> [--json]", file=sys.stderr)
+            return 2
+        sid = pos[0]
+        meta = _load_slot_meta(sid)
+        if meta is None:
+            print(f"未找到槽位: {sid}", file=sys.stderr)
+            return 2
+        errs = _slot_validate_meta(sid, meta)
+        probe = _slot_verify_isolation(sid, cfg)
+        out = {"slot_id": sid, "meta_errors": errs, "isolation": probe}
+        if "--json" in rest:
+            print(json.dumps(out, indent=1, ensure_ascii=False))
+        else:
+            if errs:
+                print("meta errors:", "; ".join(errs))
+            print(f"isolation ok={probe['ok']} checks={probe['checks']}")
+        return 0 if probe["ok"] and not errs else 1
+    if cmd == "activate":
+        if not pos:
+            print("用法: slot activate <slot-id> [--json]", file=sys.stderr)
+            return 2
+        ok, detail = slot_activate(pos[0], cfg, st=None, migrate_sessions=[])
+        print(json.dumps({"ok": ok, "detail": detail}, ensure_ascii=False) if "--json" in rest
+              else (f"已激活 {pos[0]}" if ok else f"激活失败: {detail}"), file=sys.stdout if ok else sys.stderr)
+        return 0 if ok else 1
+    if cmd == "start":
+        if not pos:
+            print("用法: slot start <slot-id>", file=sys.stderr)
+            return 2
+        try:
+            ok = slot_start(pos[0], cfg)
+        except Exception as e:
+            print(f"启动失败: {e}", file=sys.stderr)
+            return 1
+        print(f"slot {pos[0]} running={ok}")
+        return 0 if ok else 1
+    if cmd == "stop":
+        if not pos:
+            print("用法: slot stop <slot-id>", file=sys.stderr)
+            return 2
+        ok = slot_stop(pos[0], cfg)
+        print(f"slot {pos[0]} stopped={ok}")
+        return 0 if ok else 1
+    if cmd == "update":
+        if not pos:
+            print("用法: slot update <slot-id> [--email X] [--proxy-mode M] [--gateway-port N] [--enable|--disable]", file=sys.stderr)
+            return 2
+        sid = pos[0]
+        patch = {}
+        for key, opt in (("account_email", "--email"), ("label", "--label"),
+                         ("hostname", "--hostname"), ("tz", "--tz"), ("lang", "--lang"),
+                         ("proxy_mode", "--proxy-mode"), ("moltskin_profile_id", "--profile-id")):
+            v = _opt(opt)
+            if v is not None:
+                patch[key] = v
+        if _opt("--gateway-port") is not None:
+            patch["gateway_port"] = int(_opt("--gateway-port"))
+        if _flag("--enable"):
+            patch["enabled"] = True
+        if _flag("--disable"):
+            patch["enabled"] = False
+        try:
+            meta = _slot_update_meta(sid, patch)
+        except Exception as e:
+            print(f"更新失败: {e}", file=sys.stderr)
+            return 1
+        print(json.dumps(meta, indent=1, ensure_ascii=False))
+        return 0
+    print("未知 slot 子命令", file=sys.stderr)
+    return 2
+
+def _slot_find_by_email(email):
+    try:
+        el = str(email or "").strip().lower()
+        if not el:
+            return None
+        for sid in _slot_ids():
+            m = _load_slot_meta(sid) or {}
+            if str(m.get("account_email") or "").strip().lower() == el:
+                return sid
+    except Exception:
+        pass
+    return None
+
 # ---------------- CC Switch ----------------
 
-def official_providers():
+def _is_slot_backend(cfg=None):
+    if isinstance(cfg, dict):
+        return cfg.get("account_backend") == "slot"
+    if isinstance(CFG, dict) and CFG.get("account_backend") == "slot":
+        return True
+    try:
+        return load_raw_config().get("account_backend") == "slot"
+    except Exception:
+        return False
+
+def _state_db_path(cfg=None):
+    """Active slot's state_5.sqlite in slot backend; host DB otherwise.
+
+    Keeps rollout/thread monitoring scoped to the active slot so events from
+    another slot's session store never bleed across isolated accounts.
+    """
+    if _is_slot_backend(cfg):
+        sid = _slot_active()
+        if sid:
+            return _slot_home(sid) / "state_5.sqlite"
+    return STATE_DB
+
+def _cc_official_providers():
     try:
         con = sqlite3.connect(f"file:{CC_DB}?mode=ro", uri=True)
         rows = con.execute(
@@ -1124,7 +2535,12 @@ def official_providers():
         log(f"WARN official_providers db: {e}")
     return [(i, i) for i in FALLBACK_OFFICIAL]
 
-def current_provider_id():
+def official_providers():
+    if _is_slot_backend():
+        return _slot_providers()
+    return _cc_official_providers()
+
+def _cc_current_provider_id():
     try:
         con = sqlite3.connect(f"file:{CC_DB}?mode=ro", uri=True)
         try:
@@ -1137,11 +2553,26 @@ def current_provider_id():
         log(f"WARN current_provider_id db: {e}")
         return None
 
+def current_provider_id():
+    if _is_slot_backend():
+        return _slot_active()
+    return _cc_current_provider_id()
+
 def _non_official_pause_active(cfg, cur=None):
     """True when pause_on_non_official is on and the current provider is not
     an official (ChatGPT) card, e.g. a third-party relay in CC Switch."""
     if not cfg.get("pause_on_non_official", True):
         return False
+    if _is_slot_backend(cfg):
+        # Slot backend: the slot pool is always official. Pause only when
+        # CC Switch itself was switched to a non-official (relay) card, per D4.
+        try:
+            cc_cur = _cc_current_provider_id()
+            if not cc_cur:
+                return False
+            return cc_cur not in {pid for pid, _ in _cc_official_providers()}
+        except Exception:
+            return False
     cur = cur if cur is not None else current_provider_id()
     if not cur:
         return False
@@ -1247,12 +2678,19 @@ def _cc_quota_cli(provider_id):
             "five": five.get("utilization"), "seven": seven.get("utilization"),
             "resets5": five.get("resetsAt"), "resets7": seven.get("resetsAt")}
 
-def cc_quota(provider_id, max_age=10):
-    """Return quota dict via the CC Switch CLI.
+def _backend_quota_cli(provider_id, cfg=None):
+    if _is_slot_backend(cfg):
+        return _slot_quota_cli(provider_id, cfg)
+    return _cc_quota_cli(provider_id)
+
+def cc_quota(provider_id, max_age=10, cfg=None):
+    """Return quota dict via the active backend (CC Switch CLI or slot native).
 
     `max_age` collapses bursty repeat queries for the same card within a
     few seconds; each CLI call may rotate that account's refresh token.
     """
+    if _is_slot_backend(cfg):
+        return _slot_quota(provider_id, cfg, max_age=max_age)
     now = time.time()
     if max_age:
         hit = _QUOTA_RECENT.get(provider_id)
@@ -1264,7 +2702,11 @@ def cc_quota(provider_id, max_age=10):
     return q
 
 def query_one_live(provider_id):
-    """One live CLI quota query (serialized by quota.lock)."""
+    """One live quota query (serialized by quota.lock in cc-switch mode)."""
+    if _is_slot_backend():
+        q = _slot_quota_cli(provider_id)
+        _QUOTA_RECENT[provider_id] = (time.time(), dict(q))
+        return q
     with _quota_scan_lock():
         q = _cc_quota_cli(provider_id)
     _QUOTA_RECENT[provider_id] = (time.time(), dict(q))
@@ -1296,9 +2738,11 @@ def rebuild_quota_view(results, cfg):
 
 def _live_quota_raw():
     raw = []
-    with _quota_scan_lock():
+    slot_mode = _is_slot_backend()
+    lock_cm = contextlib.nullcontext() if slot_mode else _quota_scan_lock()
+    with lock_cm:
         for pid, _name in official_providers():
-            q = _cc_quota_cli(pid)
+            q = _slot_quota_cli(pid) if slot_mode else _cc_quota_cli(pid)
             if q:
                 raw.append(q)
                 _QUOTA_RECENT[pid] = (time.time(), dict(q))
@@ -1743,9 +3187,13 @@ def _auto_disable_account(provider_id, reason, cfg=None):
                                             "disabled_at": time.time()}, cfg=cfg, save=False)
         return False
     if already:
+        if _is_slot_backend(cfg):
+            _slot_set_enabled(provider_id, False, canon)
         _patch_account_config(provider_id, {"enabled": False, "disabled_reason": canon},
                               cfg=cfg, save=False)
         return False
+    if _is_slot_backend(cfg) and not DRY_RUN:
+        _slot_set_enabled(provider_id, False, canon)
     changed, _keys = _patch_account_config(
         provider_id, {"enabled": False, "disabled_reason": canon,
                       "disabled_at": time.time()}, cfg=cfg, save=True)
@@ -2045,7 +3493,7 @@ def resolve_unregistered_session(cwd, exclude):
     if not cwd:
         return None
     try:
-        con = sqlite3.connect(f"file:{STATE_DB}?mode=ro", uri=True)
+        con = sqlite3.connect(f"file:{_state_db_path()}?mode=ro", uri=True)
         rows = con.execute(
             "SELECT id FROM threads WHERE cwd=? AND archived=0 "
             "ORDER BY COALESCE(updated_at_ms, updated_at*1000) DESC LIMIT 5",
@@ -2108,7 +3556,7 @@ def _active_unix_socket_paths():
             paths.add(os.path.realpath(parts[7]))
     return paths
 
-def cleanup_stale_daemon_sockets(sock_dir=None, link_path=None):
+def cleanup_stale_daemon_sockets(sock_dir=None, link_path=None, codex_home=None):
     """Unlink dead app-server socket files left in the daemon socket dir.
 
     Never touches sockets referenced by the live control/updater symlinks
@@ -2116,16 +3564,21 @@ def cleanup_stale_daemon_sockets(sock_dir=None, link_path=None):
     in /proc/net/unix: unlinking a live listener's path strands every client
     that still caches it (symptom: Automatic reconnect failed / timed out
     forever, while reopening Codex recovers). Only unlinked socket files with
-    no live bound endpoint are removed. Returns unlink count."""
+    no live bound endpoint are removed. Returns unlink count.
+
+    `codex_home` selects which CODEX_HOME's control/updater symlinks are
+    protected (defaults to the host ~/.codex; slot runner passes the slot's).
+    """
     if sys.platform.startswith("win"):
         return 0
     if sock_dir is None:
         sock_dir = Path(tempfile.gettempdir()) / f"codex-daemon-{os.getuid()}"
+    home_codex = Path(codex_home) if codex_home else (Path.home() / ".codex")
     if link_path is None:
-        link_path = Path.home() / ".codex" / "app-server-control" / "app-server-control.sock"
+        link_path = home_codex / "app-server-control" / "app-server-control.sock"
     protected = set()
     links = [link_path,
-             Path.home() / ".codex" / "app-server-daemon" / "daemon-updater.sock"]
+             home_codex / "app-server-daemon" / "daemon-updater.sock"]
     for lp in links:
         try:
             if lp.exists() or lp.is_symlink():
@@ -2372,7 +3825,7 @@ def pane_capacity_hit(pane):
 def rollout_paths(session_ids):
     paths = {}
     try:
-        con = sqlite3.connect(f"file:{STATE_DB}?mode=ro", uri=True)
+        con = sqlite3.connect(f"file:{_state_db_path()}?mode=ro", uri=True)
         for sid in session_ids:
             row = con.execute("SELECT rollout_path FROM threads WHERE id=?", (sid,)).fetchone()
             if row and row[0]:
@@ -2435,7 +3888,7 @@ def scan_rollouts(st, session_ids, from_start=False):
 def thread_info(sid):
     """(rollout_path, cwd) for a thread id, or None."""
     try:
-        con = sqlite3.connect(f"file:{STATE_DB}?mode=ro", uri=True)
+        con = sqlite3.connect(f"file:{_state_db_path()}?mode=ro", uri=True)
         row = con.execute("SELECT rollout_path, cwd FROM threads WHERE id=?",
                           (sid,)).fetchone()
         con.close()
@@ -2447,7 +3900,7 @@ def _session_title(sid):
     if not sid:
         return ""
     try:
-        con = sqlite3.connect(f"file:{STATE_DB}?mode=ro", uri=True)
+        con = sqlite3.connect(f"file:{_state_db_path()}?mode=ro", uri=True)
         row = con.execute("SELECT title, first_user_message FROM threads WHERE id=?",
                           (sid,)).fetchone()
         con.close()
@@ -2866,7 +4319,7 @@ def _is_subagent_thread(sid):
     if not sid:
         return False
     try:
-        con = sqlite3.connect(f"file:{STATE_DB}?mode=ro", uri=True)
+        con = sqlite3.connect(f"file:{_state_db_path()}?mode=ro", uri=True)
         try:
             r = con.execute("SELECT thread_source FROM threads WHERE id=?",
                             (sid,)).fetchone()
@@ -2885,7 +4338,7 @@ def _scan_recent_rollout_sessions(exclude_sessions, window_sec, match):
     since = now - max(60, int(window_sec))
     out = []
     try:
-        con = sqlite3.connect(f"file:{STATE_DB}?mode=ro", uri=True)
+        con = sqlite3.connect(f"file:{_state_db_path()}?mode=ro", uri=True)
         rows = con.execute(
             "SELECT id, rollout_path FROM threads WHERE archived=0 "
             "AND COALESCE(updated_at_ms, updated_at*1000) >= ? "
@@ -2956,7 +4409,7 @@ def list_sessions(search=None, account_selector=None, limit=30):
                 return None  # unknown account selector
     rows = []
     try:
-        con = sqlite3.connect(f"file:{STATE_DB}?mode=ro", uri=True)
+        con = sqlite3.connect(f"file:{_state_db_path()}?mode=ro", uri=True)
         q = ("SELECT id, title, first_user_message, cwd, model_provider, creator_account_id, "
              "updated_at_ms, updated_at, archived FROM threads WHERE archived=0 "
              "ORDER BY COALESCE(updated_at_ms, updated_at*1000) DESC")
@@ -3003,7 +4456,7 @@ def _open_session_ids():
         skip |= {p["session"] for p in registered_codex_panes() if p.get("session")}
     except Exception:
         pass
-    lock_dir = STATE_DB.parent / "thread-writer-locks"
+    lock_dir = _state_db_path().parent / "thread-writer-locks"
     try:
         for f in lock_dir.glob("*.lock"):
             skip.add(f.name[:-5] if f.name.endswith(".lock") else f.name)
@@ -3029,7 +4482,7 @@ def merge_sessions(cfg, skip_sessions=(), dry_run=False):
     rewritten, the parent file is left untouched this round.
     """
     skip = set(skip_sessions or ())
-    sessions_dir = STATE_DB.parent / "sessions"
+    sessions_dir = _state_db_path().parent / "sessions"
     now = time.time()
     infos = []         # {path, metas[(idx,obj,raw_len)], tids, skip}
     for path in sorted(sessions_dir.rglob("*.jsonl")):
@@ -3139,7 +4592,7 @@ def merge_sessions(cfg, skip_sessions=(), dry_run=False):
         cleaned_ids |= _info["tids"]
     db_ids = []
     try:
-        con = sqlite3.connect(f"file:{STATE_DB}?mode=ro", uri=True)
+        con = sqlite3.connect(f"file:{_state_db_path()}?mode=ro", uri=True)
         for tid, rpath in con.execute(
                 "SELECT id, rollout_path FROM threads WHERE creator_account_id IS NOT NULL "
                 "OR creator_user_id IS NOT NULL"):
@@ -3160,13 +4613,13 @@ def merge_sessions(cfg, skip_sessions=(), dry_run=False):
     backup_dir = STATE_DIR / "backups" / f"sessions-merge-{time.strftime('%Y%m%d-%H%M%S')}"
     backup_dir.mkdir(parents=True, exist_ok=True)
     try:
-        src = sqlite3.connect(f"file:{STATE_DB}?mode=ro", uri=True)
+        src = sqlite3.connect(f"file:{_state_db_path()}?mode=ro", uri=True)
         dst = sqlite3.connect(str(backup_dir / "state_5-backup.sqlite"))
         src.backup(dst)
         dst.close(); src.close()
     except Exception as e:
         log(f"WARN merge backup db: {e}")
-    th_db = STATE_DB.parent / "thread_history_1.sqlite"
+    th_db = _state_db_path().parent / "thread_history_1.sqlite"
     th_needed = any(_info["delta"] > 0 for _info in plan) and th_db.exists()
     if th_needed:
         try:
@@ -3245,7 +4698,7 @@ def merge_sessions(cfg, skip_sessions=(), dry_run=False):
         for entry in ledger:
             lf.write(json.dumps(entry, ensure_ascii=False) + "\n")
     if db_ids:
-        con = sqlite3.connect(str(STATE_DB))
+        con = sqlite3.connect(str(_state_db_path()))
         con.execute("BEGIN IMMEDIATE")
         con.executemany("UPDATE threads SET creator_account_id=NULL, creator_user_id=NULL WHERE id=?",
                         [(t,) for t in db_ids])
@@ -3275,14 +4728,14 @@ def rollback_sessions(backup_dir):
     if not db_backup.exists() or not ledger_file.exists():
         print(f"备份不完整: {bdir}", file=sys.stderr)
         return 2
-    shutil.copyfile(db_backup, STATE_DB)
+    shutil.copyfile(db_backup, _state_db_path())
     for suffix in ("-wal", "-shm"):
         try:
-            Path(str(STATE_DB) + suffix).unlink(missing_ok=True)
+            Path(str(_state_db_path()) + suffix).unlink(missing_ok=True)
         except OSError:
             pass
     th_backup = bdir / "thread-history-backup.sqlite"
-    th_db = STATE_DB.parent / "thread_history_1.sqlite"
+    th_db = _state_db_path().parent / "thread_history_1.sqlite"
     if th_backup.exists():
         shutil.copyfile(th_backup, th_db)
         for suffix in ("-wal", "-shm"):
@@ -3930,17 +5383,32 @@ def switch_and_resume(candidate, pane_ids, st, cfg, previous_email="", exec_sess
     if DRY_RUN:
         log(f"DRY-RUN would prompt {cfg.get('continue_prompt')!r} to panes: {pane_ids} exec_sessions: {list(exec_sessions)}")
         return True
-    try:
-        r = run(["cc-switch", "-a", "codex", "provider", "switch", candidate["id"]], timeout=120)
-        switch_rc = r.returncode
-        switch_detail = f"rc={switch_rc}"
-    except Exception as e:
-        # A CLI timeout/hang must surface as an ordinary switch failure
-        # (notice + waiting restored by the caller), not propagate and
-        # silently drop the exhausted sessions after the progress notice.
+    slot_mode = _is_slot_backend(cfg)
+    if slot_mode:
+        migrate = []
+        if cfg.get("slot_migrate_sessions_on_switch", True):
+            for pane in pane_ids:
+                sid = (pane_sessions or {}).get(pane)
+                if sid:
+                    migrate.append(sid)
+            migrate.extend(exec_sessions)
+        _ok_act, _detail_act = slot_activate(
+            candidate["id"], cfg, st, migrate_sessions=list(dict.fromkeys(migrate)))
+        switch_rc = 0 if _ok_act else 1
+        switch_detail = f"slot:{_detail_act}"
         r = None
-        switch_rc = None
-        switch_detail = f"{type(e).__name__}: {e}"
+    else:
+        try:
+            r = run(["cc-switch", "-a", "codex", "provider", "switch", candidate["id"]], timeout=120)
+            switch_rc = r.returncode
+            switch_detail = f"rc={switch_rc}"
+        except Exception as e:
+            # A CLI timeout/hang must surface as an ordinary switch failure
+            # (notice + waiting restored by the caller), not propagate and
+            # silently drop the exhausted sessions after the progress notice.
+            r = None
+            switch_rc = None
+            switch_detail = f"{type(e).__name__}: {e}"
     if switch_rc != 0:
         if r is not None:
             log(f"ERROR switch failed rc={switch_rc} out={r.stdout[:200]} err={r.stderr[:200]}")
@@ -3975,13 +5443,18 @@ def switch_and_resume(candidate, pane_ids, st, cfg, previous_email="", exec_sess
                 resume_ids.append(sid)
         resume_ids.extend(exec_sids)
     notify_switch(candidate, cfg, sessions=resume_ids)
-    if cfg.get("restart_daemon", True):
+    if slot_mode:
+        if not slot_daemon_running(candidate["id"], cfg) and (herdr_panes or exec_sids):
+            _notify_resume_failed(st,
+                                  f"已切换到 {trunc_disp(account_email(candidate['id'], candidate.get('name', '')), 22)}，槽位 daemon 未就绪\n续跑可能延迟，长时无进展请手动继续")
+    elif cfg.get("restart_daemon", True):
         if not restart_daemon_verified() and (herdr_panes or exec_sids):
             _notify_resume_failed(st,
                                   f"已切换到 {trunc_disp(account_email(candidate['id'], candidate.get('name', '')), 22)}，daemon 重启未确认\n续跑可能延迟，长时无进展请手动继续")
     else:
         log("SKIP daemon restart (restart_daemon=false)")
-    run_merge_after_switch(cfg)
+    if not slot_mode:
+        run_merge_after_switch(cfg)
     if not cfg.get("auto_continue", True):
         log("SKIP continue prompts (auto_continue=false)")
         return True
@@ -4244,6 +5717,11 @@ def handle_flagged(st, affected, cfg, reason="capacity"):
 # ---------------- Status display ----------------
 
 def account_email(provider_id, provider_name):
+    if _is_slot_backend():
+        meta = _load_slot_meta(provider_id)
+        if meta is not None:
+            return (meta.get("account_email") or meta.get("label")
+                    or provider_name or provider_id)
     # The bound OAuth account is authoritative; card display names can be
     # stale/misleading (e.g. a card named after one email but bound to
     # another). Fall back to the name only when no binding resolves.
@@ -4290,6 +5768,11 @@ def _plan_label(raw):
 
 def account_plan(provider_id):
     """Subscription display name from the bound OAuth id_token plan_type."""
+    if _is_slot_backend():
+        toks = _slot_read_auth(provider_id).get("tokens") or {}
+        claims = _jwt_claims(toks.get("id_token") or "")
+        auth = claims.get("https://api.openai.com/auth") or {}
+        return _plan_label(auth.get("chatgpt_plan_type"))
     try:
         con = sqlite3.connect(f"file:{CC_DB}?mode=ro", uri=True)
         row = con.execute("SELECT meta FROM providers WHERE id=? AND app_type='codex'",
@@ -4311,6 +5794,23 @@ def account_plan(provider_id):
 
 def account_profile(provider_id, provider_name=""):
     """Bound account display facts: email, plan, login time, provider count."""
+    if _is_slot_backend():
+        meta = _load_slot_meta(provider_id) or {}
+        toks = _slot_read_auth(provider_id).get("tokens") or {}
+        claims = _jwt_claims(toks.get("id_token") or "")
+        auth = claims.get("https://api.openai.com/auth") or {}
+        login_at = 0
+        try:
+            _lr = _slot_read_auth(provider_id).get("last_refresh")
+            if _lr:
+                login_at = int(datetime.fromisoformat(
+                    str(_lr).replace("Z", "+00:00")).timestamp())
+        except Exception:
+            pass
+        return {"email": (meta.get("account_email") or claims.get("email")
+                          or meta.get("label") or provider_name or provider_id),
+                "plan": _plan_label(auth.get("chatgpt_plan_type")),
+                "login_at": login_at, "providers": 1}
     out = {"email": "", "plan": "", "login_at": 0, "providers": 0}
     try:
         con = sqlite3.connect(f"file:{CC_DB}?mode=ro", uri=True)
@@ -4757,6 +6257,19 @@ def resolve_account(selector):
 
 def save_account_cfg(provider_id, patch):
     _patch_account_config(provider_id, patch, save=True)
+    if _is_slot_backend() and _load_slot_meta(provider_id) is not None:
+        sp = {}
+        if "enabled" in patch:
+            sp["enabled"] = bool(patch.get("enabled"))
+        if "disabled_reason" in patch:
+            sp["disabled_reason"] = patch.get("disabled_reason")
+        if "disabled_at" in patch:
+            sp["disabled_at"] = patch.get("disabled_at")
+        if sp:
+            try:
+                _slot_update_meta(provider_id, sp)
+            except Exception as e:
+                log(f"WARN slot meta update {provider_id}: {e}")
     _invalidate_quota_snapshot()
 
 def cmd_pool(args):
@@ -4920,6 +6433,25 @@ def cmd_switch(args):
     candidate = {"id": pid, "name": name, "five": None, "seven": None}
     print(f"手动切换 -> {account_email(pid, name)} ({pid}) pin={pin} no_restart={no_restart} dry_run={DRY_RUN}")
     if DRY_RUN:
+        return 0
+    slot_mode = _is_slot_backend(cfg)
+    if slot_mode:
+        ok, detail = slot_activate(pid, cfg, None, migrate_sessions=[])
+        if not ok:
+            print(f"切换失败: {detail}", file=sys.stderr)
+            return 1
+        _invalidate_quota_snapshot()
+        _record_switch_event(pid)
+        quota_now = cc_quota(pid)
+        notify_switch(quota_now if quota_now and quota_now.get("ok") else candidate, cfg)
+        if pin:
+            raw = load_raw_config()
+            raw["pinned_account"] = pid
+            save_raw_config(raw)
+            print("已置顶（后续自动切换优先选此账号）。")
+        print("切号后降智检测（旗舰+luna 对照，只通知不动作）…")
+        _run_degrade_check_sync(cfg)
+        print("完成。槽位已切换。")
         return 0
     r = run(["cc-switch", "-a", "codex", "provider", "switch", pid], timeout=120)
     if r.returncode != 0:
@@ -5122,6 +6654,11 @@ def _invoke_degrade_plan(cfg, kind, trigger, timeout=1800):
         raise _CheckSkipped(skip)
     argv = [sys.executable, str(script), "--plan", "--level", kind,
             "--trigger", trigger, "--config", str(CONFIG_FILE), "--json"]
+    if _is_slot_backend(cfg):
+        _sid = current_provider_id()
+        if not _sid:
+            raise _CheckUnavailable("槽位后端未激活任何槽位")
+        argv += ["--slot", _sid]
     try:
         r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
                            env=_degrade_child_env(), pass_fds=_degrade_pass_fds(gate))
@@ -5814,17 +7351,20 @@ def cmd_check(args):
         print("未找到降智检测脚本 codex-auto-switch-degrade（请运行 install.sh 或设置 "
               "CODEX_AUTO_SWITCH_DEGRADE）", file=sys.stderr)
         return 2
+    cfg = load_config()
     checked_pid = current_provider_id()
+    _slot_args = []
+    if _is_slot_backend(cfg) and "--slot" not in args and checked_pid:
+        _slot_args = ["--slot", checked_pid]
     source_pi = any(a == "--source=pi" or (a == "--source" and i + 1 < len(args)
                                            and args[i + 1] == "pi")
                     for i, a in enumerate(args))
-    cfg = load_config()
     gate, skip = _degrade_gate_acquire(cfg, "manual")
     if skip:
         print(s("degrade_skipped", cfg).format(reason=skip), file=sys.stderr)
         return 3
     try:
-        r = subprocess.run([sys.executable, str(script)] + list(args),
+        r = subprocess.run([sys.executable, str(script)] + _slot_args + list(args),
                            env=_degrade_child_env(), pass_fds=_degrade_pass_fds(gate))
     except KeyboardInterrupt:
         return 130
@@ -6555,10 +8095,15 @@ def _degrade_check_worker(holder, target_pid=None, target_email=None):
             return
         if target_pid and target_pid != current_provider_id():
             holder["stage"] = f"切换至 {target_email or target_pid}…"
-            r = run(["cc-switch", "-a", "codex", "provider", "switch", str(target_pid)], timeout=120)
-            if r.returncode != 0:
-                raise _CheckUnavailable(
-                    f"切换到目标账号失败 ({_switch_error_detail(r, cfg_gate)})")
+            if _is_slot_backend(cfg_gate):
+                _ok_t, _det_t = slot_activate(str(target_pid), cfg_gate, None, migrate_sessions=[])
+                if not _ok_t:
+                    raise _CheckUnavailable(f"切换到目标槽位失败 ({_det_t})")
+            else:
+                r = run(["cc-switch", "-a", "codex", "provider", "switch", str(target_pid)], timeout=120)
+                if r.returncode != 0:
+                    raise _CheckUnavailable(
+                        f"切换到目标账号失败 ({_switch_error_detail(r, cfg_gate)})")
             holder["switched_to"] = target_pid
             _record_switch_event(target_pid)
         script = _degrade_script_path()
@@ -6573,6 +8118,8 @@ def _degrade_check_worker(holder, target_pid=None, target_email=None):
         argv = [sys.executable, str(script), "--plan", "--level", "full",
                 "--trigger", "tui-manual", "--config", str(CONFIG_FILE),
                 "--out", str(out_path), "--progress"]
+        if _is_slot_backend(cfg_gate) and checked_pid:
+            argv += ["--slot", str(checked_pid)]
         rc = _run_streaming(holder, argv, timeout=1800,
                             env=_degrade_child_env(), pass_fds=_degrade_pass_fds(gate))
         if rc in (3, 4):
@@ -6620,6 +8167,19 @@ def _tui_switch_worker(holder, provider_id, email):
     restart + after-switch degrade check. Never touches curses state."""
     try:
         holder["stage"] = s("executing", load_config()).format(email=email or provider_id)
+        cfg = load_config()
+        if _is_slot_backend(cfg):
+            ok, detail = slot_activate(str(provider_id), cfg, None, migrate_sessions=[])
+            if not ok:
+                holder["error"] = detail
+                holder["result"] = ("err", str(detail)[:160])
+                return
+            holder["error"] = None
+            _record_switch_event(str(provider_id))
+            _invalidate_quota_snapshot()
+            _schedule_degrade_check(cfg, apply_direct=True)
+            holder["result"] = ("ok", email or provider_id)
+            return
         r = run(["cc-switch", "-a", "codex", "provider", "switch", str(provider_id)], timeout=120)
         if r.returncode != 0:
             msg = _cc_switch_error_text(r)
@@ -6628,7 +8188,6 @@ def _tui_switch_worker(holder, provider_id, email):
             return
         holder["error"] = None
         _record_switch_event(str(provider_id))
-        cfg = load_config()
         restart_ok = True
         if cfg.get("restart_daemon", True):
             holder["stage"] = s("stage_restart_daemon", cfg)
@@ -9846,6 +11405,8 @@ def main():
         return cmd_check(argv[1:])
     if argv and argv[0] == "tui":
         return run_tui()
+    if argv and argv[0] == "slot":
+        return cmd_slot(argv[1:])
     if not argv and sys.stdin.isatty() and sys.stdout.isatty():
         return run_tui()
     watch_argv = argv[1:] if argv and argv[0] == "watch" else argv

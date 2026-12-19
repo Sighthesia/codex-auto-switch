@@ -588,6 +588,32 @@ Moltskin browser and waits for CC Switch to commit. Requires a running
 Moltskin service (the script starts `moltskin --serve` if needed) and a
 profile per account email.
 
+## Slot isolation backend (optional)
+
+Set `account_backend: "slot"` in config to run one official ChatGPT account per
+isolated slot (`~/codex-slots/slot-XX/`) with its own `CODEX_HOME`,
+`installation_id`, dual `machine-id` (via `bwrap`), `TZ`/`LANG`/hostname,
+native `wham/usage` quota + locked OAuth refresh, and single-active daemon
+switching with cross-slot session handoff. The default remains
+`"cc-switch"` and can be switched back at any time without touching slot data.
+Activating a slot republishes the host
+`~/.codex/app-server-control/app-server-control.sock` symlink to that slot's
+daemon and routes session/quota monitoring to the slot's `state_5.sqlite`.
+
+```bash
+codex-auto-switch slot init slot-01 --email user@example.com --account-id <uuid> --auth-file auth.json
+codex-auto-switch slot verify slot-01
+codex-auto-switch slot activate slot-01
+codex-auto-switch-degrade --slot slot-01
+codex-auto-switch-relogin --slot slot-01 --add 'email---password---2FA'
+tools/slot-gateway.py render --check    # Phase 4 sing-box gateway (needs proxy.secret.json)
+tools/slot-probe.py --json              # isolated Phase 0 probes
+```
+
+See `.specs/slot-isolation.md` for the full directory/`slot.json` contract,
+fail-closed proxy rules (`direct` / `shared` / `slot_gateway`) and acceptance
+criteria AC-01–AC-10.
+
 ## Limitations
 
 - Daemon restarts are verified (`daemon version` must report running;

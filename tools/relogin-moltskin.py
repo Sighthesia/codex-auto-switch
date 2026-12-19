@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import hashlib
 import hmac
 import http.server
@@ -2811,6 +2812,266 @@ def add_account_flow(args, raw):
                 pass
 
 
+# ---------------- Slot mode (isolated CODEX_HOME, no CC Switch writes) ----------------
+
+def _slots_root():
+    env = os.environ.get("CODEX_SLOTS_DIR")
+    if env:
+        return Path(env)
+    return Path.home() / "codex-slots"
+
+
+def _slot_meta_path(slot_id):
+    return _slots_root() / str(slot_id) / "slot.json"
+
+
+def _slot_load_meta(slot_id):
+    if not re.match(r"^slot-[0-9]{2,}$", str(slot_id or "")):
+        raise ReloginError(f"非法槽位 id: {slot_id!r}")
+    try:
+        d = json.loads(_slot_meta_path(slot_id).read_text(encoding="utf-8"))
+        if not isinstance(d, dict):
+            raise ValueError("not an object")
+        return d
+    except Exception as e:
+        raise ReloginError(f"读取槽位元数据失败 {slot_id}: {e}")
+
+
+@contextlib.contextmanager
+def _slot_file_lock(path, timeout=60):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lf = open(path, "a+")
+    locked = False
+    if fcntl is not None:
+        deadline = time.time() + timeout
+        while True:
+            try:
+                fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except OSError:
+                if time.time() >= deadline:
+                    break
+                time.sleep(0.1)
+    try:
+        yield
+    finally:
+        if locked:
+            try:
+                fcntl.flock(lf, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        lf.close()
+
+
+def _atomic_write_private(path, text):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+        f.flush()
+        try:
+            os.fsync(f.fileno())
+        except OSError:
+            pass
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp, path)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def _slot_update_meta(slot_id, patch):
+    with _slot_file_lock(_slots_root() / "slots.lock"):
+        meta = _slot_load_meta(slot_id)
+        meta.update(patch)
+        meta["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        _atomic_write_private(_slot_meta_path(slot_id),
+                              json.dumps(meta, ensure_ascii=False, indent=2) + "\n")
+        return meta
+
+
+def commit_slot_oauth_login(args, slot_id, tokens, profile_id=None):
+    """Write refreshed tokens to <slot>/codex-home/auth.json atomically under
+    <slot>/auth.lock and update slot.json. Never touches CC Switch DB/store/GUI."""
+    meta = _slot_load_meta(slot_id)
+    id_token = tokens.get("id_token") or ""
+    claims = _claims(id_token)
+    auth = claims.get("https://api.openai.com/auth") or {}
+    workspace = auth.get("chatgpt_account_id") or meta.get("account_id") or ""
+    email = (claims.get("email") or meta.get("account_email") or "").strip()
+    old_email = str(meta.get("account_email") or "").strip().lower()
+    if old_email and email and old_email != email.lower():
+        raise ReloginError(f"登录的邮箱 ({email}) 与槽位账号 ({meta.get('account_email')}) 不一致")
+    sdir = _slots_root() / str(slot_id)
+    home = sdir / "codex-home"
+    home.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(sdir, 0o700); os.chmod(home, 0o700)
+    except OSError:
+        pass
+    doc = {
+        "OPENAI_API_KEY": None,
+        "auth_mode": "chatgpt",
+        "last_refresh": _now_rfc3339(),
+        "tokens": {
+            "access_token": tokens.get("access_token") or "",
+            "refresh_token": tokens.get("refresh_token") or "",
+            "id_token": id_token,
+            "account_id": workspace,
+        },
+    }
+    with _slot_file_lock(sdir / "auth.lock"):
+        _atomic_write_private(home / "auth.json",
+                              json.dumps(doc, ensure_ascii=False, indent=2) + "\n")
+    patch = {"account_email": email or meta.get("account_email") or "",
+             "account_id": workspace}
+    if profile_id:
+        patch["moltskin_profile_id"] = str(profile_id)
+    meta = _slot_update_meta(slot_id, patch)
+    _sync_slot_moltskin_proxy(slot_id, meta, getattr(args, "moltskin_data", DEFAULT_MOLTSKIN_DATA),
+                              profile_id=profile_id)
+    return meta
+
+
+def _sync_slot_moltskin_proxy(slot_id, meta, moltskin_data, profile_id=None):
+    """Phase 4: bind the slot's MoltSkin profile to 127.0.0.1:<gateway_port>.
+
+    Only active in proxy_mode=slot_gateway; direct/shared profiles stay as-is.
+    Writes moltskin.db (proxies row + profiles.proxy_id) with best effort.
+    """
+    if meta.get("proxy_mode") != "slot_gateway":
+        return False
+    port = meta.get("gateway_port")
+    pid = profile_id or meta.get("moltskin_profile_id")
+    if not pid or not isinstance(port, int):
+        return False
+    base = Path(moltskin_data)
+    db = base if base.is_file() else (base / "moltskin.db")
+    if not db.exists():
+        return False
+    try:
+        con = sqlite3.connect(str(db), timeout=10)
+        try:
+            row = con.execute(
+                "SELECT id FROM proxies WHERE host='127.0.0.1' AND port=?", (port,)).fetchone()
+            now_s = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            if row:
+                proxy_id = row[0]
+            else:
+                proxy_id = str(uuid.uuid4())
+                con.execute(
+                    "INSERT INTO proxies (id,name,protocol,host,port,status,created_at,updated_at) "
+                    "VALUES (?,?,?,?,?,?,?,?)",
+                    (proxy_id, f"slot-gateway-{slot_id}", "http", "127.0.0.1", port,
+                     "unchecked", now_s, now_s))
+            cols = {r[1] for r in con.execute("PRAGMA table_info(profiles)").fetchall()}
+            if "webrtc_policy" in cols:
+                con.execute("UPDATE profiles SET proxy_id=?, webrtc_policy='proxy_only' WHERE id=?",
+                            (proxy_id, pid))
+            else:
+                con.execute("UPDATE profiles SET proxy_id=? WHERE id=?", (proxy_id, pid))
+            con.commit()
+        finally:
+            con.close()
+        log(f"  已绑定 Moltskin Profile {pid} -> 槽位网关 127.0.0.1:{port}")
+        return True
+    except Exception as e:
+        log(f"  WARN 绑定 Moltskin 槽位网关失败（不影响 auth 写入）: {e}")
+        return False
+
+
+def slot_relogin_one(args, slot_id, email_override=""):
+    """Auto relogin into one slot: Moltskin browser OAuth -> slot auth.json."""
+    meta = _slot_load_meta(slot_id)
+    email = (meta.get("account_email") or email_override or "").strip()
+    if not email:
+        raise ReloginError(f"槽位 {slot_id} 未记录账号邮箱；请先用 slot init --email 指定")
+    log(f"\n== 槽位重新登录 {email} ({slot_id}) ==")
+    mk = Moltskin(args.moltskin_data)
+    mk._discover()
+    mk.ensure_service()
+    pid = meta.get("moltskin_profile_id")
+    prof_name = ""
+    if pid:
+        try:
+            prof = mk.get_profile(pid)
+            prof_name = prof.get("name") or ""
+        except Exception:
+            pid = None
+    if not pid:
+        try:
+            pid, prof_name = mk.find_profile(email)
+        except ReloginError:
+            pid = None
+    if not pid:
+        raise ReloginError(
+            f"Moltskin 中没有该账号的配置 ({email})；请使用 --slot {slot_id} --add email---password---2FA密钥 创建/绑定配置")
+    meta["moltskin_profile_id"] = pid
+    log(f"  Moltskin 配置: {prof_name or email} ({pid})")
+    if port_open(CALLBACK_PORT):
+        raise ReloginError(f"localhost:{CALLBACK_PORT} 已被占用，请先完成或取消其他登录流程")
+    url, verifier, state = build_authorize_url(meta.get("account_id") or None)
+    cb = CallbackServer(state)
+    cb.start()
+    try:
+        _prof = mk.get_profile(pid)
+    except Exception:
+        _prof = {}
+    _bk = _load_autofill_backup().get(str(pid)) or {}
+    orig_username = str((_prof or {}).get("account_username") or _bk.get("account_username") or "")
+    orig_email_pid = str((_prof or {}).get("email_profile_id") or _bk.get("email_profile_id") or "")
+    orig_sms_phone = str((_prof or {}).get("sms_phone") or _bk.get("sms_phone") or "")
+    _set_autofill_backup(str(pid), {"email": email, "account_username": orig_username,
+                                    "email_profile_id": orig_email_pid, "sms_phone": orig_sms_phone})
+    mk.clear_profile_partial_autofill(pid)
+    log("  启动 Moltskin 浏览器并完成登录与授权…")
+    started = mk.ensure_profile(pid)
+    tid = None
+    succeeded = False
+    try:
+        _epid = orig_email_pid or None
+        ensure_chatgpt_web_login(mk, pid, email, manual_timeout=args.manual_timeout,
+                                 email_profile_id=_epid,
+                                 expected_workspace=meta.get("account_id") or "")
+        tid, _ = drive_browser_login(mk, pid, url, email, meta.get("account_id") or "",
+                                     "", timeout=args.login_timeout,
+                                     manual_timeout=args.manual_timeout)
+        code = cb.wait(15)
+        tokens = exchange_code(code, verifier)
+        new_meta = commit_slot_oauth_login(args, slot_id, tokens, profile_id=pid)
+        log(f"  ✓ 已重新登录槽位 {slot_id}（{new_meta.get('account_email')}，auth.json 已原子写入，未触碰 CC Switch）")
+        succeeded = True
+        return True
+    finally:
+        cb.stop()
+        if succeeded:
+            if tid:
+                mk.close_page(pid, tid)
+            try:
+                for _pg in mk.list_pages(pid):
+                    _u = str(_pg.get("url") or "")
+                    _tid = _pg.get("target_id") or ""
+                    if _tid and ("auth.openai.com" in _u or
+                                 _u.startswith(f"http://localhost:{CALLBACK_PORT}/")):
+                        mk.close_page(pid, _tid)
+            except Exception:
+                pass
+            if started and not args.keep_profile:
+                mk.stop_profile(pid)
+            try:
+                mk.restore_profile_partial_autofill(pid, orig_username, orig_email_pid, orig_sms_phone)
+                _drop_autofill_backup(pid)
+            except Exception:
+                pass
+
+
 def relogin_one(args, meta):
     email = meta["email"]
     log(f"\n== 重新登录 {email} ==")
@@ -2981,6 +3242,8 @@ def main(argv=None):
                     help="静置该账号：退出 Moltskin 网页登录并在服务端吊销 refresh token（保留卡片与记录，取消静置走 --auto 重登录；当前在用账号拒绝）")
     ap.add_argument("--ensure-cards", nargs="?", const="", metavar="EMAIL[,EMAIL]",
                     help="为 OAuth 存储中缺少官方卡片的账号补建 CC Switch 官方卡片（可指定邮箱，逗号分隔；省略则检查全部）")
+    ap.add_argument("--slot", metavar="SLOT_ID",
+                    help="槽位模式：登录并原子写入 <slot>/codex-home/auth.json 与 slot.json（不触碰 CC Switch DB/存储/GUI）")
     ap.add_argument("--email-profile", help="Moltskin 接码邮箱配置 id/名称（自动填充邮箱验证码）")
     ap.add_argument("--manual-timeout", type=int, default=600, help="登录（含 --add 与重新登录的网页登录阶段）遇到手机/邮箱/人机验证时等待人工完成的秒数")
     ap.add_argument("--timeout", type=int, default=180, help="等待剪贴板登录链接的秒数")
@@ -2995,6 +3258,42 @@ def main(argv=None):
         print(json.dumps(describe(), ensure_ascii=False, indent=1))
         return 0
     args.seen_links = set()
+
+    if args.slot:
+        email_override = ""
+        try:
+            if args.add_resume is not None:
+                cred = _pending_credential(args.add_resume)
+                if not cred:
+                    raise ReloginError(f"未找到 {args.add_resume} 的占位凭据记录")
+                parts = re.split(r"-{3,}", cred.strip(), maxsplit=2)
+                if len(parts) != 3:
+                    raise ReloginError("凭据格式应为 email---password---2FA密钥")
+                args.add = cred
+            if args.add is not None:
+                raw = args.add
+                if raw in ("", "-"):
+                    raw = sys.stdin.readline()
+                parts = re.split(r"-{3,}", str(raw or "").strip(), maxsplit=2)
+                if len(parts) != 3:
+                    raise ReloginError("凭据格式应为 email---password---2FA密钥")
+                email, password, totp_secret = parts[0].strip(), parts[1].strip(), parts[2].strip()
+                if "@" not in email or not password or not totp_secret:
+                    raise ReloginError("凭据格式应为 email---password---2FA密钥")
+                email_override = email
+                mk = Moltskin(args.moltskin_data)
+                mk._discover()
+                mk.ensure_service()
+                pid, _pname, _created = mk.create_or_update_profile(
+                    email, email, password, totp_secret, store_credentials=True)
+                _slot_update_meta(args.slot, {"account_email": email,
+                                              "moltskin_profile_id": str(pid)})
+                log(f"  已创建/绑定 Moltskin 配置 {pid} 到槽位 {args.slot}")
+            slot_relogin_one(args, args.slot, email_override=email_override)
+            return 0
+        except ReloginError as e:
+            log(f"  ✗ 槽位 {args.slot} 登录失败: {e}")
+            return 1
 
     if args.add_resume is not None:
         cred = _pending_credential(args.add_resume)

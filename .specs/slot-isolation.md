@@ -1,8 +1,8 @@
 # 多账号槽位隔离改造方案（Slot Isolation）
 
-> 状态：设计已确认，待执行 Phase 0 探针验证
-> 适用范围：`codex-auto-switch` 及其配套工具（`tools/degrade-check.py`、`tools/relogin-moltskin.py`）
-> 决策记录：D1–D4（见 §2）；本机基线与下轮起步指引见 `HANDOFF-slot-isolation.md`
+> 状态：Phase 0 探针已通过；Phase 1–3 与 Phase 4 网关契约/渲染器已实现（`account_backend` 默认仍为 `cc-switch`，需手动切到 `slot` 灰度）
+> 适用范围：`codex-auto-switch` 及其配套工具（`tools/degrade-check.py`、`tools/relogin-moltskin.py`、`tools/slot-gateway.py`、`tools/slot-probe.py`）
+> 决策记录：D1–D4（见 §2）；本机基线与实现交接见 `HANDOFF-slot-isolation.md`
 
 ---
 
@@ -302,3 +302,23 @@
 - **AC-08（四链路出口闭环）**：在 `slot_gateway` 模式下，同一槽位的推理、查额、降智探测、MoltSkin 浏览器访问 IP 检测页返回的出口 IP 100% 一致，且与网关日志审计记录吻合。
 - **AC-09（Fail-closed 防泄漏）**：故意破坏测试槽位上游代理凭据或停用上游端口/网关端口后，该槽位对 OpenAI 域名的 IPv4 与 IPv6 请求均超时或报错退出，**绝不返回宿主机真实公网 IP**，也不回退 `direct`。
 - **AC-10（分域不污染开发流量）**：在 `slot_gateway` 模式下，非 OpenAI 开发流量（如访问公共代码仓库/包镜像）走宿主机默认路由，不经过槽位住宅代理通道。
+
+---
+
+## 8. 实现状态与 Phase 0 实测结论（2026-12-19）
+
+- **Phase 0 探针脚本**：`tools/slot-probe.py`（可复跑、隔离目录、默认不触碰生产状态），实测 P0-1~P0-4 全部通过：
+  - P0-1：`bwrap` 双 machine-id 路径与两槽互异、`--unshare-uts --hostname` 非 root 可用、独立 `CODEX_HOME`/`installation_id`、宿主工具链可见。
+  - **关键实测修正**：宿主机 `/var/lib/dbus/machine-id -> /etc/machine-id` 为软链，`bwrap --ro-bind <file> /var/lib/dbus/machine-id` 会报 `Can't mount on symlink destination`；实现改为维护 `<slot>/dbus/machine-id` 并 `--ro-bind <slot>/dbus /var/lib/dbus`（目录绑定）。
+  - P0-2：`codex 0.179.0` 二进制包含大小写 `http_proxy`/`https_proxy`/`all_proxy`/`NO_PROXY` 与 `CODEX_NETWORK_PROXY` 字符串；shared 代理注入与缺失 fail-closed 验证通过；带真实凭据的在线抓包泄漏测试仍需人工按住户账号执行（记录为 manual）。
+  - P0-3：单活热切换实测通过：停旧槽（`daemon stop` + 清除残留 `app-server daemon pid-update-loop` 辅助进程）→ 启新槽 → `daemon version` 为 running，`ps` 仅 1 个 managed-daemon。发现并修复：`daemon stop` 不会回收其 `pid-update-loop` 子进程，`slot_stop` 需显式清理。
+  - P0-4：合成 fork 谱系（parent + child）跨槽迁移通过：同步迁移 fork parent lineage、剥离 `creator_*`/`account_scoped`、将 parent 剥离产生的字节差传播到 child `history_base.end_byte_offset`、双库备份 + ledger、`logs_2.sqlite` 与 `installation_id` 保持槽位隔离。
+- **已实现入口**：
+  - 主程序新增 `slot init|list|inspect|verify|activate|start|stop|update`、`account_backend`、`slot_shared_proxy_url`、`slot_gateway_health_timeout_sec`、`slot_switch_grace_sec`、`slot_migrate_sessions_on_switch`；`SlotRunner`（`_slot_bwrap_argv`/`slot_env`/`slot_start`/`slot_stop`/`slot_activate`）、原生 `wham/usage` 查额与 `auth.lock` 下 OAuth 刷新、跨槽 session 迁移、后端分发（provider/quota/profile/switch/degrade/TUI worker）。
+  - `tools/degrade-check.py` 支持 `--slot <id>` / `--auth-file <path>`，按 `slot.json` 代理策略 fail-closed。
+  - `tools/relogin-moltskin.py` 支持 `--slot <id>`（及 `--slot <id> --add email---password---2FA` 创建/绑定 Profile），原子写 `<slot>/codex-home/auth.json` + `slot.json`，不触碰 CC Switch DB/GUI；`slot_gateway` 时同步 Moltskin `proxies`/`profiles` 绑定。
+  - `tools/slot-gateway.py` 渲染/校验 `sing-box.json`（OpenAI 分域仅走槽位上游、无 direct 回退、IPv6 block、其余走 direct）与 `compose.yaml`；缺凭据/重复端口/网关未监听直接失败。
+  - `tests/test_slot_isolation.py` 覆盖上述行为；既有测试全绿。
+  - 补全单活客户端桥接：`_slot_publish_host_control` 在槽位激活成功后将宿主 `~/.codex/app-server-control/app-server-control.sock` 原子指向活跃槽位 socket；`_state_db_path` 在槽位后端将会话/rollout 监控切到活跃槽位的 `state_5.sqlite`（cc-switch 模式仍用宿主 DB）。
+  - 2026-12-20 已正式切换生产：`account_backend=slot`、`slot-01` 激活运行（`slot-02` 备用待命），宿主旧 `~/.codex` daemon 已停；配置备份在 `~/.local/state/codex-auto-switch/backups/config.pre-slot-backend.json`。
+- **仍待人工/资源到位后验收**：AC-02（真实槽位内本地项目读写/dcg/herdr hooks/stdio MCP 端到端）、AC-03 内存增量采样、AC-04/05 真实账号在线查额与浏览器重登、AC-06 真实 `codex resume` 端到端、AC-08~10 需 Phase 4 上游代理/网关容器实际运行与出口 IP 对照。

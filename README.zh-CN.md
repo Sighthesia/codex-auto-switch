@@ -443,6 +443,29 @@ CC Switch 中的 refresh token 并标记静置（卡片与 OAuth 记录保留、
 `wl-paste`/`xclip`），驱动 Moltskin 浏览器并等待 CC Switch 写入。需要 Moltskin 服务在运行
 （未运行时会自动执行 `moltskin --serve`），且每个账号有同名浏览器配置。
 
+## 槽位隔离后端（可选）
+
+将配置设为 `account_backend: "slot"` 后，每个官方 ChatGPT 账号运行在独立槽位
+`~/codex-slots/slot-XX/`：独立 `CODEX_HOME`/`installation_id`、经 `bwrap` 隔离的
+双 `machine-id`、`TZ`/`LANG`/hostname、原生 `wham/usage` 查额与 `auth.lock`
+下 OAuth 刷新、单活 daemon 切换与跨槽会话迁移。默认仍为 `"cc-switch"`，
+可随时切回且不改动槽位数据。激活槽位后会把宿主的
+`~/.codex/app-server-control/app-server-control.sock` 指向活跃槽位
+daemon，并改为读取该槽位的 `state_5.sqlite` 做会话/额度监控。
+
+```bash
+codex-auto-switch slot init slot-01 --email user@example.com --account-id <uuid> --auth-file auth.json
+codex-auto-switch slot verify slot-01
+codex-auto-switch slot activate slot-01
+codex-auto-switch-degrade --slot slot-01
+codex-auto-switch-relogin --slot slot-01 --add 'email---password---2FA'
+tools/slot-gateway.py render --check    # Phase 4 sing-box 网关（需 proxy.secret.json）
+tools/slot-probe.py --json              # 隔离 Phase 0 探针
+```
+
+完整目录/`slot.json` 契约、代理 fail-closed 规则（`direct`/`shared`/`slot_gateway`）
+与验收标准 AC-01~AC-10 见 `.specs/slot-isolation.md`。
+
 ## 局限
 
 - 切号后的 daemon 重启会校验（`daemon version` 必须报告 running，否则回退为

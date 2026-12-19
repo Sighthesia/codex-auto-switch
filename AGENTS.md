@@ -86,6 +86,73 @@ usage limit, restart the Codex app-server daemon, and resume Herdr panes.
   service start) live behind helpers: `acquire_singleton_lock`,
   `codex_client_present`, `ensure_service_started`, `notify`.
 
+- `tools/slot-gateway.py` (Phase 4, installed as
+  `codex-auto-switch-slot-gateway`) — renders `~/codex-slots/gateway/sing-box.json`
+  + `compose.yaml` from each enabled `proxy_mode=slot_gateway` slot's
+  `slot.json` + `proxy.secret.json` (fail-closed: missing credentials,
+  duplicate/out-of-range ports or an unhealthy `127.0.0.1:<port>` refuse to
+  render/check). OpenAI/ChatGPT/Codex domains route only to that slot's
+  upstream (no `direct` fallback, IPv6 blocked); everything else uses the
+  host default route (`final: direct`).
+- `tools/slot-probe.py` — isolated Phase 0 probes P0-1..P0-4 (bwrap dual
+  machine-id/hostname/CODEX_HOME isolation, env-proxy injection + fail-closed,
+  single-active daemon hot switch, synthetic fork-lineage session migration).
+  Runs only under a temp `CODEX_SLOTS_DIR`/state/config; never touches
+  production daemons or CC Switch state.
+
+### Slot isolation backend (`account_backend: "slot"`)
+
+Design: `.specs/slot-isolation.md`; baseline/handoff:
+`HANDOFF-slot-isolation.md`. `~/codex-slots/` holds `slots.json`,
+`slots.lock`, `shared/base-config.toml`, `gateway/`, and per-slot
+`slot-XX/{slot.json,machine-id,dbus/machine-id,auth.lock,codex-home/}`.
+`CODEX_SLOTS_DIR` overrides the root for tests. Invariants:
+
+- Single-active: at most one slot has a running `codex app-server` daemon.
+  `slot_activate` stops+verifies the old slot (daemon stop plus lingering
+  `app-server` helper cleanup), optionally migrates active sessions, then
+  starts the new slot inside bwrap and verifies `daemon version`. On success
+  the active slot's control-socket target is published to
+  `~/.codex/app-server-control/app-server-control.sock` (atomic symlink
+  replace), so existing CLI/TUI clients reconnect to the new slot; runtime
+  session monitoring reads the active slot's `codex-home/state_5.sqlite`
+  (host DB in cc-switch mode).
+- `SlotRunner` (bwrap): `--ro-bind / /`, writable `$HOME` and `/tmp`, slot
+  `codex-home` bind, `--ro-bind <slot>/machine-id /etc/machine-id`,
+  `--ro-bind <slot>/dbus /var/lib/dbus` (host `/var/lib/dbus/machine-id` is a
+  symlink; bind the directory, not the symlink), `--unshare-uts --hostname`,
+  `TZ`/`LANG`, `CODEX_HOME`, `SLOT_ID`; host `~/.codex` is mounted read-only.
+- Proxy modes are fail-closed: `direct` (unset proxy vars), `shared` (needs
+  valid `slot_shared_proxy_url`), `slot_gateway` (needs healthy
+  `127.0.0.1:<gateway_port>` in 28101–28199); any gap raises and no request
+  is sent. `slot_env`, `slot_proxy_url`, `degrade-check` and gateway render
+  all enforce the same rule.
+- Slot auth lives only in `<slot>/codex-home/auth.json`; quota uses native
+  `GET https://chatgpt.com/backend-api/wham/usage` and refreshes via
+  `auth.openai.com/oauth/token` under `<slot>/auth.lock` with atomic 0600
+  writes. This path never reads/writes CC Switch DB or
+  `codex_oauth_auth.json`. `relogin-moltskin.py --slot` writes the same
+  `auth.json`/`slot.json` and maintains MoltSkin's `proxies`/`profiles` for
+  gateway slots without touching CC Switch/GUI.
+- `account_backend: "slot"` dispatches `official_providers`,
+  `current_provider_id`, `cc_quota`/`_live_quota_raw`, `account_email`/
+  `account_profile`, `account_cfg_for` (slot.json `enabled`/disabled marks),
+  switch paths (`switch_and_resume`, `cmd_switch`, TUI worker, degrade-check
+  worker, `_invoke_degrade_plan`/`cmd_check`) to the slot backend. Slot
+  `enabled=false`/degraded marks are written to `slot.json` and mirrored into
+  config annotations. `pause_on_non_official` in slot mode pauses when CC
+  Switch's current card is non-official (D4).
+- Cross-slot session handoff copies only the requested closed session's
+  rollout and `threads` row (plus fork-parent lineage if referenced) into the
+  destination slot: strip `creator_*`/`account_scoped` meta keys, propagate
+  the parent's stripped-size delta to child `history_base.end_byte_offset`,
+  create missing schema from source DDL, update `rollout_path`, back up both
+  state DBs under `STATE_DIR/backups/slot-migrate-*` with a ledger. Never
+  share `sessions/`, `state_5.sqlite`, `logs_2.sqlite` or
+  `installation_id` between slots.
+- Keep `account_backend: "cc-switch"` as the default rollout-compatible
+  backend; reverting must not modify slot data.
+
 ## Invariants
 
 - CC Switch is the single source of truth for accounts and quotas. Drive it

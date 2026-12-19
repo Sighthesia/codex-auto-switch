@@ -26,6 +26,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import statistics
 import subprocess
 import sys
@@ -265,13 +266,62 @@ class _CheckUnavailable(Exception):
     """Prerequisite missing (token source, pi catalog); manual CLI exits 2."""
 
 
-def _check_credentials(source):
+def _slots_root():
+    env = os.environ.get("CODEX_SLOTS_DIR")
+    if env:
+        return Path(env)
+    return Path.home() / "codex-slots"
+
+
+def resolve_slot_target(slot_id, cfg=None):
+    """Validate a slot and resolve (auth_file, proxy_url, email) fail-closed.
+
+    - proxy_mode=direct: no slot proxy injected (host network).
+    - proxy_mode=shared: requires a valid slot_shared_proxy_url in config.
+    - proxy_mode=slot_gateway: requires a healthy 127.0.0.1:<gateway_port>.
+    Any gap raises _CheckUnavailable; never falls back to direct.
+    """
+    if not re.match(r"^slot-[0-9]{2,}$", str(slot_id or "")):
+        raise _CheckUnavailable(f"非法槽位 id: {slot_id!r}")
+    sdir = _slots_root() / str(slot_id)
+    try:
+        meta = json.loads((sdir / "slot.json").read_text(encoding="utf-8"))
+    except Exception as e:
+        raise _CheckUnavailable(f"读取槽位元数据失败 {slot_id}: {e}")
+    mode = meta.get("proxy_mode")
+    proxy = None
+    if mode == "shared":
+        url = (cfg or {}).get("slot_shared_proxy_url")
+        if not isinstance(url, str) or not re.match(r"^(https?|socks5h?)://[^\s]+$", url.strip()):
+            raise _CheckUnavailable("slot proxy_mode=shared 缺少有效 slot_shared_proxy_url (fail-closed)")
+        proxy = url.strip()
+    elif mode == "slot_gateway":
+        port = meta.get("gateway_port")
+        if not isinstance(port, int) or isinstance(port, bool) or not (28101 <= port <= 28199):
+            raise _CheckUnavailable("slot gateway_port 无效 (fail-closed)")
+        timeout = float((cfg or {}).get("slot_gateway_health_timeout_sec", 2) or 2)
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=timeout):
+                pass
+        except OSError:
+            raise _CheckUnavailable(f"slot 网关 127.0.0.1:{port} 不可用 (fail-closed)")
+        proxy = f"http://127.0.0.1:{port}"
+    elif mode != "direct":
+        raise _CheckUnavailable(f"未知 proxy_mode={mode!r} (fail-closed)")
+    auth_file = sdir / "codex-home" / "auth.json"
+    if not auth_file.exists():
+        raise _CheckUnavailable(f"槽位 auth.json 不存在: {slot_id}")
+    return auth_file, proxy, (meta.get("account_email") or "")
+
+
+def _check_credentials(source, auth_file=None):
     """(token, account_id, originator) from a read-only source; never printed.
 
     Default source "codex" reads the current Codex account's access token
     (~/.codex/auth.json), which follows CC Switch account switches. It is
     only used for direct API calls here -- never refreshed or rotated by us.
     Source "pi" is the skill's original path (pi manages its own token).
+    `auth_file` overrides the codex auth path (slot isolation).
     """
     if source == "pi":
         if not shutil.which("pi"):
@@ -286,12 +336,13 @@ def _check_credentials(source):
         if not tok:
             raise _CheckUnavailable("pi auth print-bearer-token 返回为空")
         return tok, acct, "pi"
+    auth_path = Path(auth_file) if auth_file else CODEX_AUTH_FILE
     try:
-        toks = json.loads(CODEX_AUTH_FILE.read_text(encoding="utf-8")).get("tokens") or {}
+        toks = json.loads(auth_path.read_text(encoding="utf-8")).get("tokens") or {}
     except Exception as e:
-        raise _CheckUnavailable(f"读取 ~/.codex/auth.json 失败: {e}")
+        raise _CheckUnavailable(f"读取 Codex auth.json 失败: {e}")
     if not toks.get("access_token") or not toks.get("account_id"):
-        raise _CheckUnavailable("~/.codex/auth.json 无 tokens.access_token/account_id")
+        raise _CheckUnavailable("auth.json 无 tokens.access_token/account_id")
     return toks["access_token"], toks["account_id"], "codex_cli_rs"
 
 
@@ -307,12 +358,19 @@ def _check_account_email(account_id):
     return None
 
 
-def _check_opener(cfg):
+def _check_opener(cfg, proxy_override=None, force_proxy=False):
+    # Slot mode with a resolved proxy is authoritative: explicit proxy wins
+    # over environment variables so the correct slot exit is always used.
+    if force_proxy:
+        if not proxy_override:
+            raise _CheckUnavailable("代理未解析 (fail-closed)")
+        return urllib.request.build_opener(
+            urllib.request.ProxyHandler({"http": proxy_override, "https": proxy_override}))
     # Explicit environment proxy wins; otherwise the config proxy (the
     # systemd unit usually has no proxy env, so auto checks need it there).
     if any(os.environ.get(k) for k in ("https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY")):
         return urllib.request.build_opener()
-    proxy = (cfg or {}).get("degrade_check_proxy")
+    proxy = proxy_override or (cfg or {}).get("degrade_check_proxy")
     if proxy:
         return urllib.request.build_opener(
             urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
@@ -800,18 +858,24 @@ def _save_check_evidence(ev, out_path=None):
 
 def run_degrade_check(kind="full", models=None, source="codex", runs=2, count=250,
                       no_control=False, cfg=None, trigger="manual", single_model=False,
-                      save=True, out_path=None, progress=None):
+                      save=True, out_path=None, progress=None, slot_id=None,
+                      auth_file=None, slot_proxy=None, slot_email=None):
     """Run the requested layers serially; returns (evidence, saved_path|None)."""
     global _PROBE_MIN_INTERVAL
     cfg = cfg if cfg is not None else _load_config()
+    if slot_id:
+        auth_file = auth_file or (_slots_root() / slot_id / "codex-home" / "auth.json")
+        if source != "codex":
+            raise _CheckUnavailable("--slot 仅支持 --source codex")
     try:
         _PROBE_MIN_INTERVAL = max(0.0, min(60.0, float(
             cfg.get("degrade_check_request_interval_sec",
                     DEGRADE_DEFAULTS["degrade_check_request_interval_sec"]))))
     except (TypeError, ValueError):
         _PROBE_MIN_INTERVAL = float(DEGRADE_DEFAULTS["degrade_check_request_interval_sec"])
-    token, account, originator = _check_credentials(source)
-    opener = _check_opener(cfg)
+    token, account, originator = _check_credentials(source, auth_file=auth_file)
+    opener = _check_opener(cfg, proxy_override=slot_proxy,
+                           force_proxy=bool(slot_id and slot_proxy))
     catalog_cache = []
 
     def catalog():
@@ -822,8 +886,10 @@ def run_degrade_check(kind="full", models=None, source="codex", runs=2, count=25
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     ev = {"ts": stamp, "kind": kind, "trigger": trigger, "source": source,
           "account_suffix": str(account)[-6:],
-          "account_email": _check_account_email(account),
+          "account_email": slot_email or _check_account_email(account),
           "layers": {}, "verdict": None, "reasons": []}
+    if slot_id:
+        ev["slot_id"] = slot_id
     lat_models = fp_models = cap_models = persist_models = None
     if single_model:
         _dsel = _degrade_selected_models(cfg)
@@ -1105,6 +1171,10 @@ def main(argv=None):
     ap.add_argument("--config", default=None, help="主工具配置文件路径")
     ap.add_argument("--source", choices=["codex", "pi"], default="codex",
                     help="令牌来源: codex=当前 Codex 账号(默认), pi=skill 原路径")
+    ap.add_argument("--slot", default=None,
+                    help="槽位 id（读取 <slot>/codex-home/auth.json 并按 slot.json 代理策略 fail-closed 路由）")
+    ap.add_argument("--auth-file", default=None,
+                    help="显式 auth.json 路径（替代 ~/.codex/auth.json）")
     ap.add_argument("--runs", type=int, default=None, help="指纹采样条数 1-3")
     ap.add_argument("--count", type=int, default=250, help="指纹每条整数个数")
     ap.add_argument("--no-control", action="store_true", help="指纹不跑 luna 对照组")
@@ -1120,6 +1190,13 @@ def main(argv=None):
         kind = a.level
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     cfg = _load_config(a.config)
+    slot_auth = slot_proxy = slot_email = None
+    if a.slot:
+        try:
+            slot_auth, slot_proxy, slot_email = resolve_slot_target(a.slot, cfg)
+        except _CheckUnavailable as e:
+            print(f"降智检测前置失败: {e}", file=sys.stderr)
+            return 2
     runs = max(1, min(3, a.runs or int(cfg.get("degrade_check_runs", 2))))
     progress = (lambda msg: print(msg, flush=True)) if a.progress else None
     gate_fh, skip = _check_gate_acquire(cfg, a.trigger)
@@ -1132,7 +1209,8 @@ def main(argv=None):
             ev, path = run_degrade_check(
                 kind, models, "codex", runs, a.count, False, cfg=cfg,
                 trigger=a.trigger, single_model=False, save=False,
-                out_path=a.out, progress=progress)
+                out_path=a.out, progress=progress, slot_id=a.slot,
+                auth_file=slot_auth, slot_proxy=slot_proxy, slot_email=slot_email)
             ev["auto_model"] = flagship
             ev["check_models"] = [m for m in models if m != luna] or [flagship]
             ev["control_model"] = luna
@@ -1141,7 +1219,9 @@ def main(argv=None):
             ev, path = run_degrade_check(
                 kind, a.models or None, a.source, runs, a.count, a.no_control,
                 cfg=cfg, trigger=a.trigger, save=not a.no_save,
-                out_path=a.out, progress=progress)
+                out_path=a.out, progress=progress, slot_id=a.slot,
+                auth_file=slot_auth or a.auth_file, slot_proxy=slot_proxy,
+                slot_email=slot_email)
     except _CheckUnavailable as e:
         print(f"降智检测前置失败: {e}", file=sys.stderr)
         return 2
