@@ -77,6 +77,29 @@ assert v2["observed"]["hostname"] == "ws-slot-02"
 assert v2["observed"]["tz"] == "Asia/Tokyo" and v2["observed"]["lang"] == "ja_JP.UTF-8"
 assert iid1 not in (mid1, mid2)
 
+# Mount masking: slot-01 cannot read sibling slot data, CC Switch DB/OAuth
+# store, or host ~/.codex auth/cache.
+_secret = "slot-02-secret@example.test"
+(_slot_home_02 := cas._slot_home("slot-02")).mkdir(parents=True, exist_ok=True)
+(_slot_home_02 / "auth.json").write_text(json.dumps({"tokens": {"access_token": _secret}}))
+_probe = cas._slot_run(
+    "slot-01",
+    ["bash", "-c",
+     "for p in \"$HOME/.cc-switch/cc-switch.db\" \"$HOME/.cc-switch/codex_oauth_auth.json\"; do "
+     "  if [ -e \"$p\" ]; then echo \"VISIBLE:$p\"; else echo \"HIDDEN:$p\"; fi; done; "
+     "if [ -e \"$HOME/.codex/auth.json\" ]; then "
+     "  echo \"AUTH_BYTES:$(stat -Lc%s \"$HOME/.codex/auth.json\" 2>&1)\"; "
+     "else echo AUTH_HIDDEN; fi; "
+     "echo \"SESSIONS_COUNT:$(ls -A \"$HOME/.codex/sessions\" 2>/dev/null | wc -l)\"; "
+     "echo SIBLING; cat " + str(_slot_home_02 / "auth.json") + " 2>&1 || true"],
+    cfg={}, timeout=30)
+_out = (_probe.stdout or "") + "\n" + (_probe.stderr or "")
+assert "VISIBLE:" not in _out, _out
+assert "AUTH_BYTES:0" in _out or "AUTH_HIDDEN" in _out, _out
+assert "SESSIONS_COUNT:0" in _out, _out
+assert _secret not in _out, _out
+assert _probe.returncode == 0, _out
+
 # Fixed control-socket publish: host ~/.codex symlink follows the active slot.
 _fake_sock = _tmp / "daemon-test.sock"
 _fake_sock.write_text("")

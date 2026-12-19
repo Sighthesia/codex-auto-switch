@@ -122,6 +122,11 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   `--ro-bind <slot>/dbus /var/lib/dbus` (host `/var/lib/dbus/machine-id` is a
   symlink; bind the directory, not the symlink), `--unshare-uts --hostname`,
   `TZ`/`LANG`, `CODEX_HOME`, `SLOT_ID`; host `~/.codex` is mounted read-only.
+  After the writable `$HOME` bind, slot processes additionally see empty
+  read-only masks over `~/.cc-switch`, all sibling slot directories,
+  `~/codex-slots/gateway`, and host `~/.codex/{sessions,app-server-control,
+  app-server-daemon}` plus host `auth.json`/state DB/log/history files mounted
+  over `/dev/null`; host hooks/themes and project workspaces stay readable.
 - Proxy modes are fail-closed: `direct` (unset proxy vars), `shared` (needs
   valid `slot_shared_proxy_url`), `slot_gateway` (needs healthy
   `127.0.0.1:<gateway_port>` in 28101–28199); any gap raises and no request

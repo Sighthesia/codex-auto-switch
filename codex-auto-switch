@@ -1570,6 +1570,35 @@ def _slot_bwrap_argv(slot_id, inner_cmd, cfg=None):
     host_codex = Path.home() / ".codex"
     if host_codex.exists():
         argv += ["--ro-bind", str(host_codex), str(host_codex)]
+    # Mask cross-slot and credential-bearing host state from slot processes.
+    # Empty binds are applied after the writable $HOME bind so they override it.
+    empty_mask = _slots_root() / "shared" / "empty-mask"
+    _slot_ensure_dir(empty_mask, 0o700)
+    cc_switch = Path.home() / ".cc-switch"
+    if cc_switch.exists():
+        argv += ["--ro-bind", str(empty_mask), str(cc_switch)]
+    for other in _slot_ids():
+        if other == slot_id:
+            continue
+        other_dir = _slot_dir(other)
+        if other_dir.exists():
+            argv += ["--ro-bind", str(empty_mask), str(other_dir)]
+    gateway_dir = _slots_root() / "gateway"
+    if gateway_dir.exists():
+        argv += ["--ro-bind", str(empty_mask), str(gateway_dir)]
+    if host_codex.exists():
+        # Keep hooks/themes readable but hide host credentials and old runtime
+        # state inside the read-only host ~/.codex view.
+        for sub in ("app-server-control", "app-server-daemon", "sessions"):
+            p = host_codex / sub
+            if p.exists():
+                argv += ["--ro-bind", str(empty_mask), str(p)]
+        for sub in ("auth.json", "state_5.sqlite", "state_5.sqlite-wal",
+                    "state_5.sqlite-shm", "logs_2.sqlite", "logs_2.sqlite-wal",
+                    "logs_2.sqlite-shm", "history.jsonl"):
+            p = host_codex / sub
+            if p.exists():
+                argv += ["--ro-bind", "/dev/null", str(p)]
     argv += ["--setenv", "CODEX_HOME", env["CODEX_HOME"],
              "--setenv", "SLOT_ID", slot_id,
              "--setenv", "TZ", env["TZ"],
