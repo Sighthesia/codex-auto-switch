@@ -356,17 +356,29 @@ def exchange_code(code, verifier):
         headers={"Content-Type": "application/x-www-form-urlencoded",
                  "Accept": "application/json",
                  "User-Agent": "codex_cli_rs"})
-    try:
-        with urllib.request.urlopen(req, timeout=30) as r:
-            d = json.loads(r.read())
-    except urllib.error.HTTPError as e:
+    # Transport-level failures (connection reset/timeout through a flaky
+    # proxy node) are retried briefly; an HTTP error means the code was
+    # rejected and retrying cannot help.
+    d = None
+    last_exc = None
+    for _attempt in range(3):
         try:
-            body = e.read().decode("utf-8", "replace")[:300]
-        except Exception:
-            body = ""
-        raise ReloginError(f"OAuth token 交换失败 HTTP {e.code}: {body}")
-    except Exception as e:
-        raise ReloginError(f"OAuth token 交换失败: {e}")
+            with urllib.request.urlopen(req, timeout=30) as r:
+                d = json.loads(r.read())
+            last_exc = None
+            break
+        except urllib.error.HTTPError as e:
+            try:
+                body = e.read().decode("utf-8", "replace")[:300]
+            except Exception:
+                body = ""
+            raise ReloginError(f"OAuth token 交换失败 HTTP {e.code}: {body}")
+        except Exception as e:
+            last_exc = e
+            if _attempt < 2:
+                time.sleep(2)
+    if last_exc is not None:
+        raise ReloginError(f"OAuth token 交换失败: {last_exc}")
     if not isinstance(d, dict) or not d.get("refresh_token") or not d.get("id_token"):
         raise ReloginError("OAuth token 响应缺少 refresh_token/id_token")
     return d

@@ -310,6 +310,36 @@ assert mk16.filled == {}, mk16.filled  # returned immediately, no fill attempts
 import inspect as _inspect
 assert "RegExp(p, 'i')" in _inspect.getsource(mod._click_continue)
 
+# ---- 18. token exchange retries transport failures, not HTTP errors -----
+_calls18 = []
+
+
+class _TokResp:
+    def read(self):
+        return json.dumps({"refresh_token": "r", "id_token": "i"}).encode()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+def _flaky_open(req, timeout=30):
+    _calls18.append(1)
+    if len(_calls18) < 3:
+        raise mod.urllib.error.URLError("Connection reset by peer")
+    return _TokResp()
+
+
+_orig_open18 = mod.urllib.request.urlopen
+mod.urllib.request.urlopen = _flaky_open
+try:
+    _tok = mod.exchange_code("code18", "verifier18")
+    assert _tok["refresh_token"] == "r" and len(_calls18) == 3, _calls18
+finally:
+    mod.urllib.request.urlopen = _orig_open18
+
 # ---- 13. region-unsupported error page fails fast with a clear message ---
 REGION_STAGE = {"url": "https://auth.openai.com/oauth/authorize?client_id=x",
                 "path": "/oauth/authorize", "title": "Error",
