@@ -959,9 +959,13 @@ def _click_account(mk, pid, tid, email):
 
 
 def _select_workspace_and_continue(mk, pid, tid, expected_ws, plan_type):
-    expr = """JSON.stringify([...document.querySelectorAll('input[type=radio]')].map(r=>({
-      id:r.id, value:r.value, checked:r.checked,
-      label:((r.closest('label')?.innerText||document.querySelector(`label[for="${r.id}"]`)?.innerText||'')).replace(/\\s+/g,' ').trim().slice(0,120)
+    # Two picker shapes exist: radio inputs (older consent page) and
+    # full-button rows named workspace_id whose value is the workspace id
+    # (auth.openai.com/workspace). Treat both as options with value+label;
+    # clicking a button row submits the selection directly.
+    expr = """JSON.stringify([...document.querySelectorAll('input[type=radio], button[name="workspace_id"]')].map(r=>({
+      id:r.id, value:r.value, checked:!!r.checked,
+      label:((r.closest('label')?.innerText||r.innerText||document.querySelector(`label[for="${r.id}"]`)?.innerText||r.getAttribute('aria-label')||'')).replace(/\\s+/g,' ').trim().slice(0,160)
     })))"""
     raw = mk.js(pid, tid, expr)
     try:
@@ -989,10 +993,10 @@ def _select_workspace_and_continue(mk, pid, tid, expected_ws, plan_type):
         else:
             chosen = (personal_opts or radios)[0]
     val = chosen.get("value") or ""
-    pick_expr = ("(()=>{const rs=[...document.querySelectorAll('input[type=radio]')];"
+    pick_expr = ("(()=>{const rs=[...document.querySelectorAll('input[type=radio], button[name=\"workspace_id\"]')];"
                  f"let r=rs.find(x=>x.value==={json.dumps(val)});"
                  "if(!r)return 'none';r.click();"
-                 "return (r.closest('label')?.innerText||'').replace(/\\s+/g,' ').trim().slice(0,100);})()")
+                 "return ((r.closest('label')?.innerText||r.innerText)||'').replace(/\\s+/g,' ').trim().slice(0,100);})()")
     picked = mk.js(pid, tid, pick_expr)
     time.sleep(0.25)
     clicked = _click_continue(mk, pid, tid, "continue|继续|allow|授权|authorize")
@@ -1161,7 +1165,7 @@ def drive_browser_login(mk, pid, url, email, expected_ws, plan_type, timeout=90,
         if "log-in" in u or "log-in-or-create-account" in u or "type=\"password\"" in text:
             raise ReloginError(f"Moltskin 配置 {email} 的 ChatGPT 登录已失效（已尝试用已存凭据自动登录仍停在登录页），"
                                "请在该配置的浏览器窗口中手动登录一次后重新运行同一命令")
-        if "/consent" in u or "select a workspace" in low or "选择工作区" in text:
+        if "/consent" in u or "/workspace" in u or "select a workspace" in low or "选择工作区" in text or "选择一个工作空间" in text or "选择工作空间" in text:
             if not _act_throttled():
                 res = _select_workspace_and_continue(mk, pid, tid, expected_ws, plan_type)
                 if res is not None:

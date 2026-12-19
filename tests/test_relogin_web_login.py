@@ -43,7 +43,7 @@ class FakeMK:
 
     def __init__(self, password="stored-pw", totp_code="654321",
                  chrome_first=False, pages=None, page_urls=None,
-                 accounts_preset=None):
+                 accounts_preset=None, ws_options=None):
         self.stage = 0
         self.filled = {}
         self.clicks = 0
@@ -57,6 +57,8 @@ class FakeMK:
         self.page_urls = page_urls or {}
         self.navigate_calls = 0
         self.accounts_preset = accounts_preset
+        self.ws_options = ws_options
+        self.picked_values = []
 
     # -- surface used by ensure_chatgpt_web_login ---------------------------
     def get_stored_password(self, pid):
@@ -84,6 +86,12 @@ class FakeMK:
             return "2"
         if "accounts/check" in expr:
             return json.dumps(self.accounts_preset or [])
+        if "rs.find" in expr:
+            m = re.search(r'x\.value===("(?:[^"\\]|\\.)*")', expr)
+            self.picked_values.append(json.loads(m.group(1)) if m else "")
+            return "Team Workspace"
+        if "workspace_id" in expr and "input[type=radio]" in expr:
+            return json.dumps(self.ws_options or [])
         if "title:document.title" in expr and "code_val" not in expr:
             # _page_state probe: report this tab's real document URL.
             return json.dumps({"url": self.page_urls.get(tid, "https://chatgpt.com/"),
@@ -241,5 +249,21 @@ mk9 = FakeMK(accounts_preset=[
     {"id": "free1", "plan": "free", "deactivated": False},
     {"id": "team1", "plan": "self_serve_business_prolite", "deactivated": False}])
 assert mod.discover_preferred_workspace(mk9, "pf1", "t1") == "team1"
+
+# ---- 10. button-style workspace picker (auth.openai.com/workspace) -------
+mk10 = FakeMK(ws_options=[
+    {"id": "", "value": "team-ws-id", "checked": False, "label": "Team Workspace"},
+    {"id": "", "value": "personal-ws-id", "checked": False,
+     "label": "VM 个人账户 Vincent Martinez"}])
+res10 = mod._select_workspace_and_continue(mk10, "pf1", "t1", "team-ws-id", "")
+assert res10 and res10["value"] == "team-ws-id", res10
+assert mk10.picked_values == ["team-ws-id"], mk10.picked_values
+
+mk10b = FakeMK(ws_options=[
+    {"id": "", "value": "team-ws-id", "checked": False, "label": "Team Workspace"},
+    {"id": "", "value": "personal-ws-id", "checked": False,
+     "label": "VM 个人账户 Vincent Martinez"}])
+res10b = mod._select_workspace_and_continue(mk10b, "pf1", "t1", "", "")
+assert res10b and res10b["value"] == "team-ws-id", res10b  # label heuristic
 
 print("ALL RELOGIN WEB LOGIN TESTS PASSED")
