@@ -357,8 +357,10 @@ def exchange_code(code, verifier):
                  "Accept": "application/json",
                  "User-Agent": "codex_cli_rs"})
     # Transport-level failures (connection reset/timeout through a flaky
-    # proxy node) are retried briefly; an HTTP error means the code was
-    # rejected and retrying cannot help.
+    # proxy node) are retried briefly. A region-rejection HTTP 403 happens
+    # before the grant is redeemed, and pooled proxy exits rotate between
+    # connections, so re-sending the same code (same verifier) can land on
+    # a clean exit IP; other HTTP errors mean the code was rejected.
     d = None
     last_exc = None
     for _attempt in range(3):
@@ -372,6 +374,9 @@ def exchange_code(code, verifier):
                 body = e.read().decode("utf-8", "replace")[:300]
             except Exception:
                 body = ""
+            if (e.code == 403 and "unsupported_country" in body and _attempt < 2):
+                time.sleep(3)
+                continue
             raise ReloginError(f"OAuth token 交换失败 HTTP {e.code}: {body}")
         except Exception as e:
             last_exc = e

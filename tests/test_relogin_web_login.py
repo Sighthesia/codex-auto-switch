@@ -340,6 +340,33 @@ try:
 finally:
     mod.urllib.request.urlopen = _orig_open18
 
+# region-rejected token exchange retries the same code on a fresh connection
+_calls18b = []
+
+
+class _RegionErr(mod.urllib.error.HTTPError):
+    def __init__(self):
+        super().__init__("https://auth.openai.com/oauth/token", 403,
+                         "Forbidden", hdrs=None, fp=None)
+
+    def read(self):
+        return b'{"error":{"code":"unsupported_country_region_territory"}}'
+
+
+def _region_then_ok(req, timeout=30):
+    _calls18b.append(1)
+    if len(_calls18b) < 3:
+        raise _RegionErr()
+    return _TokResp()
+
+
+mod.urllib.request.urlopen = _region_then_ok
+try:
+    _tok2 = mod.exchange_code("code18b", "verifier18b")
+    assert _tok2["refresh_token"] == "r" and len(_calls18b) == 3, _calls18b
+finally:
+    mod.urllib.request.urlopen = _orig_open18
+
 # ---- 13. region-unsupported error page fails fast with a clear message ---
 REGION_STAGE = {"url": "https://auth.openai.com/oauth/authorize?client_id=x",
                 "path": "/oauth/authorize", "title": "Error",
