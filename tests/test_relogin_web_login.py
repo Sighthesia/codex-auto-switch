@@ -307,4 +307,35 @@ try:
 except mod.ReloginError as e:
     assert "地区不支持" in str(e), e
 
+# ---- 14. workspace picker during web login selects Team automatically ---
+PICKER_STAGE = {"url": "https://auth.openai.com/workspace?auth_page=x",
+                "path": "/workspace", "title": "Choose a workspace",
+                "text": "Choose a workspace Team Workspace Personal account",
+                "login_btn": False, "email": False, "password": False,
+                "code_input": False, "code_val": "", "tel_val": "",
+                "logged_in": False}
+mk14 = FakeMK(password="stored-pw", totp_code="654321",
+              stages=[PICKER_STAGE] + list(FakeMK.STAGES),
+              ws_options=[
+                  {"id": "", "value": "team-ws-id", "checked": False,
+                   "label": "Team Workspace"},
+                  {"id": "", "value": "personal-ws-id", "checked": False,
+                   "label": "VM Personal account Vincent Martinez"}])
+tid14 = mod.ensure_chatgpt_web_login(mk14, "pf1", "user@example.com", manual_timeout=60)
+assert tid14 == "t1"
+assert mk14.picked_values == ["team-ws-id"], mk14.picked_values
+
+# ---- 15. new-workspace onboarding: Get started is auto-clicked ----------
+ONBOARD_STAGE = {"url": "https://chatgpt.com/onboarding", "path": "/onboarding",
+                 "title": "Welcome", "text": "You've been added to a new workspace "
+                 "Team Workspace Get started",
+                 "login_btn": False, "email": False, "password": False,
+                 "code_input": False, "code_val": "", "tel_val": "",
+                 "logged_in": False}
+mk15 = FakeMK(password="stored-pw", totp_code="654321",
+              stages=[ONBOARD_STAGE] + list(FakeMK.STAGES))
+tid15 = mod.ensure_chatgpt_web_login(mk15, "pf1", "user@example.com", manual_timeout=60)
+assert tid15 == "t1"
+assert [v for k, v in mk15.filled.items() if "type=email" in k] == ["user@example.com"]
+
 print("ALL RELOGIN WEB LOGIN TESTS PASSED")

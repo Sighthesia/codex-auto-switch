@@ -999,7 +999,7 @@ def _select_workspace_and_continue(mk, pid, tid, expected_ws, plan_type):
                  "return ((r.closest('label')?.innerText||r.innerText)||'').replace(/\\s+/g,' ').trim().slice(0,100);})()")
     picked = mk.js(pid, tid, pick_expr)
     time.sleep(0.25)
-    clicked = _click_continue(mk, pid, tid, "continue|继续|allow|授权|authorize")
+    clicked = _click_continue(mk, pid, tid, "continue|继续|allow|授权|authorize|get started|开始使用")
     return {"value": val, "label": chosen.get("label") or "", "picked": picked, "clicked": clicked}
 
 
@@ -1184,14 +1184,14 @@ def drive_browser_login(mk, pid, url, email, expected_ws, plan_type, timeout=90,
                     _mark_action()
                 else:
                     # Maybe a plain consent page with an Allow/Continue button.
-                    clicked = _click_continue(mk, pid, tid, "continue|继续|allow|授权|authorize")
+                    clicked = _click_continue(mk, pid, tid, "continue|继续|allow|授权|authorize|get started|开始使用")
                     if clicked != "none":
                         _mark_action()
             time.sleep(0.8)
             continue
         # Generic consent/authorize page
         if "sign-in-with-chatgpt" in u or "authorize" in low or "授权" in text:
-            clicked = _click_continue(mk, pid, tid, "continue|继续|allow|授权|authorize")
+            clicked = _click_continue(mk, pid, tid, "continue|继续|allow|授权|authorize|get started|开始使用")
             if clicked != "none":
                 time.sleep(0.8)
                 continue
@@ -1458,7 +1458,7 @@ def _autofill_email_otp(mk, pid, tid, email_profile_id):
 
 
 def login_chatgpt_web(mk, pid, email, password, totp_secret, manual_timeout=600, email_profile_id=None,
-                      totp_code_fn=None):
+                      totp_code_fn=None, expected_workspace=""):
     """Drive chatgpt.com email -> password -> TOTP login. Phone number,
     phone-SMS code, CAPTCHA and email-code steps wait for the user in the
     visible Moltskin window and resume automatically afterwards. Raises
@@ -1675,6 +1675,14 @@ def login_chatgpt_web(mk, pid, email, password, totp_secret, manual_timeout=600,
             need_manual = True
             reason = "2FA 验证码（未配置可用的 TOTP 自动填充）"
             mkey = "mfa:" + path
+        elif "introduce yourself" in low:
+            # New-workspace profile form (name/handle/role): the user's own
+            # identity choices, so wait in the visible window instead of
+            # inventing values; completion lands on the logged-in home.
+            # (The preceding Get-started step is auto-clicked above.)
+            need_manual = True
+            reason = "新工作区资料完善（Introduce yourself）"
+            mkey = "onboarding:" + path
         if need_manual:
             if manual_key != mkey or manual_deadline is None:
                 manual_key = mkey
@@ -1743,6 +1751,40 @@ def login_chatgpt_web(mk, pid, email, password, totp_secret, manual_timeout=600,
                 _rc = "none"
             if _rc != "none":
                 log(f"  检测到登录错误页，自动点击重试: {_rc!r}")
+                deadline = max(deadline, time.time() + 120)
+                last_action = time.time()
+                last_url = url
+                time.sleep(1.5)
+                continue
+        # Workspace picker during the web-login finalizer (multi-workspace
+        # accounts): select via the shared picker logic (expected id first,
+        # Team label preferred otherwise) instead of stalling on it.
+        if ("/workspace" in url or "choose a workspace" in low
+                or "选择一个工作空间" in text or "选择工作空间" in text):
+            if time.time() - last_action >= 2.0 or url != last_url:
+                try:
+                    _sel = _select_workspace_and_continue(
+                        mk, pid, tid, expected_workspace, "")
+                except Exception:
+                    _sel = None
+                if _sel:
+                    log(f"  已选择工作区: {_sel.get('label') or _sel.get('value')}")
+                    deadline = max(deadline, time.time() + 120)
+                    last_action = time.time()
+                    last_url = url
+                    time.sleep(1.5)
+                    continue
+        # New-workspace onboarding ("You've been added to a new workspace"):
+        # click Get started; the Introduce-yourself form that follows is a
+        # manual step (classified below) because it asks for the user's
+        # own name/handle/role.
+        if "/onboarding" in url and (time.time() - last_action >= 2.0 or url != last_url):
+            try:
+                _gs = _click_continue(mk, pid, tid, "^Get started$|^开始使用$|^进入$")
+            except Exception:
+                _gs = "none"
+            if _gs != "none":
+                log(f"  已进入新工作区，自动点击 {_gs!r}")
                 deadline = max(deadline, time.time() + 120)
                 last_action = time.time()
                 last_url = url
@@ -1882,7 +1924,8 @@ def _profile_totp_provider(mk, pid):
     return _provider
 
 
-def ensure_chatgpt_web_login(mk, pid, email, manual_timeout=600, email_profile_id=None):
+def ensure_chatgpt_web_login(mk, pid, email, manual_timeout=600, email_profile_id=None,
+                             expected_workspace=""):
     """Make sure the Moltskin profile is logged in to ChatGPT *web*.
 
     Re-login's OAuth authorize page assumes an existing ChatGPT session;
@@ -1907,7 +1950,8 @@ def ensure_chatgpt_web_login(mk, pid, email, manual_timeout=600, email_profile_i
     log("  检查 ChatGPT 网页登录状态：会话失效时自动输入已存密码与 2FA 并继续…")
     return login_chatgpt_web(mk, pid, email, password, "", manual_timeout=manual_timeout,
                              email_profile_id=email_profile_id,
-                             totp_code_fn=_profile_totp_provider(mk, pid))
+                             totp_code_fn=_profile_totp_provider(mk, pid),
+                             expected_workspace=expected_workspace)
 
 
 def _pick_preferred_workspace(accounts):
@@ -2795,7 +2839,8 @@ def relogin_one(args, meta):
             except Exception:
                 pass
         ensure_chatgpt_web_login(mk, pid, email, manual_timeout=args.manual_timeout,
-                                 email_profile_id=_epid)
+                                 email_profile_id=_epid,
+                                 expected_workspace=meta.get("chatgpt_account_id") or "")
         tid, _ = drive_browser_login(mk, pid, url, email,
                                      meta.get("chatgpt_account_id") or "",
                                      meta.get("plan_type") or "", timeout=args.login_timeout,
