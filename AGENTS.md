@@ -46,8 +46,14 @@ usage limit, restart the Codex app-server daemon, and resume Herdr panes.
   (`flagged_accounts`, 6h TTL via `FLAGGED_ACCOUNT_TTL_SEC`), annotating and
   auto-disabling it in config (`enabled:false`, `disabled_reason`
   `degraded`/`capacity`, `disabled_at`; shown as e.g. "已停用·降智" in
-  status/TUI/pool), excluding it from candidate selection, switching to the
-  best unflagged account and resuming affected sessions (`handle_flagged`);
+  status/TUI/pool), excluding it from candidate selection, and switching to
+  the best unflagged account and resuming affected sessions (`handle_flagged`)
+  only when the per-reason policy allows: `auto_switch_on_degraded` (default
+  `false` — a plain degraded verdict marks + auto-disables but does not
+  switch; capacity-derived verdicts follow `auto_switch_on_capacity`, default
+  `true`), while usage-limit/quota exhaustion switches per
+  `auto_switch_on_limit` (default `true`, also gating the proactive periodic
+  switch);
   resume gates accept both usage-limit and capacity/flag completion errors
   (`_error_is_resumable`). Manual checks (TUI/CLI) apply the same annotation
   + auto-disable on a degraded verdict. Manual re-enable (`pool enable` / TUI

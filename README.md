@@ -354,7 +354,9 @@ prefix), account email, or provider name.
 | Key | Default | Meaning |
 |---|---|---|
 | `auto_switch` | `true` | Master switch. Off = detect + notify only, never switch. |
+| `auto_switch_on_limit` | `true` | Switch away when the usage limit / quota is exhausted. Off = detect + notify only for limit events. |
 | `auto_switch_on_capacity` | `true` | Switch away when the account is flagged ("Selected model is at capacity"); flagged accounts are skipped for 6 h. |
+| `auto_switch_on_degraded` | `false` | A degrade-check "degraded" verdict only annotates + auto-disables the account by default (no switch); set `true` to also switch away automatically. Capacity-derived degraded verdicts follow `auto_switch_on_capacity`. |
 | `auto_continue` | `true` | Send the resume prompt to restored panes after a switch. |
 | `continue_prompt` | `"continue"` | Prompt text sent after switching. Placeholders: `{account}`, `{previous_account}`, `{pane}`. Empty string disables prompting. |
 | `restart_daemon` | `true` | Restart `codex app-server daemon` after switching. |

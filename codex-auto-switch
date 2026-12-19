@@ -100,7 +100,9 @@ DEFAULT_CONFIG = {
     "exit_when_idle": False,
     "idle_grace_sec": 300,
     "degrade_check_on_switch": True,  # run a degrade check after every successful switch
+    "auto_switch_on_limit": True,  # switch away when the usage limit / quota is exhausted
     "auto_switch_on_capacity": True,  # switch away when the account is flagged (at capacity)
+    "auto_switch_on_degraded": False,  # degraded verdict: mark+disable only; switch only when true
     "degrade_check_level": "full",  # latency | fingerprint | full
     "degrade_check_models": [],  # ticked target models; [] = auto newest flagship + luna control
     "degrade_check_model": None,  # legacy single-model key (migrated into degrade_check_models)
@@ -120,7 +122,8 @@ TRIGGER_COOLDOWN_SEC = DEFAULT_CONFIG["trigger_cooldown_sec"]
 QUOTA_PERIODIC_SEC = DEFAULT_CONFIG["quota_periodic_sec"]
 BOOL_KEYS = ("auto_switch", "auto_continue", "restart_daemon", "exit_when_idle",
              "merge_sessions_on_switch", "degrade_check_on_switch",
-             "auto_switch_on_capacity", "relogin_no_restart_gui")
+             "auto_switch_on_limit", "auto_switch_on_capacity",
+             "auto_switch_on_degraded", "relogin_no_restart_gui")
 DEGRADE_LEVELS = ("latency", "fingerprint", "full")
 INT_RANGES = {
     "min_five_hour_remaining": (0, 100), "min_weekly_remaining": (0, 100),
@@ -575,7 +578,9 @@ _STR = {
         "load_failed": "额度查询失败: {err}",
         "accounts_hint": "账号（↑↓选择 · 空格启用/停用 · p置顶 · Enter手动切换 · ←→调优先级 · z静置 · x删除）",
         "pol_auto_switch": "自动切换", "pol_auto_continue": "自动续跑",
-        "pol_auto_switch_capacity": "被标记时切号",
+        "pol_auto_switch_limit": "限流时切号",
+        "pol_auto_switch_capacity": "capacity标记时切号",
+        "pol_auto_switch_degraded": "降智时切号",
         "pol_restart_daemon": "重启daemon", "pol_notify": "通知",
         "pol_selection": "选择策略", "pol_resume_backend": "续跑后端", "pol_quota_refresh": "额度刷新模式",
         "pol_five_floor": "5h剩门槛",
@@ -753,7 +758,9 @@ _STR = {
         "load_failed": "Quota load failed: {err}",
         "accounts_hint": "Accounts (↑↓ select · Space enable/disable · p pin · Enter switch manually · ←→ priority · z shelve · x delete)",
         "pol_auto_switch": "Auto-switch", "pol_auto_continue": "Auto-continue",
-        "pol_auto_switch_capacity": "Switch when flagged",
+        "pol_auto_switch_limit": "Switch on usage limit",
+        "pol_auto_switch_capacity": "Switch when capacity-flagged",
+        "pol_auto_switch_degraded": "Switch when degraded",
         "pol_restart_daemon": "Restart daemon", "pol_notify": "Notify",
         "pol_selection": "Selection", "pol_resume_backend": "Resume backend", "pol_quota_refresh": "Quota refresh",
         "pol_five_floor": "5h floor",
@@ -3993,6 +4000,13 @@ def handle_exhausted(st, affected, cfg):
                           "当前账号额度已用完，但自动切号已关闭\n请手动切换到其他账号后继续会话",
                           key="last_exhausted_warn", throttle_sec=3600)
         return False
+    if not cfg.get("auto_switch_on_limit", True):
+        log(f"auto_switch_on_limit=false: usage-limit exhausted panes={pane_ids}; not switching (prev={previous_email})")
+        _notify_exhausted(st,
+                          "当前账号已限流（额度用完），但限流自动切号已关闭\n请手动切换到其他账号后继续会话",
+                          key="last_limit_warn", throttle_sec=3600,
+                          title="Codex 账号已限流")
+        return False
     # Guard pre-check: if the anti-flap guard would trip anyway, skip the
     # ~35s candidate scan and the progress notice; park in waiting (the
     # retry succeeds once the oldest switch ages out) and notify once.
@@ -4130,10 +4144,20 @@ def handle_exhausted(st, affected, cfg):
     return False
 
 
+def _flag_switch_policy(cfg, reason):
+    """(config_key, allowed, default) for auto-switching on a flagged account:
+    a degrade verdict defaults to mark-only (no switch), capacity defaults to
+    switch. Unknown/legacy reasons follow the capacity policy."""
+    if _canonical_flag_reason(reason) == "degraded":
+        return "auto_switch_on_degraded", bool(cfg.get("auto_switch_on_degraded", False)), False
+    return "auto_switch_on_capacity", bool(cfg.get("auto_switch_on_capacity", True)), True
+
+
 def handle_flagged(st, affected, cfg, reason="capacity"):
     """Current account is flagged (Selected model is at capacity / degrade
-    check degraded): mark it out of auto-picks for the cooldown and switch to
-    the best unflagged usable account, resuming any affected sessions."""
+    check degraded): mark it out of auto-picks for the cooldown and, when the
+    per-reason policy allows, switch to the best unflagged usable account,
+    resuming any affected sessions."""
     cur_id = current_provider_id()
     prev_name = ""
     for pid, name in official_providers():
@@ -4155,11 +4179,16 @@ def handle_flagged(st, affected, cfg, reason="capacity"):
     # after the first must still notify (the old shared key silently
     # suppressed it for 30 minutes).
     _flag_warn_key = f"last_flagged_warn:{cur_id or '?'}"
-    if not cfg.get("auto_switch_on_capacity", True):
-        log("auto_switch_on_capacity=false: flagged account; not switching")
+    _canon = _canonical_flag_reason(reason)
+    _why = ("降智检测判降智" if _canon == "degraded"
+            else "Selected model is at capacity" if _canon == "capacity"
+            else "账号已被标记")
+    _sw_key, _sw_allowed, _sw_default = _flag_switch_policy(cfg, reason)
+    if not _sw_allowed:
+        log(f"{_sw_key}=false: flagged account; not switching reason={_canon}")
         if _notify_exhausted(st,
                               f"当前账号 {trunc_disp(previous_email or cur_id or '?', 22)} 已被标记"
-                              f"（Selected model is at capacity）\n自动切号已关闭，请手动切换到其他账号",
+                              f"（{_why}）\n自动切号已关闭，请手动切换到其他账号",
                               key=_flag_warn_key, throttle_sec=1800,
                               title="Codex 账号已被标记"):
             save_state(st)
@@ -4186,7 +4215,7 @@ def handle_flagged(st, affected, cfg, reason="capacity"):
         log(f"WARN flagged account {who}: no unflagged usable candidate")
         if _notify_exhausted(st,
                               f"当前账号 {trunc_disp(who, 20)} 已被标记"
-                              f"（Selected model is at capacity）\n暂无其他未标记可用账号，稍后会继续检测",
+                              f"（{_why}）\n暂无其他未标记可用账号，稍后会继续检测",
                               key=_flag_warn_key, throttle_sec=1800,
                               title="Codex 账号已被标记，暂无可用账号"):
             save_state(st)
@@ -7353,7 +7382,9 @@ def run_tui():
             # settings tab: cleanly grouped into two logical subsections
             rows.append({"kind": "section", "key": "sec_settings_core"})
             for key, lkey in (("auto_switch", "pol_auto_switch"), ("auto_continue", "pol_auto_continue"),
+                              ("auto_switch_on_limit", "pol_auto_switch_limit"),
                               ("auto_switch_on_capacity", "pol_auto_switch_capacity"),
+                              ("auto_switch_on_degraded", "pol_auto_switch_degraded"),
                               ("restart_daemon", "pol_restart_daemon"),
                               ("merge_sessions_on_switch", "pol_merge_sessions")):
                 rows.append({"kind": "bool", "key": key, "label": s(lkey, cfg)})
@@ -9700,7 +9731,16 @@ def cycle(st, cfg, from_start=False):
             _maybe_notify_low_pool(st, cfg)
         except Exception:
             pass
-        if q and q.get("ok") and ((q.get("five") or 0) >= 100 or (q.get("seven") or 0) >= 100):
+        if q and q.get("ok") and ((q.get("five") or 0) >= 100 or (q.get("seven") or 0) >= 100) \
+                and not cfg.get("auto_switch_on_limit", True):
+            log("auto_switch_on_limit=false: current account quota exhausted; proactive switch skipped")
+            if _notify_exhausted(st,
+                                  "当前账号已限流（额度用完），但限流自动切号已关闭\n请手动切换到其他账号",
+                                  key="last_limit_warn", throttle_sec=3600,
+                                  title="Codex 账号已限流"):
+                save_state(st)
+        if q and q.get("ok") and ((q.get("five") or 0) >= 100 or (q.get("seven") or 0) >= 100) \
+                and cfg.get("auto_switch_on_limit", True):
             # Proactive switch: the current account is exhausted even
             # though no session interruption was detected this cycle.
             # Switch now (if a candidate exists) so the next turn does

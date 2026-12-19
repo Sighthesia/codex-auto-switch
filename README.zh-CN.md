@@ -278,7 +278,9 @@ Codex 给每个新会话打上创建者账号标签，原生续聊列表只显�
 | 键 | 默认值 | 说明 |
 |---|---|---|
 | `auto_switch` | `true` | 总开关。关 = 只检测 + 通知，永不切换。 |
+| `auto_switch_on_limit` | `true` | 限流（额度耗尽）时自动切走；关 = 限流事件只检测 + 通知，不自动切号。 |
 | `auto_switch_on_capacity` | `true` | 账号被标记（Selected model is at capacity）时自动切走；已标记账号自动停用并标注，6 小时内不参与自动选择。 |
+| `auto_switch_on_degraded` | `false` | 降智检测判降智时默认只标注 + 自动停用，不自动切号；设为 `true` 才同时自动切走。检测中 capacity 类降智判定走 `auto_switch_on_capacity`。 |
 | `auto_continue` | `true` | 切换后向恢复的 pane 发送续跑提示词。 |
 | `continue_prompt` | `"continue"` | 切换后发送的提示词。占位符：`{account}`、`{previous_account}`、`{pane}`。空字符串 = 不发送。 |
 | `restart_daemon` | `true` | 切换后重启 `codex app-server daemon`。 |
