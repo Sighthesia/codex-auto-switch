@@ -103,6 +103,7 @@ DEFAULT_CONFIG = {
     "auto_switch_on_limit": True,  # switch away when the usage limit / quota is exhausted
     "auto_switch_on_capacity": True,  # switch away when the account is flagged (at capacity)
     "auto_switch_on_degraded": False,  # degraded verdict: mark+disable only; switch only when true
+    "pause_on_non_official": True,  # current provider not official (e.g. third-party relay): pause watcher
     "degrade_check_level": "full",  # latency | fingerprint | full
     "degrade_check_models": [],  # ticked target models; [] = auto newest flagship + luna control
     "degrade_check_model": None,  # legacy single-model key (migrated into degrade_check_models)
@@ -123,7 +124,8 @@ QUOTA_PERIODIC_SEC = DEFAULT_CONFIG["quota_periodic_sec"]
 BOOL_KEYS = ("auto_switch", "auto_continue", "restart_daemon", "exit_when_idle",
              "merge_sessions_on_switch", "degrade_check_on_switch",
              "auto_switch_on_limit", "auto_switch_on_capacity",
-             "auto_switch_on_degraded", "relogin_no_restart_gui")
+             "auto_switch_on_degraded", "pause_on_non_official",
+             "relogin_no_restart_gui")
 DEGRADE_LEVELS = ("latency", "fingerprint", "full")
 INT_RANGES = {
     "min_five_hour_remaining": (0, 100), "min_weekly_remaining": (0, 100),
@@ -581,6 +583,7 @@ _STR = {
         "pol_auto_switch_limit": "限流时切号",
         "pol_auto_switch_capacity": "capacity标记时切号",
         "pol_auto_switch_degraded": "降智时切号",
+        "pol_pause_non_official": "非官方当前号时暂停",
         "pol_restart_daemon": "重启daemon", "pol_notify": "通知",
         "pol_selection": "选择策略", "pol_resume_backend": "续跑后端", "pol_quota_refresh": "额度刷新模式",
         "pol_five_floor": "5h剩门槛",
@@ -761,6 +764,7 @@ _STR = {
         "pol_auto_switch_limit": "Switch on usage limit",
         "pol_auto_switch_capacity": "Switch when capacity-flagged",
         "pol_auto_switch_degraded": "Switch when degraded",
+        "pol_pause_non_official": "Pause on non-official current",
         "pol_restart_daemon": "Restart daemon", "pol_notify": "Notify",
         "pol_selection": "Selection", "pol_resume_backend": "Resume backend", "pol_quota_refresh": "Quota refresh",
         "pol_five_floor": "5h floor",
@@ -1132,6 +1136,16 @@ def current_provider_id():
     except Exception as e:
         log(f"WARN current_provider_id db: {e}")
         return None
+
+def _non_official_pause_active(cfg, cur=None):
+    """True when pause_on_non_official is on and the current provider is not
+    an official (ChatGPT) card, e.g. a third-party relay in CC Switch."""
+    if not cfg.get("pause_on_non_official", True):
+        return False
+    cur = cur if cur is not None else current_provider_id()
+    if not cur:
+        return False
+    return cur not in {pid for pid, _ in official_providers()}
 
 QUOTA_LOCK_FILE = STATE_DIR / "quota.lock"
 _QUOTA_RECENT = {}   # provider_id -> (timestamp, quota dict); collapses bursty repeat queries
@@ -7385,6 +7399,7 @@ def run_tui():
                               ("auto_switch_on_limit", "pol_auto_switch_limit"),
                               ("auto_switch_on_capacity", "pol_auto_switch_capacity"),
                               ("auto_switch_on_degraded", "pol_auto_switch_degraded"),
+                              ("pause_on_non_official", "pol_pause_non_official"),
                               ("restart_daemon", "pol_restart_daemon"),
                               ("merge_sessions_on_switch", "pol_merge_sessions")):
                 rows.append({"kind": "bool", "key": key, "label": s(lkey, cfg)})
@@ -9410,6 +9425,29 @@ def cycle(st, cfg, from_start=False):
         save_state(st)
     elif _cur_now:
         st["_last_current_account"] = _cur_now
+    # Non-official current provider (third-party relay): pause detection,
+    # quota queries, marking and switching entirely. External-switch
+    # bookkeeping above already resumed any waiting sessions on this
+    # account. Drain rollout offsets so relay-era completions cannot fire
+    # stale triggers after switching back to an official account.
+    if _non_official_pause_active(cfg, _cur_now):
+        _paths = rollout_paths([p["session"] for p in registered])
+        if _paths:
+            _offsets = st.setdefault("rollout_offsets", {})
+            for _sid, _path in _paths.items():
+                try:
+                    _offsets[_sid] = os.path.getsize(_path)
+                except OSError:
+                    pass
+        if not st.get("_non_official_paused"):
+            st["_non_official_paused"] = True
+            log(f"EVENT non-official current provider {str(_cur_now)[:8]}: "
+                f"watcher paused (pause_on_non_official=true)")
+        save_state(st)
+        return bool(panes)
+    if st.pop("_non_official_paused", None):
+        log("EVENT back on official provider: watcher resumed")
+        save_state(st)
     # Degrade-check signal: a background check (after a switch) found the
     # account degraded / flagged. Mark it and switch away on this cycle.
     _sig = _FLAGGED_SIGNAL.pop("pending", None)

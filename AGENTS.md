@@ -53,7 +53,12 @@ usage limit, restart the Codex app-server daemon, and resume Herdr panes.
   switch; capacity-derived verdicts follow `auto_switch_on_capacity`, default
   `true`), while usage-limit/quota exhaustion switches per
   `auto_switch_on_limit` (default `true`, also gating the proactive periodic
-  switch);
+  switch). When the current provider is not an official card (e.g. a
+  third-party relay switched in CC Switch), `pause_on_non_official`
+  (default `true`) pauses the cycle entirely after external-switch
+  bookkeeping (waiting sessions still resume on the manual switch): no
+  quota queries, marking, detection or switching, and rollout offsets are
+  drained so relay-era completions cannot fire stale triggers later;
   resume gates accept both usage-limit and capacity/flag completion errors
   (`_error_is_resumable`). Manual checks (TUI/CLI) apply the same annotation
   + auto-disable on a degraded verdict. Manual re-enable (`pool enable` / TUI

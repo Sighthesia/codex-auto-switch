@@ -357,6 +357,7 @@ prefix), account email, or provider name.
 | `auto_switch_on_limit` | `true` | Switch away when the usage limit / quota is exhausted. Off = detect + notify only for limit events. |
 | `auto_switch_on_capacity` | `true` | Switch away when the account is flagged ("Selected model is at capacity"); flagged accounts are skipped for 6 h. |
 | `auto_switch_on_degraded` | `false` | A degrade-check "degraded" verdict only annotates + auto-disables the account by default (no switch); set `true` to also switch away automatically. Capacity-derived degraded verdicts follow `auto_switch_on_capacity`. |
+| `pause_on_non_official` | `true` | When the current provider is not an official ChatGPT card (e.g. a third-party relay switched in CC Switch), the watcher pauses entirely: no quota queries, marking, detection or switching (waiting sessions still resume on the manual switch). Set `false` to keep watching a non-official current provider. |
 | `auto_continue` | `true` | Send the resume prompt to restored panes after a switch. |
 | `continue_prompt` | `"continue"` | Prompt text sent after switching. Placeholders: `{account}`, `{previous_account}`, `{pane}`. Empty string disables prompting. |
 | `restart_daemon` | `true` | Restart `codex app-server daemon` after switching. |

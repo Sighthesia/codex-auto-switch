@@ -281,6 +281,7 @@ Codex 给每个新会话打上创建者账号标签，原生续聊列表只显�
 | `auto_switch_on_limit` | `true` | 限流（额度耗尽）时自动切走；关 = 限流事件只检测 + 通知，不自动切号。 |
 | `auto_switch_on_capacity` | `true` | 账号被标记（Selected model is at capacity）时自动切走；已标记账号自动停用并标注，6 小时内不参与自动选择。 |
 | `auto_switch_on_degraded` | `false` | 降智检测判降智时默认只标注 + 自动停用，不自动切号；设为 `true` 才同时自动切走。检测中 capacity 类降智判定走 `auto_switch_on_capacity`。 |
+| `pause_on_non_official` | `true` | 当前 provider 不是官方 ChatGPT 卡（如在 CC Switch 手动切到的第三方中转）时，看门狗整体暂停：不查额度、不标记、不检测、不切号（手动切换时 waiting 会话仍会续跑）。设为 `false` 则继续监控非官方当前号。 |
 | `auto_continue` | `true` | 切换后向恢复的 pane 发送续跑提示词。 |
 | `continue_prompt` | `"continue"` | 切换后发送的提示词。占位符：`{account}`、`{previous_account}`、`{pane}`。空字符串 = 不发送。 |
 | `restart_daemon` | `true` | 切换后重启 `codex app-server daemon`。 |
