@@ -10,6 +10,8 @@ import importlib.util
 import json
 import os
 import re
+import tempfile
+from pathlib import Path
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 loader = importlib.machinery.SourceFileLoader(
@@ -60,6 +62,7 @@ class FakeMK:
         self.accounts_preset = accounts_preset
         self.ws_options = ws_options
         self.picked_values = []
+        self.clicked_selectors = []
 
     # -- surface used by ensure_chatgpt_web_login ---------------------------
     def get_stored_password(self, pid):
@@ -111,11 +114,16 @@ class FakeMK:
             m = re.search(r'const sel=("(?:[^"\\]|\\.)*")', expr)
             self.tagged = json.loads(m.group(1)) if m else ""
             return "ok"
+        if "data-cas-pick" in expr:
+            return "ok"
         if "login_btn" in expr and "code_val" in expr:  # _wait_js_state
             return json.dumps(self.STAGES[self.stage])
         return "none"
 
     def call(self, path, method="GET", body=None, timeout=30, retry=True):
+        if path.endswith("/pages/click"):
+            self.clicked_selectors.append((body or {}).get("selector"))
+            return {}
         if path.endswith("/pages/navigate"):
             self.navigate_calls += 1
             self.chrome_first = False
@@ -366,6 +374,22 @@ try:
     assert _tok2["refresh_token"] == "r" and len(_calls18b) == 3, _calls18b
 finally:
     mod.urllib.request.urlopen = _orig_open18
+
+# ---- 19. choose-account uses CDP click on the tagged row -----------------
+mk19 = FakeMK()
+assert mod._click_account(mk19, "pf1", "t1", "user@example.com") == "ok"
+assert mk19.clicked_selectors == ["[data-cas-pick]"], mk19.clicked_selectors
+
+# ---- 20. quota snapshot invalidation helper ------------------------------
+_qc = Path(tempfile.mkdtemp(prefix="cas-qc-")) / "quota-cache.json"
+_qc.write_text("{}", encoding="utf-8")
+_orig_qc = mod.DEFAULT_QUOTA_CACHE
+mod.DEFAULT_QUOTA_CACHE = _qc
+try:
+    mod._invalidate_quota_cache()
+    assert not _qc.exists()
+finally:
+    mod.DEFAULT_QUOTA_CACHE = _orig_qc
 
 # ---- 13. region-unsupported error page fails fast with a clear message ---
 REGION_STAGE = {"url": "https://auth.openai.com/oauth/authorize?client_id=x",

@@ -363,7 +363,7 @@ def exchange_code(code, verifier):
     # a clean exit IP; other HTTP errors mean the code was rejected.
     d = None
     last_exc = None
-    for _attempt in range(3):
+    for _attempt in range(5):
         try:
             with urllib.request.urlopen(req, timeout=30) as r:
                 d = json.loads(r.read())
@@ -374,13 +374,13 @@ def exchange_code(code, verifier):
                 body = e.read().decode("utf-8", "replace")[:300]
             except Exception:
                 body = ""
-            if (e.code == 403 and "unsupported_country" in body and _attempt < 2):
+            if (e.code == 403 and "unsupported_country" in body and _attempt < 4):
                 time.sleep(3)
                 continue
             raise ReloginError(f"OAuth token 交换失败 HTTP {e.code}: {body}")
         except Exception as e:
             last_exc = e
-            if _attempt < 2:
+            if _attempt < 4:
                 time.sleep(2)
     if last_exc is not None:
         raise ReloginError(f"OAuth token 交换失败: {last_exc}")
@@ -652,7 +652,18 @@ def commit_oauth_login(args, account_id, old_meta, tokens):
             log(f"  当前账号 live auth 已同步；daemon restart rc={r.returncode}")
         except Exception as e:
             log(f"  WARN 同步 live auth 后重启 daemon 失败: {e}")
+    _invalidate_quota_cache()
     return account_meta(updated)
+
+
+def _invalidate_quota_cache():
+    """Drop the main tool's display snapshot after a store commit so the
+    next status/TUI render rescans instead of showing the pre-login row
+    (e.g. 无数据/登录失效) until the reset-anchored TTL expires."""
+    try:
+        Path(DEFAULT_QUOTA_CACHE).unlink(missing_ok=True)
+    except Exception:
+        pass
 
 
 # ---------------- Moltskin API ----------------
@@ -965,14 +976,31 @@ def _page_state(mk, pid, tid):
 def _click_account(mk, pid, tid, email):
     # The account row is an <li> wrapping the real <button> (which also
     # contains the email text); clicking the <li> itself does nothing, so
-    # prefer a descendant button whose text includes the email.
-    expr = ("(()=>{const els=[...document.querySelectorAll('button,[role=button],a,li')];"
-            f"const b=els.find(x=>(x.innerText||'').toLowerCase().includes({json.dumps(email.lower())}));"
-            "if(!b)return 'none';"
-            f"const inner=[...b.querySelectorAll('button,[role=button],a')].find(x=>(x.innerText||'').toLowerCase().includes({json.dumps(email.lower())}));"
-            "const t=inner||b.closest('button,[role=button],a')||b.querySelector('button,[role=button],a')||b;"
-            "t.click();return 'ok';})()")
-    return mk.js(pid, tid, expr)
+    # prefer a descendant button whose text includes the email. The
+    # choose-account button's handler needs real pointer events (a plain
+    # JS .click() returns ok but never navigates), so tag the target and
+    # click it through Moltskin's CDP click endpoint, JS-click fallback.
+    tag_expr = ("(()=>{const els=[...document.querySelectorAll('button,[role=button],a,li')];"
+                f"const b=els.find(x=>(x.innerText||'').toLowerCase().includes({json.dumps(email.lower())}));"
+                "document.querySelectorAll('[data-cas-pick]').forEach(e=>e.removeAttribute('data-cas-pick'));"
+                "if(!b)return 'none';"
+                f"const inner=[...b.querySelectorAll('button,[role=button],a')].find(x=>(x.innerText||'').toLowerCase().includes({json.dumps(email.lower())}));"
+                "const t=inner||b.closest('button,[role=button],a')||b.querySelector('button,[role=button],a')||b;"
+                "t.setAttribute('data-cas-pick','1');return 'ok';})()")
+    try:
+        tagged = mk.js(pid, tid, tag_expr) == "ok"
+    except Exception:
+        tagged = False
+    if tagged:
+        try:
+            mk.call(f"/profiles/{pid}/pages/click", "POST", {
+                "selector": "[data-cas-pick]", "target_id": tid,
+                "button": "left", "click_count": 1,
+                "humanize": True, "speed": 1.0}, timeout=30)
+            return "ok"
+        except Exception:
+            pass
+    return mk.js(pid, tid, tag_expr.replace("t.setAttribute('data-cas-pick','1');", "t.click();"))
 
 
 def _select_workspace_and_continue(mk, pid, tid, expected_ws, plan_type):
@@ -2380,6 +2408,7 @@ def commit_new_account(args, email, tokens):
             log(f"  官方卡片已存在: {cid}")
         for fcid in fixed_cards:
             log(f"  已修正卡片 {fcid} 的 providerType=codex_oauth")
+    _invalidate_quota_cache()
     return new_id, ws, plan
 
 
