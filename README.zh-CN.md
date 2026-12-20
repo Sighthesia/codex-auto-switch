@@ -191,6 +191,7 @@ codex-auto-switch check             # 降智检测全量五层（串行，手动
 codex-auto-switch-degrade --plan --level full --json   # 直接调用检测脚本（机读输出）
 codex-auto-switch-degrade full gpt-6.2-sol gpt-6.3-astra  # 显式指定模型，不按配置方案
 codex-auto-switch check audio [模型...]       # 只测音频输入层（astra ≥ 6.3，主判据）
+codex-auto-switch check full --slot slot-01   # 直接检测指定槽位（不切换当前账号）
 codex-auto-switch check audio+latency         # 自定义层组合（音频层始终最先执行）
 codex-auto-switch check --layers audio,capability  # 等价写法，逗号分隔
 codex-auto-switch check latency [模型...]     # 只测连接层（延迟/过载）

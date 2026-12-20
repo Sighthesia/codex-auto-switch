@@ -172,3 +172,11 @@ codex-auto-switch-degrade --plan --layers audio,fingerprint --json
       全失败为 error、单持久化为自身结论）。`tests/test_degrade_layers.py` 覆盖
       schema/TUI 行、配置迁移、`input_audio` 请求体、层组合与早停/跳过、CLI 校验；
       py_compile 与全量 tests 通过。
+- [x] AC-17 不切换直接检测指定账号（slot 后端）：`codex-auto-switch check <层> --slot <slot-id>`
+      读取目标槽位自己的 `auth.json` 与代理策略发起探针，不调用 `slot_activate`，
+      不改当前活跃槽位、宿主 auth/socket 链接；判降智时只标注并停用被检测槽位。
+      TUI 中按 `d` 或操作区目标选择其他账号时同样直接检测不切换（非 slot 后端保留
+      原切换检测流程）。`tools/degrade-check.py` 的层参数识别不受选项顺序影响
+      （`--slot slot-01 audio` 与 `audio --slot slot-01` 等价）。单测
+      `tests/test_degrade_no_switch.py` 覆盖 CLI/TUI worker 不切换、目标槽位标记与
+      层参数解析；全量 tests 通过。

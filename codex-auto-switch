@@ -8112,7 +8112,18 @@ def cmd_check(args):
     cfg = load_config()
     checked_pid = current_provider_id()
     _slot_args = []
-    if _is_slot_backend(cfg) and "--slot" not in args and checked_pid:
+    _target_slot = None
+    for _i, _a in enumerate(args):
+        if _a == "--slot" and _i + 1 < len(args):
+            _target_slot = str(args[_i + 1])
+            break
+        if isinstance(_a, str) and _a.startswith("--slot="):
+            _target_slot = _a.split("=", 1)[1]
+            break
+    if _is_slot_backend(cfg) and _target_slot:
+        # Check another slot directly: reads that slot's auth/proxy, never switches.
+        checked_pid = _target_slot
+    elif _is_slot_backend(cfg) and checked_pid:
         _slot_args = ["--slot", checked_pid]
     source_pi = any(a == "--source=pi" or (a == "--source" and i + 1 < len(args)
                                            and args[i + 1] == "pi")
@@ -8860,19 +8871,17 @@ def _degrade_check_worker(holder, target_pid=None, target_email=None):
         if skip:
             holder["result"] = ("skip", s("degrade_skipped", cfg_gate).format(reason=skip))
             return
-        if target_pid and target_pid != current_provider_id():
+        _slot_backend = _is_slot_backend(cfg_gate)
+        if target_pid and target_pid != current_provider_id() and not _slot_backend:
             holder["stage"] = f"切换至 {target_email or target_pid}…"
-            if _is_slot_backend(cfg_gate):
-                _ok_t, _det_t = slot_activate(str(target_pid), cfg_gate, None, migrate_sessions=[])
-                if not _ok_t:
-                    raise _CheckUnavailable(f"切换到目标槽位失败 ({_det_t})")
-            else:
-                r = run(["cc-switch", "-a", "codex", "provider", "switch", str(target_pid)], timeout=120)
-                if r.returncode != 0:
-                    raise _CheckUnavailable(
-                        f"切换到目标账号失败 ({_switch_error_detail(r, cfg_gate)})")
+            r = run(["cc-switch", "-a", "codex", "provider", "switch", str(target_pid)], timeout=120)
+            if r.returncode != 0:
+                raise _CheckUnavailable(
+                    f"切换到目标账号失败 ({_switch_error_detail(r, cfg_gate)})")
             holder["switched_to"] = target_pid
             _record_switch_event(target_pid)
+        elif _slot_backend and target_pid and target_pid != current_provider_id():
+            holder["stage"] = f"直接检测 {target_email or target_pid}（不切换）…"
         script = _degrade_script_path()
         if script is None:
             raise _CheckUnavailable("未找到降智检测脚本 codex-auto-switch-degrade")
@@ -11440,6 +11449,12 @@ def run_tui():
                     _dq = _row_d["q"]
                     if _dq["id"] == current_provider_id() or _dq.get("current"):
                         start_degrade_check()
+                    elif _is_slot_backend(load_config()):
+                        # Slot backend: probe the target slot's own auth/proxy
+                        # directly, without switching the active account.
+                        start_degrade_check(
+                            target_pid=_dq["id"],
+                            target_email=_dq.get("email") or account_email(_dq["id"], _dq.get("name", "")))
                     else:
                         pending_check = (_dq["id"], _dq.get("email") or account_email(_dq["id"], _dq.get("name", "")))
                 else:
@@ -11710,6 +11725,10 @@ def run_tui():
                     _dtgt = action_targets.get("degrade_check")
                     if not _dtgt or _dtgt == current_provider_id():
                         start_degrade_check()
+                    elif _is_slot_backend(cfg):
+                        _opts = _degrade_target_options(cfg)
+                        _dem = next((lbl for v, lbl in _opts if v == _dtgt), str(_dtgt))
+                        start_degrade_check(target_pid=_dtgt, target_email=_dem)
                     else:
                         _opts = _degrade_target_options(cfg)
                         _dem = next((lbl for v, lbl in _opts if v == _dtgt), str(_dtgt))

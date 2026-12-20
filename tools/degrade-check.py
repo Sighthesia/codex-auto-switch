@@ -1441,11 +1441,38 @@ def _is_layer_expr(token):
     return bool(re.search(r"[+,]", token)) and _canonical_layers(token) is not None
 
 
+_VALUE_OPTIONS = frozenset({
+    "--level", "--layers", "--trigger", "--config", "--source", "--slot",
+    "--auth-file", "--runs", "--count", "--out",
+})
+
+
+def _extract_kind(argv):
+    """Pull the first bare layer expression out of argv (order-independent).
+
+    Allows both `audio --slot slot-01` and `--slot slot-01 audio` without
+    treating the layer token as a positional model name.
+    """
+    rest = list(argv)
+    skip = False
+    for i, tok in enumerate(rest):
+        if skip:
+            skip = False
+            continue
+        if tok in _VALUE_OPTIONS:
+            skip = True
+            continue
+        if not isinstance(tok, str) or tok.startswith("-"):
+            continue
+        if _is_layer_expr(tok):
+            return tok, rest[:i] + rest[i + 1:]
+        return "full", rest
+    return "full", rest
+
+
 def main(argv=None):
     kinds = ("latency", "audio", "fingerprint", "capability", "persistent", "full")
-    kind, rest = "full", list(sys.argv[1:] if argv is None else argv)
-    if rest and _is_layer_expr(rest[0]):
-        kind, rest = rest[0], rest[1:]
+    kind, rest = _extract_kind(sys.argv[1:] if argv is None else argv)
     ap = argparse.ArgumentParser(
         prog="codex-auto-switch-degrade",
         description="Codex 降智检测（音频输入优先；可选延迟/指纹/能力/持久化模式层，串行探针，令牌只读不打印）")

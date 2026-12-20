@@ -250,6 +250,7 @@ codex-auto-switch check             # degrade check, all five layers (serial, ma
 codex-auto-switch-degrade --plan --level full --json   # detector directly (machine-readable)
 codex-auto-switch-degrade full gpt-6.2-sol gpt-6.3-astra  # explicit models instead of the plan
 codex-auto-switch check audio [model...]      # audio-input layer only (Astra >= 6.3, primary)
+codex-auto-switch check full --slot slot-01   # check another slot directly (no account switch)
 codex-auto-switch check audio+latency         # custom layer combo (audio always runs first)
 codex-auto-switch check --layers audio,capability  # same, explicit comma list
 codex-auto-switch check latency [model...]    # connectivity layer only
