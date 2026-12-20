@@ -1474,6 +1474,48 @@ def slot_init(slot_id, email="", account_id="", label="", hostname="", tz="UTC",
         _save_slots_index(idx)
     return meta
 
+def _slot_allocate_for_email(email):
+    """Return the slot bound to email, creating the next free slot if needed.
+
+    Reuses an existing slot already bound to the email so pending-add
+    retries never mint a second slot for the same account; otherwise picks
+    the lowest free slot-NN and inits it. slot_init re-checks under the
+    slots lock, so a lost allocation race simply retries with the next id.
+    Must not wrap slot_init in _slot_lock (flock is not reentrant).
+    """
+    email = (email or "").strip()
+    if not email:
+        raise ValueError("email required")
+    for _attempt in range(16):
+        for sid in _slot_ids():
+            meta = _load_slot_meta(sid) or {}
+            if str(meta.get("account_email") or "").strip().lower() == email.lower():
+                return sid
+        used = set(_slot_ids()) | set(_load_slots_index()["slots"])
+        n = 1
+        while f"slot-{n:02d}" in used:
+            n += 1
+        sid = f"slot-{n:02d}"
+        try:
+            slot_init(sid, email=email)
+            return sid
+        except ValueError as e:
+            if "already" in str(e):
+                continue
+            raise
+    raise ValueError(f"could not allocate a slot for {email}")
+
+def _slot_add_via_relogin(slot_id, credential, cfg=None):
+    """Run relogin --slot <id> --add with the credential on stdin."""
+    script = _relogin_script_path()
+    if script is None:
+        raise ValueError("relogin script not found")
+    cfg = cfg if cfg is not None else load_config()
+    extra = _script_config_args(_script_schema(script), cfg)
+    argv = [sys.executable, str(script), "--slot", str(slot_id), "--add", "-"] + list(extra or [])
+    r = subprocess.run(argv, input=str(credential).strip() + "\n", text=True)
+    return r.returncode
+
 def _slot_update_meta(slot_id, patch):
     with _slot_lock():
         meta = _load_slot_meta(slot_id)
@@ -2517,10 +2559,10 @@ def _slot_summary(slot_id, cfg=None):
             "active": _slot_active() == slot_id, "quota": q}
 
 def cmd_slot(args):
-    """CLI: slot init/list/inspect/verify/start/stop/activate/update."""
+    """CLI: slot init/add/list/inspect/verify/start/stop/activate/update."""
     cfg = load_config()
     if not args:
-        print("用法: codex-auto-switch slot init|list|inspect|verify|start|stop|activate|update ...", file=sys.stderr)
+        print("用法: codex-auto-switch slot init|add|list|inspect|verify|start|stop|activate|update ...", file=sys.stderr)
         return 2
     cmd = args[0]
     rest = args[1:]
@@ -2544,6 +2586,35 @@ def cmd_slot(args):
                 skip_next = True
             continue
         pos.append(a)
+    if cmd == "add":
+        # 一键新增账号入隔离池：分配/复用槽位 -> relogin --slot --add（浏览器 OAuth）
+        cred = pos[0] if pos else ""
+        if cred in ("", "-"):
+            cred = sys.stdin.readline()
+        cred = str(cred or "").strip()
+        parts = re.split(r"-{3,}", cred, maxsplit=2)
+        if len(parts) != 3 or "@" not in parts[0] or not parts[1].strip() or not parts[2].strip():
+            print("用法: slot add <email---password---2FA>（或 '-' 从 stdin 读）", file=sys.stderr)
+            return 2
+        email = parts[0].strip()
+        try:
+            sid = _slot_allocate_for_email(email)
+        except Exception as e:
+            print(f"slot add 分配槽位失败: {e}", file=sys.stderr)
+            return 1
+        print(f"slot add -> {sid} ({email})")
+        try:
+            rc = _slot_add_via_relogin(sid, cred, cfg)
+        except Exception as e:
+            print(f"slot add 登录失败: {e}", file=sys.stderr)
+            return 1
+        if rc != 0:
+            print(f"slot add 未完成（rc={rc}）；槽位 {sid} 已建，可稍后用 "
+                  f"relogin --slot {sid} --add 重试同一账号", file=sys.stderr)
+            return rc
+        print(json.dumps(_load_slot_meta(sid) or {}, indent=1, ensure_ascii=False))
+        print(f"完成。账号已入隔离池槽位 {sid}。")
+        return 0
     if cmd == "init":
         if not pos:
             print("用法: slot init <slot-id> [--email X] [--account-id Y] [--from-host-auth|--auth-file PATH]", file=sys.stderr)
@@ -8569,6 +8640,17 @@ def _short_stage(detail):
 def _add_account_worker(holder, script, credential, extra_args=None):
     try:
         argv = [sys.executable, str(script), "--add", "-"] + list(extra_args or [])
+        if _is_slot_backend():
+            # Slot mode: land the new account in the isolated pool, not in
+            # the CC Switch OAuth store. Allocate/reuse the slot first
+            # (pending-add retries reuse the slot bound to the email).
+            _em = re.split(r"-{3,}", str(credential or "").strip(),
+                           maxsplit=1)[0].strip()
+            _sid = _slot_allocate_for_email(_em)
+            argv = [sys.executable, str(script), "--slot", _sid,
+                    "--add", "-"] + list(extra_args or [])
+            holder.setdefault("lines", []).append(
+                f"slot add -> {_sid} ({_em})")
         rc = _run_streaming(holder, argv, input_text=str(credential).strip() + "\n")
         out = holder.get("lines") or []
         if rc == 0:

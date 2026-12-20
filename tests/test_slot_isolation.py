@@ -536,4 +536,16 @@ finally:
     for k, v in _orig.items():
         setattr(cas, k, v)
 
+# ---- one-click add: slot allocation reuses the email-bound slot, else next free ----
+assert cas._slot_allocate_for_email("A@Example.Test") == "slot-01"
+_new_sid = cas._slot_allocate_for_email("new@example.test")
+assert _new_sid == "slot-05", _new_sid  # slot-05 init above failed by design (dup port)
+assert (cas._load_slot_meta(_new_sid) or {}).get("account_email") == "new@example.test"
+assert cas._slot_allocate_for_email("new@example.test") == _new_sid
+try:
+    cas._slot_allocate_for_email("  ")
+    raise AssertionError("empty email allocated a slot")
+except ValueError:
+    pass
+
 print("slot isolation tests OK")

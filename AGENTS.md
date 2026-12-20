@@ -138,7 +138,12 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   writes. This path never reads/writes CC Switch DB or
   `codex_oauth_auth.json`. `relogin-moltskin.py --slot` writes the same
   `auth.json`/`slot.json` and maintains MoltSkin's `proxies`/`profiles` for
-  gateway slots without touching CC Switch/GUI.
+  gateway slots without touching CC Switch/GUI. Adding a brand-new account
+  is one command (`slot add email---password---2FA`, credential also via
+  stdin `-`): `_slot_allocate_for_email` reuses the slot already bound to
+  that email or inits the lowest free `slot-NN`, then runs
+  `relogin --slot <id> --add` into it; the TUI Account-ops add dispatches
+  the same way in slot mode (never into the CC Switch OAuth store).
 - `account_backend: "slot"` dispatches `official_providers`,
   `current_provider_id`, `cc_quota`/`_live_quota_raw`, `account_email`/
   `account_profile`, `account_cfg_for` (slot.json `enabled`/disabled marks),
