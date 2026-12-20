@@ -355,6 +355,16 @@ except deg._CheckUnavailable:
     pass
 auth_path, proxy, email = deg.resolve_slot_target("slot-03", {"slot_shared_proxy_url": "http://127.0.0.1:8889"})
 assert proxy == "http://127.0.0.1:8889"
+# deg._load_config must carry the slot proxy keys the resolver needs
+_deg_cfg_file = _tmp / "deg-cfg.json"
+_deg_cfg_file.write_text(json.dumps({
+    "slot_shared_proxy_url": "http://127.0.0.1:10808",
+    "slot_gateway_health_timeout_sec": 3,
+    "degrade_check_min_interval_sec": 0}))
+_deg_cfg = deg._load_config(_deg_cfg_file)
+assert _deg_cfg.get("slot_shared_proxy_url") == "http://127.0.0.1:10808", _deg_cfg
+assert _deg_cfg.get("slot_gateway_health_timeout_sec") == 3, _deg_cfg
+assert _deg_cfg.get("degrade_check_min_interval_sec") == 0, _deg_cfg
 # auth_file override works without touching host ~/.codex
 af = _tmp / "auth-override.json"
 af.write_text(json.dumps({"tokens": {"access_token": "tok", "account_id": "acc"}}))

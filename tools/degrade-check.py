@@ -71,6 +71,11 @@ DEGRADE_DEFAULTS = {
     "degrade_check_proxy": None,
     "degrade_check_min_interval_sec": 900,
     "degrade_check_request_interval_sec": 2,
+    # Slot-mode proxy policy: resolve_slot_target fail-closes on
+    # proxy_mode=shared without slot_shared_proxy_url, so the helper must
+    # carry the same key the main tool does.
+    "slot_shared_proxy_url": None,
+    "slot_gateway_health_timeout_sec": 2,
 }
 DEGRADE_LEVELS = ("latency", "fingerprint", "full")
 DEGRADE_LOCK_FILE = STATE_DIR / "degrade-check.lock"
@@ -145,6 +150,13 @@ def _load_config(path=None):
     proxy = raw.get("degrade_check_proxy")
     if isinstance(proxy, str) and proxy.strip():
         cfg["degrade_check_proxy"] = proxy.strip()
+    slot_proxy = raw.get("slot_shared_proxy_url")
+    if isinstance(slot_proxy, str) and slot_proxy.strip():
+        cfg["slot_shared_proxy_url"] = slot_proxy.strip()
+    gw_timeout = raw.get("slot_gateway_health_timeout_sec")
+    if isinstance(gw_timeout, (int, float)) and not isinstance(gw_timeout, bool) \
+            and 0 < float(gw_timeout) <= 60:
+        cfg["slot_gateway_health_timeout_sec"] = float(gw_timeout)
     for key, lo, hi in (("degrade_check_min_interval_sec", 0, 86400),
                         ("degrade_check_request_interval_sec", 0, 60)):
         v = raw.get(key)

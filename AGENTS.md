@@ -208,7 +208,15 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   `_script_schema()` caches it by path+mtime, `_schema_rows()` renders it
   as TUI rows (both Settings → Degrade Check and Actions → Account ops),
   and `_script_config_args()` turns `flag`-annotated values into CLI args.
-  Add/rename a parameter in the script only.
+  Add/rename a parameter in the script only. A helper that resolves slot
+  proxies must carry the slot keys in its own config whitelist
+  (`degrade-check.py` `DEGRADE_DEFAULTS`/`_load_config` include
+  `slot_shared_proxy_url` and `slot_gateway_health_timeout_sec`), or slot
+  mode fail-closes even though the main config file has them.
+- The TUI dispatch (`main` → `run_tui`) must seed the global `CFG =
+  load_config()`: TUI actions call helpers that default to `CFG` (e.g.
+  `query_one_live` → `_slot_quota_cli`), so an unseeded `CFG` fail-closes
+  every quota query in slot mode (rows render as 无数据).
 - Live quota scans are serialized with `quota.lock` because every
   `cc-switch provider quota` call may rotate the account's refresh token.
   Decision path defaults to `quota_refresh_mode=smart`: rank candidates from

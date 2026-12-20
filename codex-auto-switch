@@ -9234,10 +9234,15 @@ class _TuiCanvas:
 
 
 def run_tui():
-    global _QUIET_LOG
+    global _QUIET_LOG, CFG
     if not sys.stdout.isatty() or not sys.stdin.isatty():
         print("tui 需要交互终端；非交互环境请用 `codex-auto-switch status` 查看额度。", file=sys.stderr)
         return 2
+    # TUI actions call helpers that default to the global CFG (e.g.
+    # query_one_live -> _slot_quota_cli, which fail-closes on slot mode
+    # without slot_shared_proxy_url). The `tui` dispatch bypasses the watch
+    # path's CFG load, so seed it here.
+    CFG = load_config()
     import curses
 
     def _main(stdscr):
