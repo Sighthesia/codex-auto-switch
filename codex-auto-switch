@@ -121,7 +121,10 @@ DEFAULT_CONFIG = {
     "slot_shared_proxy_url": None,  # used by proxy_mode=shared slots (fail-closed if missing)
     "slot_gateway_health_timeout_sec": 2,  # TCP connect timeout for slot_gateway health
     "slot_switch_grace_sec": 30,  # wait for old slot daemon to exit before starting new
-    "slot_migrate_sessions_on_switch": True,  # carry the active session into the new slot
+    # True (default): copy the affected closed session into the new slot.
+    # False: do not copy raw sessions/state; start a fresh session with a
+    # plain-text handoff summary extracted from the old rollout.
+    "slot_migrate_sessions_on_switch": True,
     "accounts": {},
 }
 # Fallback aliases (config values always take precedence).
@@ -2334,6 +2337,143 @@ def slot_activate(slot_id, cfg=None, st=None, migrate_sessions=()):
         st["active_slot"] = slot_id
     return True, "ok"
 
+def _slot_redact_handoff_text(text):
+    """Redact obvious credential shapes from a plain-text handoff summary."""
+    s = str(text or "")
+    s = re.sub(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{8,}", r"\1<redacted>", s)
+    s = re.sub(r"\bsk-[A-Za-z0-9_-]{8,}", "<redacted>", s)
+    s = re.sub(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}", "<redacted>", s)
+    return s
+
+def _rollout_text_parts(obj):
+    """Extract only user/assistant plain text from one rollout JSON object."""
+    if not isinstance(obj, dict):
+        return []
+    typ = obj.get("type")
+    payload = obj.get("payload")
+    if not isinstance(payload, dict):
+        return []
+    if typ == "response_item":
+        if payload.get("type") != "message":
+            return []
+        role = str(payload.get("role") or "")
+        if role not in ("user", "assistant"):
+            return []
+        content = payload.get("content")
+        texts = []
+        if isinstance(content, str):
+            texts = [content]
+        elif isinstance(content, list):
+            for item in content:
+                if isinstance(item, dict):
+                    t = item.get("text")
+                    if isinstance(t, str) and t.strip():
+                        texts.append(t)
+                elif isinstance(item, str) and item.strip():
+                    texts.append(item)
+        if not texts:
+            return []
+        return [(role, "\n".join(texts))]
+    if typ == "event_msg":
+        ptype = payload.get("type")
+        if ptype in ("user_message", "agent_message"):
+            t = payload.get("message") or payload.get("text")
+            if isinstance(t, str) and t.strip():
+                role = "user" if ptype == "user_message" else "assistant"
+                return [(role, t)]
+    return []
+
+def _slot_session_handoff_summary(slot_id, session_id, max_chars=4000):
+    """Build a bounded plain-text handoff summary from the old slot's rollout.
+
+    Never copies raw rollout/state into the destination slot; only returns a
+    redacted, size-limited summary used to seed a fresh session.
+    """
+    result = {"source_slot": slot_id or "", "source_session": session_id or "",
+              "title": "", "cwd": "", "summary": ""}
+    try:
+        db = _slot_home(slot_id) / "state_5.sqlite"
+        rollout_path, cwd, title, first = "", "", "", ""
+        if db.exists():
+            con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+            try:
+                row = con.execute(
+                    "SELECT rollout_path, cwd, title, first_user_message FROM threads WHERE id=?",
+                    (session_id,)).fetchone()
+            finally:
+                con.close()
+            if row:
+                rollout_path = str(row[0] or "")
+                cwd = str(row[1] or "")
+                title = str(row[2] or "")
+                first = str(row[3] or "")
+        result["title"] = title
+        result["cwd"] = cwd
+        msgs = []
+        if rollout_path and Path(rollout_path).is_file():
+            try:
+                size = os.path.getsize(rollout_path)
+                with open(rollout_path, "rb") as fh:
+                    if size > 1500000:
+                        fh.seek(size - 1500000)
+                        fh.readline()  # drop the partial first line
+                    data = fh.read()
+                for raw in data.splitlines():
+                    try:
+                        obj = json.loads(raw.decode("utf-8", "ignore"))
+                    except Exception:
+                        continue
+                    msgs.extend(_rollout_text_parts(obj))
+            except OSError:
+                pass
+        cleaned = []
+        for role, text in msgs:
+            t = " ".join(str(text).split()).strip()
+            if not t:
+                continue
+            if cleaned and cleaned[-1] == (role, t):
+                continue
+            cleaned.append((role, t))
+        users = [t for r, t in cleaned if r == "user"][-3:]
+        assistants = [t for r, t in cleaned if r == "assistant"][-2:]
+        parts = []
+        if title:
+            parts.append(f"Title: {title}")
+        if first and first not in users:
+            parts.append("Original request: " + " ".join(first.split()))
+        if users:
+            parts.append("Recent user messages:\n- " + "\n- ".join(users))
+        if assistants:
+            parts.append("Recent assistant messages:\n- " + "\n- ".join(assistants))
+        if not parts and first:
+            parts.append("Original request: " + " ".join(first.split()))
+        text = _slot_redact_handoff_text("\n".join(parts))
+        if len(text) > max_chars:
+            text = text[:max_chars].rstrip() + "…"
+        result["summary"] = text
+    except Exception as e:
+        log(f"WARN slot handoff summary {str(session_id or '')[:8]}: {type(e).__name__}: {e}")
+    return result
+
+def _safe_handoff_prompt(base_prompt, handoff):
+    """Compose a fresh-session prompt from a plain-text handoff summary."""
+    h = handoff if isinstance(handoff, dict) else {}
+    base = str(base_prompt or "").strip()
+    title = str(h.get("title") or "").strip()
+    cwd = str(h.get("cwd") or "").strip()
+    summary = str(h.get("summary") or "").strip()
+    lines = [base] if base else []
+    lines.append("[Account-switch handoff: the previous session state was not copied to this account. Start a fresh session and continue using only this plain-text summary; inspect the workspace to verify current state before acting.]")
+    if title:
+        lines.append(f"Previous session title: {title}")
+    if cwd:
+        lines.append(f"Working directory: {cwd}")
+    if summary:
+        lines.append("Plain-text summary:\n" + summary)
+    else:
+        lines.append("No readable summary was available. Inspect the workspace and continue the task.")
+    return "\n\n".join(lines)
+
 def _slot_summary(slot_id, cfg=None):
     meta = _load_slot_meta(slot_id) or {}
     running = slot_daemon_running(slot_id, cfg)
@@ -4102,7 +4242,7 @@ def _rollout_completion_since(path, offset):
     return err.get("codex_error_info") or ""
 
 def _add_resume_watch(st, kind, pane, sid, email, seen_busy=False,
-                      rollout_path="", rollout_offset=0, prompt=""):
+                      rollout_path="", rollout_offset=0, prompt="", fresh=False):
     key = f"{kind}:{sid or pane}"
     watch = st.setdefault("resume_watch", {})
     watch[key] = {
@@ -4116,19 +4256,24 @@ def _add_resume_watch(st, kind, pane, sid, email, seen_busy=False,
         "rollout_offset": int(rollout_offset or 0),
         "seen_activity": False,
         "prompt": prompt or "",
+        "fresh": bool(fresh),
     }
     save_state(st)
     log(f"WATCH resume {kind} key={key} busy={bool(seen_busy)} offset={int(rollout_offset or 0)}")
 
 def _notify_resume_done(w, headless=False):
     sid = w.get("sid") or ""
-    label = _session_label(sid, max_title=14) if sid else (w.get("pane") or "?")
+    label = _session_label(sid, max_title=14) if sid else (w.get("pane") or ("新会话" if w.get("fresh") else "?"))
     elapsed = _fmt_duration(w.get("started", time.time()))
     email = w.get("email") or ""
     prefix = f"{email} · " if email else ""
     if headless:
-        line1 = f"无头续跑完成：{prefix}{label}（{elapsed}）"
-        line2 = f"运行 codex resume {sid[:8]} 查看" if sid else "会话已完成，可查看日志"
+        if w.get("fresh"):
+            line1 = f"新会话续跑完成：{prefix}{label}（{elapsed}）"
+            line2 = "新会话已在后台完成，可在 Codex 会话列表查看"
+        else:
+            line1 = f"无头续跑完成：{prefix}{label}（{elapsed}）"
+            line2 = f"运行 codex resume {sid[:8]} 查看" if sid else "会话已完成，可查看日志"
         notify("Codex 无头续跑完成", f"{line1}\n{line2}", "low", category="resume")
     # Pane (herdr) completion is visible in the pane itself: no popup.
 
@@ -4172,6 +4317,47 @@ def check_resume_watch(st, cfg):
         status = st_info.get("agent_status")
         busy = status not in ("idle", "done", "blocked", None, "")
         started = w.get("started", now)
+        if w.get("fresh"):
+            # Fresh-session handoff: there is no migrated thread/rollout to
+            # watch. Track only pane busy/idle transitions and retry once.
+            if busy and not w.get("seen_busy"):
+                w["seen_busy"] = True
+                changed = True
+                log(f"resume progress pane={pane} fresh=1 status={status}")
+            elif w.get("seen_busy") and status in ("idle", "done", None, ""):
+                log(f"resume done pane={pane} fresh=1 dt={now - started:.0f}s")
+                del watch[key]
+                changed = True
+                continue
+            if (status in ("idle", "done") and not w.get("seen_busy")
+                    and now - started >= 120):
+                if not w.get("resent_silence"):
+                    w["resent_silence"] = True
+                    w["silence_since"] = now
+                    text = w.get("prompt") or ""
+                    log(f"WARN resume not started pane={pane} status={status}; resending fresh-session prompt once")
+                    if DRY_RUN:
+                        log(f"DRY-RUN would resend fresh-session prompt pane={pane}")
+                    elif text:
+                        try:
+                            r = run(["herdr", "agent", "prompt", pane, text], timeout=60)
+                            log(f"resume resend pane={pane} rc={r.returncode}")
+                        except Exception as e:
+                            log(f"WARN resume resend pane={pane}: {e}")
+                    changed = True
+                elif now - w.get("silence_since", now) >= 300:
+                    log(f"WARN resume not started pane={pane} status={status} after resend")
+                    _notify_resume_failed(st,
+                                          f"会话 {_session_label(w.get('sid'), 14)} 新会话续跑未开始（重发无活动）\n请检查 pane {pane} 后手动继续")
+                    del watch[key]
+                    changed = True
+            elif now - started > 4 * 3600:
+                notify("Codex 续跑长时间无进展",
+                       f"会话 {_session_label(w.get('sid'), 14)} 已运行超过 4 小时\n请检查 pane {pane}",
+                       "low", category="resume")
+                del watch[key]
+                changed = True
+            continue
         rpath = w.get("rollout_path") or ""
         roff = int(w.get("rollout_offset") or 0)
         if not rpath and w.get("sid"):
@@ -4277,13 +4463,18 @@ def cleanup_exec_running(st):
             # A turn that ended on a usage limit again is not a completed
             # resume: suppress the done notice and let the main detection
             # (fresh limit event in the rollout) drive switch/waiting.
-            _ti = thread_info(sid)
-            if _ti and _last_completion_resumable(_ti[0]) is True:
-                _last_e = _last_completion_code(_ti[0])
-                log(f"exec resume ended on resumable error session={sid[:8]} code={_last_e}; main detection will handle")
-            else:
-                w = {"sid": sid, "email": info.get("email", ""), "started": started}
+            if info.get("fresh"):
+                w = {"sid": "", "email": info.get("email", ""), "started": started,
+                     "fresh": True}
                 _notify_resume_done(w, headless=True)
+            else:
+                _ti = thread_info(sid)
+                if _ti and _last_completion_resumable(_ti[0]) is True:
+                    _last_e = _last_completion_code(_ti[0])
+                    log(f"exec resume ended on resumable error session={sid[:8]} code={_last_e}; main detection will handle")
+                else:
+                    w = {"sid": sid, "email": info.get("email", ""), "started": started}
+                    _notify_resume_done(w, headless=True)
         del running[sid]
         changed = True
     if changed:
@@ -5041,6 +5232,20 @@ def _terminate_pids(pids):
     if remaining:
         log(f"WARN holder pids still alive after SIGKILL grace: {remaining}")
 
+def _exec_resume_cmd(sid, entry):
+    """Build the codex exec command for a resumed or fresh-session handoff."""
+    entry = entry or {}
+    if entry.get("fresh"):
+        cmd = ["codex", "exec", "--skip-git-repo-check",
+               entry.get("prompt", "continue")]
+    else:
+        cmd = ["codex", "exec", "resume", "--skip-git-repo-check", sid,
+               entry.get("prompt", "continue")]
+    exe = shutil.which("codex")
+    if exe:
+        cmd[0] = exe
+    return cmd
+
 def _try_spawn_exec(sid, st):
     """One detached exec-resume attempt for a pending session."""
     entry = (st.get("exec_pending") or {}).get(sid)
@@ -5065,10 +5270,7 @@ def _try_spawn_exec(sid, st):
         entry["next_try"] = time.time() + 20
         save_state(st)
         return False
-    cmd = ["codex", "exec", "resume", "--skip-git-repo-check", sid, entry.get("prompt", "continue")]
-    exe = shutil.which("codex")
-    if exe:
-        cmd[0] = exe
+    cmd = _exec_resume_cmd(sid, entry)
     try:
         p = subprocess.Popen(cmd, cwd=cwd if cwd and os.path.isdir(cwd) else None,
                              stdin=subprocess.DEVNULL, stdout=logf,
@@ -5109,7 +5311,7 @@ def process_exec_pending(st, cfg):
                 if time.time() - astart > 20:
                     st.setdefault("exec_running", {})[sid] = {
                         "pid": pid, "started": astart, "log": e.get("log", ""),
-                        "email": e.get("email", "")}
+                        "email": e.get("email", ""), "fresh": bool(e.get("fresh"))}
                     log(f"exec resume running session={sid[:8]} pid={pid} after {e.get('attempts')} attempt(s)")
                     del pending[sid]
                     changed = True
@@ -5182,11 +5384,16 @@ def process_exec_pending(st, cfg):
     if changed:
         save_state(st)
 
-def exec_resume_session(sid, candidate, previous_email, st, cfg):
+def exec_resume_session(sid, candidate, previous_email, st, cfg, handoff=None):
     """Queue a headless continuation: terminate the TUI holding the
     session, then spawn detached `codex exec resume` (with retries while
     the daemon still holds the active-writer registration). The new turn
-    runs in the background; the user reopens with `codex resume <id>`."""
+    runs in the background; the user reopens with `codex resume <id>`.
+
+    With handoff (safe slot handoff mode), do not resume the old session:
+    spawn a fresh `codex exec` in the same cwd seeded with the plain-text
+    handoff summary, and leave the old slot's session/state untouched."""
+    fresh = bool(handoff)
     running = st.setdefault("exec_running", {})
     cur = running.get(sid)
     if cur and _pid_alive(cur.get("pid")):
@@ -5197,39 +5404,43 @@ def exec_resume_session(sid, candidate, previous_email, st, cfg):
         log(f"SKIP exec resume session={sid[:8]} already pending")
         return False
     info = thread_info(sid)
-    if not info:
+    if not info and not fresh:
         log(f"WARN exec resume: unknown session {sid[:8]}")
         _notify_resume_failed(st,
                               f"会话 {_session_label(sid, 14)} 未找到 thread 记录\n无法自动续跑，请手动 codex resume {sid[:8]}")
         return False
-    rollout, cwd = info
-    if _last_completion_resumable(rollout) is False:
+    rollout = info[0] if info else ""
+    cwd = (str((handoff or {}).get("cwd") or "") if fresh else (info[1] if info else "")) or ""
+    if not fresh and _last_completion_resumable(rollout) is False:
         _last = _last_completion_code(rollout)
         log(f"SKIP exec resume session={sid[:8]} last completion code={_last or 'ok'} not resumable")
         return False
-    if _is_subagent_thread(sid):
+    if not fresh and _is_subagent_thread(sid):
         log(f"SKIP exec resume session={sid[:8]} sub-agent thread (resumed via parent only)")
         return False
-    prompt = render_prompt(str(cfg.get("continue_prompt", "continue")), candidate, previous_email, sid)
-    if not prompt:
+    base_prompt = render_prompt(str(cfg.get("continue_prompt", "continue")), candidate, previous_email, sid)
+    if not base_prompt:
         log(f"SKIP exec resume session={sid[:8]} (empty continue_prompt)")
         _notify_resume_failed(st,
                               f"会话 {_session_label(sid, 14)} 因提示词为空跳过续跑\n请配置 continue_prompt 后手动继续")
         return False
+    prompt = _safe_handoff_prompt(base_prompt, handoff) if fresh else base_prompt
     if DRY_RUN:
-        log(f"DRY-RUN would terminate holder + queue exec-resume session={sid[:8]} cwd={cwd}")
+        log(f"DRY-RUN would {'queue fresh exec session' if fresh else 'terminate holder + queue exec-resume'} session={sid[:8]} cwd={cwd}")
         return True
-    pids = _session_tui_pids(sid, cwd)
-    if pids:
-        log(f"ACTION terminate holder pid(s) {pids} for session={sid[:8]} (exec backend)")
-        _terminate_pids(pids)
+    if not fresh:
+        pids = _session_tui_pids(sid, cwd)
+        if pids:
+            log(f"ACTION terminate holder pid(s) {pids} for session={sid[:8]} (exec backend)")
+            _terminate_pids(pids)
     now = time.time()
     email = account_email(candidate["id"], candidate.get("name", "")) if candidate.get("id") else ""
     pending[sid] = {"prompt": prompt, "cwd": cwd, "attempts": 0,
                     "next_try": now, "first_try": now,
-                    "email": email, "title": _session_title(sid)}
+                    "email": email, "title": ((handoff or {}).get("title") if fresh else _session_title(sid)) or _session_title(sid),
+                    "fresh": fresh}
     save_state(st)
-    log(f"ACTION exec resume queued session={sid[:8]} prompt={prompt!r}")
+    log(f"ACTION exec resume queued session={sid[:8]} fresh={int(fresh)} prompt={prompt!r}")
     _try_spawn_exec(sid, st)
     return True
 
@@ -5248,8 +5459,14 @@ def _resume_dispatch(affected, cfg):
         exec_sids = []
     return pane_ids, exec_sids
 
-def _resume_herdr_panes(pane_ids, candidate, previous_email, cfg, st=None, pane_sessions=None):
-    """Dismiss limit dialogs and prompt each pane to continue (Herdr)."""
+def _resume_herdr_panes(pane_ids, candidate, previous_email, cfg, st=None,
+                        pane_sessions=None, handoffs=None):
+    """Dismiss limit dialogs and prompt each pane to continue (Herdr).
+
+    With a handoff entry for the pane's old session (safe slot handoff mode),
+    send /new first and then a fresh-session prompt built from the plain-text
+    summary; never resume the old thread in the destination slot.
+    """
     prompt_template = cfg.get("continue_prompt", "continue")
     for pane in pane_ids:
         # Pane may transiently report "working" right after daemon restart;
@@ -5281,11 +5498,14 @@ def _resume_herdr_panes(pane_ids, candidate, previous_email, cfg, st=None, pane_
             _notify_resume_failed(st,
                                   f"会话 {_session_label((pane_sessions or {}).get(pane, ''), 14)} 等待后 pane 仍非空闲\n提示未发送，将重试；请检查 pane {pane}")
             continue
-        text = render_prompt(str(prompt_template), candidate, previous_email, pane)
+        base_text = render_prompt(str(prompt_template), candidate, previous_email, pane)
         sid_for_watch = (pane_sessions or {}).get(pane, "")
+        handoff = (handoffs or {}).get(sid_for_watch) if sid_for_watch else None
+        fresh_watch = bool(handoff)
+        text = _safe_handoff_prompt(base_text, handoff) if fresh_watch else base_text
         email_for_watch = account_email(candidate["id"], candidate.get("name", "")) if candidate.get("id") else ""
         rollout_path_watch, rollout_off_watch = "", 0
-        if sid_for_watch:
+        if sid_for_watch and not fresh_watch:
             _ti = thread_info(sid_for_watch)
             if _ti:
                 rollout_path_watch = _ti[0]
@@ -5300,10 +5520,18 @@ def _resume_herdr_panes(pane_ids, candidate, previous_email, cfg, st=None, pane_
                     _last = _last_completion_code(rollout_path_watch)
                     log(f"SKIP continue pane={pane} session={sid_for_watch[:8]} last completion code={_last or 'ok'} not resumable")
                     continue
-        log(f"ACTION continue -> pane={pane} prompt={text!r}")
+        log(f"ACTION {'new session + handoff' if fresh_watch else 'continue'} -> pane={pane} prompt={text!r}")
         try:
             # No --wait: blocking here for one pane's whole turn would
             # stall resuming the other panes of a multi-pane trigger.
+            if fresh_watch:
+                rn = run(["herdr", "agent", "prompt", pane, "/new"], timeout=60)
+                if rn.returncode != 0:
+                    log(f"WARN new session pane={pane} rc={rn.returncode}")
+                    _notify_resume_failed(st,
+                                          f"会话 {_session_label(sid_for_watch, 14)} 新会话启动失败 rc={rn.returncode}\n请检查 pane {pane} 后手动继续")
+                    continue
+                time.sleep(2)
             r = run(["herdr", "agent", "prompt", pane, text], timeout=60)
             if r.returncode != 0:
                 log(f"WARN continue pane={pane} rc={r.returncode}")
@@ -5320,7 +5548,8 @@ def _resume_herdr_panes(pane_ids, candidate, previous_email, cfg, st=None, pane_
             time.sleep(3)
             st_now = pane_status(pane).get("agent_status")
             _tries = 0
-            while st_now in ("idle", "done") and not _rollout_grew() and _tries < 3:
+            while (st_now in ("idle", "done") and not fresh_watch
+                   and not _rollout_grew() and _tries < 3):
                 # The prompt may be queued while the TUI transitions after
                 # a dialog dismissal/daemon restart: give it a few seconds
                 # and re-check activity before resending, otherwise the
@@ -5328,8 +5557,9 @@ def _resume_herdr_panes(pane_ids, candidate, previous_email, cfg, st=None, pane_
                 time.sleep(2)
                 _tries += 1
                 st_now = pane_status(pane).get("agent_status")
-            if st_now in ("idle", "done") and not _rollout_grew():
-                if _last_completion_resumable(rollout_path_watch) is False:
+            if st_now in ("idle", "done") and (fresh_watch or not _rollout_grew()):
+                if (not fresh_watch
+                        and _last_completion_resumable(rollout_path_watch) is False):
                     _last_r2 = _last_completion_code(rollout_path_watch)
                     log(f"SKIP continue resend pane={pane} last completion code={_last_r2 or 'ok'} not resumable")
                 else:
@@ -5346,7 +5576,8 @@ def _resume_herdr_panes(pane_ids, candidate, previous_email, cfg, st=None, pane_
             if st is not None:
                 _add_resume_watch(st, "herdr", pane, sid_for_watch, email_for_watch,
                                   seen_busy=busy, rollout_path=rollout_path_watch,
-                                  rollout_offset=rollout_off_watch, prompt=text)
+                                  rollout_offset=rollout_off_watch, prompt=text,
+                                  fresh=fresh_watch)
         except Exception as e:
             log(f"WARN continue pane={pane}: {e}")
             _notify_resume_failed(st,
@@ -5413,6 +5644,7 @@ def switch_and_resume(candidate, pane_ids, st, cfg, previous_email="", exec_sess
         log(f"DRY-RUN would prompt {cfg.get('continue_prompt')!r} to panes: {pane_ids} exec_sessions: {list(exec_sessions)}")
         return True
     slot_mode = _is_slot_backend(cfg)
+    safe_handoffs = {}
     if slot_mode:
         migrate = []
         if cfg.get("slot_migrate_sessions_on_switch", True):
@@ -5421,6 +5653,22 @@ def switch_and_resume(candidate, pane_ids, st, cfg, previous_email="", exec_sess
                 if sid:
                     migrate.append(sid)
             migrate.extend(exec_sessions)
+        else:
+            # Safe mode: never copy raw rollout/state across slots. Extract a
+            # bounded plain-text summary from the old active slot before the
+            # switch and seed a fresh session in the destination slot.
+            active = _slot_active()
+            sids = []
+            for pane in pane_ids:
+                sid = (pane_sessions or {}).get(pane)
+                if sid:
+                    sids.append(sid)
+            sids.extend(exec_sessions)
+            for sid in dict.fromkeys(sids):
+                if not sid:
+                    continue
+                safe_handoffs[sid] = _slot_session_handoff_summary(active, sid)
+            log(f"slot safe handoff: captured {len(safe_handoffs)} plain-text summaries (no raw session/state copy)")
         _ok_act, _detail_act = slot_activate(
             candidate["id"], cfg, st, migrate_sessions=list(dict.fromkeys(migrate)))
         switch_rc = 0 if _ok_act else 1
@@ -5494,9 +5742,10 @@ def switch_and_resume(candidate, pane_ids, st, cfg, previous_email="", exec_sess
         log("SKIP resume (resume_backend=none)")
         return True
     _resume_herdr_panes(herdr_panes, candidate, previous_email, cfg, st=st,
-                        pane_sessions=pane_sessions)
+                        pane_sessions=pane_sessions, handoffs=safe_handoffs)
     for sid in exec_sids:
-        exec_resume_session(sid, candidate, previous_email, st, cfg)
+        exec_resume_session(sid, candidate, previous_email, st, cfg,
+                            handoff=safe_handoffs.get(sid))
     return True
 
 def handle_exhausted(st, affected, cfg):

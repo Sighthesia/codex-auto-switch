@@ -596,7 +596,11 @@ isolated slot (`~/codex-slots/slot-XX/`) with its own `CODEX_HOME`,
 native `wham/usage` quota + locked OAuth refresh, and single-active daemon
 switching with cross-slot session handoff. The default remains
 `"cc-switch"` and can be switched back at any time without touching slot data.
-Activating a slot republishes the host
+`slot_migrate_sessions_on_switch` (default `true`) copies only the affected
+closed session into the new slot; `false` instead keeps raw sessions/state in
+place and seeds a fresh session from a bounded, redacted plain-text summary
+(Herdr panes get `/new` plus the summary; headless exec starts a fresh
+`codex exec`). Activating a slot republishes the host
 `~/.codex/app-server-control/app-server-control.sock` symlink to that slot's
 daemon and routes session/quota monitoring to the slot's `state_5.sqlite`.
 

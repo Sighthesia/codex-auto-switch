@@ -322,4 +322,6 @@
   - 补全单活客户端桥接：`_slot_publish_host_control` 在槽位激活成功后将宿主 `~/.codex/app-server-control/app-server-control.sock` 原子指向活跃槽位 socket；`_state_db_path` 在槽位后端将会话/rollout 监控切到活跃槽位的 `state_5.sqlite`（cc-switch 模式仍用宿主 DB）。
   - 2026-12-20 已正式切换生产：`account_backend=slot`、`slot-01` 激活运行（`slot-02` 备用待命），宿主旧 `~/.codex` daemon 已停；配置备份在 `~/.local/state/codex-auto-switch/backups/config.pre-slot-backend.json`。
   - 同日 P1 加固：bwrap 在可写 `$HOME` 绑定后追加只读空遮蔽（`~/.cc-switch`、兄弟槽位目录、`~/codex-slots/gateway`）以及宿主 `~/.codex` 敏感运行态遮蔽（`auth.json`/state 库/日志/会话目录），并保留 hooks/themes/工作区可读；`tests/test_slot_isolation.py` 新增负向读取校验。槽位 `LANG` 对齐宿主 `zh_CN.UTF-8`、`TZ=Asia/Shanghai`；实测 `slot-01 → slot-02 → slot-01` 单活切换与宿主控制 socket 发布正常。
-- **仍待人工/资源到位后验收**：AC-02（真实槽位内本地项目读写/dcg/herdr hooks/stdio MCP 端到端）、AC-03 内存增量采样、AC-04/05 真实账号在线查额与浏览器重登、AC-06 真实 `codex resume` 端到端、AC-08~10 需 Phase 4 上游代理/网关容器实际运行与出口 IP 对照。
+  - 同日 P0 数据清理与扩容：备份 CC Switch 关键数据（DB + OAuth store）后，移除 `slot-01/02` 在 CC Switch OAuth 存储中的重复记录并重新登录了其中失效的槽位令牌；为 3 个历史官方账号创建 `slot-03/04/05` 并移出其 CC Switch OAuth 记录，旧 refresh token 均已失效，需通过 MoltSkin 手动重登后生效。
+  - 同日跨槽续跑双模式：默认 `slot_migrate_sessions_on_switch=true` 保留单会话迁移；设为 `false` 时启用稳妥模式——切换前从旧槽 rollout 提取有界脱敏纯文本摘要，切换后 Herdr pane 先 `/new` 再发摘要提示，无头 exec 启动全新 `codex exec`（不 `resume` 旧 id、不杀旧 TUI holder），绝不复制原始 rollout/state。`tests/test_slot_isolation.py` 覆盖两种模式及摘要脱敏/新会话命令。
+- **仍待人工/资源到位后验收**：AC-02（真实槽位内本地项目读写/dcg/herdr hooks/stdio MCP 端到端）、AC-03 内存增量采样、AC-04/05 真实账号在线查额与浏览器重登（`slot-03/04/05` 待 MoltSkin 手动登录）、AC-06 真实 `codex resume` 端到端、AC-08~10 需 Phase 4 上游代理/网关容器实际运行与出口 IP 对照。

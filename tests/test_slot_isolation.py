@@ -380,4 +380,147 @@ row = con.execute("SELECT p.host, p.port, pf.proxy_id, pf.webrtc_policy FROM pro
 con.close()
 assert row == ("127.0.0.1", 28197, row[2], "proxy_only")
 
+# ---- 8. safe cross-slot handoff (no raw session/state copy) ----
+# Build a closed old-slot session with a rollout containing plain messages
+# and an obvious secret shape; the safe handoff must only produce a bounded,
+# redacted text summary and never copy the rollout/state row to the new slot.
+safe_dir = cas._slot_home("slot-01") / "sessions" / "2026" / "12" / "20"
+safe_dir.mkdir(parents=True, exist_ok=True)
+safe_rollout = safe_dir / "safe-rollout.jsonl"
+safe_lines = [
+    {"type": "session_meta", "payload": {"id": "sess-safe", "cwd": "/tmp/safe-proj"}},
+    {"type": "response_item", "payload": {"type": "message", "role": "user",
+                                          "content": [{"type": "input_text", "text": "Please fix the widget layout"}]}},
+    {"type": "response_item", "payload": {"type": "message", "role": "assistant",
+                                          "content": [{"type": "output_text", "text": "I updated widget.py; next step is running the tests. Key sk-supersecret12345"}]}},
+    {"type": "event_msg", "payload": {"type": "user_message",
+                                       "message": "Also check the header spacing"}},
+]
+safe_rollout.write_text("\n".join(json.dumps(x) for x in safe_lines) + "\n", encoding="utf-8")
+con = sqlite3.connect(str(cas._slot_home("slot-01") / "state_5.sqlite"))
+con.execute("INSERT OR REPLACE INTO threads (id, rollout_path, created_at, updated_at, source, model_provider, cwd, title, sandbox_policy, approval_mode, first_user_message) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            ("sess-safe", str(safe_rollout), 3, 3, "cli", "openai", "/tmp/safe-proj",
+             "Fix widget layout", "x", "never", "Please fix the widget layout"))
+con.commit(); con.close()
+summary = cas._slot_session_handoff_summary("slot-01", "sess-safe")
+assert summary["title"] == "Fix widget layout" and summary["cwd"] == "/tmp/safe-proj"
+assert "widget layout" in summary["summary"] and "header spacing" in summary["summary"]
+assert "sk-supersecret12345" not in summary["summary"] and "<redacted>" in summary["summary"]
+assert len(summary["summary"]) <= 4000
+assert not (cas._slot_home("slot-02") / "sessions" / "2026" / "12" / "20" / "safe-rollout.jsonl").exists()
+con = sqlite3.connect(str(cas._slot_home("slot-02") / "state_5.sqlite"))
+assert con.execute("SELECT COUNT(*) FROM threads WHERE id='sess-safe'").fetchone()[0] == 0
+con.close()
+composed = cas._safe_handoff_prompt("continue", summary)
+assert composed.startswith("continue") and "Account-switch handoff" in composed
+assert "Fix widget layout" in composed and "widget.py" in composed
+
+# 8a. Herdr pane safe handoff sends /new, then the summary prompt, and watches
+# the fresh session by pane activity.
+_orig = {k: getattr(cas, k) for k in ("run", "pane_status", "_notify_resume_failed")}
+_orig_sleep = cas.time.sleep
+calls = []
+prompt_sent = {"v": False}
+class _R:
+    returncode = 0
+    stdout = ""
+def _fake_run(cmd, **kw):
+    calls.append(list(cmd))
+    if cmd[:3] == ["herdr", "agent", "prompt"] and cmd[4] != "/new":
+        prompt_sent["v"] = True
+    return _R()
+def _fake_status(pane):
+    return {"agent_status": "working" if prompt_sent["v"] else "idle"}
+try:
+    cas.run = _fake_run
+    cas.pane_status = _fake_status
+    cas._notify_resume_failed = lambda *a, **k: None
+    cas.time.sleep = lambda s: None
+    st_safe = {}
+    cas._resume_herdr_panes(["pane-safe"], {"id": "slot-02", "name": "slot-02"}, "",
+                            {"continue_prompt": "continue"}, st=st_safe,
+                            pane_sessions={"pane-safe": "sess-safe"},
+                            handoffs={"sess-safe": summary})
+    prompts = [c for c in calls if c[:3] == ["herdr", "agent", "prompt"]]
+    assert prompts[0][4] == "/new", prompts
+    assert prompts[1][4].startswith("continue") and "Account-switch handoff" in prompts[1][4]
+    assert "widget layout" in prompts[1][4]
+    wkey = "herdr:sess-safe"
+    assert st_safe["resume_watch"][wkey]["fresh"] is True
+    cas.check_resume_watch(st_safe, {"continue_prompt": "continue"})
+    assert st_safe["resume_watch"][wkey]["seen_busy"] is True
+    prompt_sent["v"] = False
+    cas.check_resume_watch(st_safe, {"continue_prompt": "continue"})
+    assert wkey not in st_safe.get("resume_watch", {})
+finally:
+    for k, v in _orig.items():
+        setattr(cas, k, v)
+    cas.time.sleep = _orig_sleep
+
+# 8b. Exec safe handoff spawns a fresh `codex exec` (no resume old id) and
+# does not terminate the old session's TUI holder.
+_orig = {k: getattr(cas, k) for k in ("thread_info", "_try_spawn_exec",
+                                       "_session_tui_pids", "_notify_resume_failed")}
+spawned = []
+tui_called = []
+try:
+    cas.thread_info = lambda sid: None
+    cas._try_spawn_exec = lambda sid, st: (spawned.append(sid) or True)
+    cas._session_tui_pids = lambda sid, cwd="": (tui_called.append(sid) or [])
+    cas._notify_resume_failed = lambda *a, **k: None
+    st_exec = {}
+    ok_exec = cas.exec_resume_session("sess-safe", {"id": "slot-02", "name": "slot-02"},
+                                      "", st_exec, {"continue_prompt": "continue"},
+                                      handoff=summary)
+    assert ok_exec and spawned == ["sess-safe"] and tui_called == []
+    entry = st_exec["exec_pending"]["sess-safe"]
+    assert entry["fresh"] is True and entry["cwd"] == "/tmp/safe-proj"
+    assert "Account-switch handoff" in entry["prompt"] and "widget layout" in entry["prompt"]
+    cmd_fresh = cas._exec_resume_cmd("sess-safe", entry)
+    assert cmd_fresh[1] == "exec" and "resume" not in cmd_fresh and cmd_fresh[-1] == entry["prompt"]
+    cmd_old = cas._exec_resume_cmd("sess-old", {"prompt": "continue"})
+    assert "resume" in cmd_old and "sess-old" in cmd_old
+finally:
+    for k, v in _orig.items():
+        setattr(cas, k, v)
+
+# 8c. switch_and_resume chooses migration (default) vs safe handoff and
+# never calls slot_migrate_session in safe mode.
+_orig = {k: getattr(cas, k) for k in ("slot_activate", "slot_daemon_running",
+                                       "_resume_herdr_panes", "exec_resume_session",
+                                       "notify_switch", "_schedule_degrade_check",
+                                       "_invalidate_quota_snapshot", "_bump_account_event",
+                                       "slot_migrate_session")}
+act_calls = []
+handoff_calls = []
+exec_calls = []
+try:
+    def _fake_activate(sid, cfg, st, migrate_sessions=()):
+        act_calls.append(list(migrate_sessions))
+        return True, "ok"
+    cas.slot_activate = _fake_activate
+    cas.slot_daemon_running = lambda sid, cfg: True
+    cas._resume_herdr_panes = lambda *a, **k: handoff_calls.append(k.get("handoffs"))
+    cas.exec_resume_session = lambda *a, **k: exec_calls.append(k.get("handoff"))
+    cas.notify_switch = lambda *a, **k: None
+    cas._schedule_degrade_check = lambda *a, **k: None
+    cas._invalidate_quota_snapshot = lambda *a, **k: None
+    cas._bump_account_event = lambda *a, **k: None
+    cas.slot_migrate_session = lambda *a, **k: (_ for _ in ()).throw(AssertionError("raw migration called in safe mode"))
+    base_cfg = {"account_backend": "slot", "continue_prompt": "continue",
+                "auto_continue": True, "resume_backend": "auto",
+                "max_switches_per_hour": 0, "restart_daemon": True}
+    cand = {"id": "slot-02", "name": "slot-02", "five": 10, "seven": 10}
+    ok_safe = cas.switch_and_resume(cand, ["pane-safe"], {}, {**base_cfg, "slot_migrate_sessions_on_switch": False},
+                                    pane_sessions={"pane-safe": "sess-safe"})
+    assert ok_safe and act_calls[-1] == []
+    assert handoff_calls[-1] and "widget layout" in handoff_calls[-1]["sess-safe"]["summary"]
+    ok_mig = cas.switch_and_resume(cand, ["pane-safe"], {}, {**base_cfg, "slot_migrate_sessions_on_switch": True},
+                                   pane_sessions={"pane-safe": "sess-safe"})
+    assert ok_mig and act_calls[-1] == ["sess-safe"]
+    assert handoff_calls[-1] == {}
+finally:
+    for k, v in _orig.items():
+        setattr(cas, k, v)
+
 print("slot isolation tests OK")

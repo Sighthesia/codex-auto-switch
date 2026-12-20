@@ -147,13 +147,20 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   `enabled=false`/degraded marks are written to `slot.json` and mirrored into
   config annotations. `pause_on_non_official` in slot mode pauses when CC
   Switch's current card is non-official (D4).
-- Cross-slot session handoff copies only the requested closed session's
-  rollout and `threads` row (plus fork-parent lineage if referenced) into the
-  destination slot: strip `creator_*`/`account_scoped` meta keys, propagate
-  the parent's stripped-size delta to child `history_base.end_byte_offset`,
-  create missing schema from source DDL, update `rollout_path`, back up both
-  state DBs under `STATE_DIR/backups/slot-migrate-*` with a ledger. Never
-  share `sessions/`, `state_5.sqlite`, `logs_2.sqlite` or
+- Cross-slot session handoff defaults to copying only the requested closed
+  session's rollout and `threads` row (plus fork-parent lineage if
+  referenced) into the destination slot
+  (`slot_migrate_sessions_on_switch=true`): strip
+  `creator_*`/`account_scoped` meta keys, propagate the parent's stripped-size
+  delta to child `history_base.end_byte_offset`, create missing schema from
+  source DDL, update `rollout_path`, back up both state DBs under
+  `STATE_DIR/backups/slot-migrate-*` with a ledger. Setting
+  `slot_migrate_sessions_on_switch=false` enables the safe handoff: before the
+  switch, extract a bounded, redacted plain-text summary from the old slot
+  rollout; after the switch, Herdr panes get `/new` plus the summary prompt and
+  headless exec sessions spawn a fresh `codex exec` (never `resume` the old
+  id), without copying raw rollout/state or terminating the old TUI holder.
+  Never share `sessions/`, `state_5.sqlite`, `logs_2.sqlite` or
   `installation_id` between slots.
 - Keep `account_backend: "cc-switch"` as the default rollout-compatible
   backend; reverting must not modify slot data.

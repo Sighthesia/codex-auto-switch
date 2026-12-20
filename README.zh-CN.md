@@ -449,7 +449,11 @@ CC Switch 中的 refresh token 并标记静置（卡片与 OAuth 记录保留、
 `~/codex-slots/slot-XX/`：独立 `CODEX_HOME`/`installation_id`、经 `bwrap` 隔离的
 双 `machine-id`、`TZ`/`LANG`/hostname、原生 `wham/usage` 查额与 `auth.lock`
 下 OAuth 刷新、单活 daemon 切换与跨槽会话迁移。默认仍为 `"cc-switch"`，
-可随时切回且不改动槽位数据。激活槽位后会把宿主的
+可随时切回且不改动槽位数据。`slot_migrate_sessions_on_switch` 默认 `true`，
+仅把受影响的已关闭会话复制到新槽；设为 `false` 时不复制原始 session/state，
+而是先从旧 rollout 提取有界、脱敏的纯文本摘要，切换后让 Herdr pane 执行
+`/new` 并发送摘要，无头 exec 则启动新的 `codex exec`。
+激活槽位后会把宿主的
 `~/.codex/app-server-control/app-server-control.sock` 指向活跃槽位
 daemon，并改为读取该槽位的 `state_5.sqlite` 做会话/额度监控。
 
