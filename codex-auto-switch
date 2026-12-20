@@ -2319,8 +2319,10 @@ def slot_migrate_session(src_slot, dst_slot, session_id, cfg=None):
     Never shares sessions/ or the whole state DB; only the requested session's
     rollout (plus any fork-parent lineage) and threads rows are exported with
     creator_* stripped and fork byte offsets corrected. Returns a result dict.
+    src_slot may be "host" to import from the host ~/.codex (pre-slot era
+    sessions) instead of another slot.
     """
-    src_home = _slot_home(src_slot)
+    src_home = (Path.home() / ".codex") if src_slot == "host" else _slot_home(src_slot)
     dst_home = _slot_home(dst_slot)
     src_db = src_home / "state_5.sqlite"
     dst_db = dst_home / "state_5.sqlite"
@@ -2431,6 +2433,76 @@ def slot_migrate_session(src_slot, dst_slot, session_id, cfg=None):
         lf.write(json.dumps(result, ensure_ascii=False) + "\n")
     result["ok"] = True
     return result
+
+def slot_import_host_sessions(dst_slot, cfg=None, dry_run=False,
+                              recent_skip_sec=600, progress=None):
+    """Bulk-import pre-slot host ~/.codex sessions into a destination slot.
+
+    Iterates host threads rows; skips ids already in the destination and
+    sessions whose rollout was modified within recent_skip_sec (likely
+    still open in a host client). Each import reuses slot_migrate_session
+    (backup, creator strip, fork-parent lineage + offset correction).
+    Returns a summary dict; per-session failures are collected, not raised.
+    """
+    cfg = cfg if cfg is not None else (CFG or {})
+    src_db = Path.home() / ".codex" / "state_5.sqlite"
+    dst_db = _slot_home(dst_slot) / "state_5.sqlite"
+    summary = {"dst": dst_slot, "dry_run": bool(dry_run), "total": 0,
+               "migrated": [], "skipped_existing": 0,
+               "skipped_recent": [], "failed": [], "bytes": 0}
+    if not src_db.exists():
+        summary["error"] = "host state_5.sqlite missing"
+        return summary
+    dst_ids = set()
+    if dst_db.exists():
+        try:
+            con = sqlite3.connect(f"file:{dst_db}?mode=ro", uri=True)
+            try:
+                dst_ids = {r[0] for r in con.execute("SELECT id FROM threads")}
+            finally:
+                con.close()
+        except Exception as e:
+            summary["error"] = f"destination threads unreadable: {e}"
+            return summary
+    con = sqlite3.connect(f"file:{src_db}?mode=ro", uri=True)
+    try:
+        rows = con.execute(
+            "SELECT id, rollout_path FROM threads ORDER BY updated_at, id").fetchall()
+    finally:
+        con.close()
+    summary["total"] = len(rows)
+    now = time.time()
+    done = 0
+    for sid, rollout_path in rows:
+        if sid in dst_ids:
+            summary["skipped_existing"] += 1
+            continue
+        rp = Path(rollout_path or "")
+        if not rp.exists():
+            summary["failed"].append((sid, "rollout file missing"))
+            continue
+        try:
+            st = rp.stat()
+        except OSError as e:
+            summary["failed"].append((sid, f"stat failed: {e}"))
+            continue
+        if now - st.st_mtime < recent_skip_sec:
+            summary["skipped_recent"].append(sid)
+            continue
+        summary["bytes"] += st.st_size
+        if dry_run:
+            summary["migrated"].append(sid)
+            continue
+        res = slot_migrate_session("host", dst_slot, sid, cfg=cfg)
+        if res.get("ok"):
+            summary["migrated"].extend(res.get("migrated_ids") or [sid])
+            dst_ids.update(res.get("migrated_ids") or [sid])
+        else:
+            summary["failed"].append((sid, res.get("error") or "unknown error"))
+        done += 1
+        if progress and done % 20 == 0:
+            progress(done, len(rows))
+    return summary
 
 def slot_activate(slot_id, cfg=None, st=None, migrate_sessions=()):
     """Single-active switch: stop old slot -> migrate sessions -> start new slot."""
@@ -2628,10 +2700,10 @@ def _slot_summary(slot_id, cfg=None):
             "active": _slot_active() == slot_id, "quota": q}
 
 def cmd_slot(args):
-    """CLI: slot init/add/list/inspect/verify/start/stop/activate/update."""
+    """CLI: slot init/add/import-host/list/inspect/verify/start/stop/activate/update."""
     cfg = load_config()
     if not args:
-        print("用法: codex-auto-switch slot init|add|list|inspect|verify|start|stop|activate|update ...", file=sys.stderr)
+        print("用法: codex-auto-switch slot init|add|import-host|list|inspect|verify|start|stop|activate|update ...", file=sys.stderr)
         return 2
     cmd = args[0]
     rest = args[1:]
@@ -2651,7 +2723,7 @@ def cmd_slot(args):
             continue
         if a.startswith("--"):
             if a in ("--email", "--account-id", "--label", "--hostname", "--tz", "--lang",
-                     "--proxy-mode", "--gateway-port", "--auth-file"):
+                     "--proxy-mode", "--gateway-port", "--auth-file", "--slot"):
                 skip_next = True
             continue
         pos.append(a)
@@ -2684,6 +2756,40 @@ def cmd_slot(args):
         print(json.dumps(_load_slot_meta(sid) or {}, indent=1, ensure_ascii=False))
         print(f"完成。账号已入隔离池槽位 {sid}。")
         return 0
+    if cmd == "import-host":
+        # 批量导入宿主旧会话（pre-slot 时代）到指定槽位，默认当前激活槽位。
+        sid = _opt("--slot") or pos[0] if pos else (_opt("--slot") or _slot_active() or "slot-01")
+        if not SLOT_ID_RE.match(str(sid)):
+            print(f"用法: slot import-host [--slot <slot-id>] [--dry-run]（非法槽位 {sid!r}）", file=sys.stderr)
+            return 2
+        dry = _flag("--dry-run")
+        meta = _load_slot_meta(sid)
+        if meta is None:
+            print(f"槽位不存在: {sid}", file=sys.stderr)
+            return 1
+        stopped = False
+        if not dry and sid == _slot_active() and slot_daemon_running(sid, cfg):
+            print(f"import-host: 先停用槽位守护 {sid}（导入期间独占状态库）…")
+            stopped = slot_stop(sid, cfg)
+            if not stopped and slot_daemon_running(sid, cfg):
+                print(f"import-host 中止: 槽位 {sid} 守护未停下", file=sys.stderr)
+                return 1
+        try:
+            def _prog(done, total):
+                print(f"  已处理 {done}/{total} …", flush=True)
+            summary = slot_import_host_sessions(sid, cfg, dry_run=dry, progress=_prog)
+        finally:
+            if stopped:
+                ok_act, det = slot_activate(sid, cfg, None, migrate_sessions=[])
+                print(f"import-host: 槽位 {sid} 已重新激活={ok_act} ({det})")
+        print(json.dumps(summary, ensure_ascii=False, indent=1)[:4000])
+        if summary.get("error"):
+            return 1
+        print(f"完成: 导入 {len(summary['migrated'])} 条，跳过(已存在) "
+              f"{summary['skipped_existing']} 条，跳过(近期活跃) "
+              f"{len(summary['skipped_recent'])} 条，失败 {len(summary['failed'])} 条"
+              + ("（dry-run，未实际导入）" if dry else ""))
+        return 0 if not summary["failed"] else 1
     if cmd == "init":
         if not pos:
             print("用法: slot init <slot-id> [--email X] [--account-id Y] [--from-host-auth|--auth-file PATH]", file=sys.stderr)

@@ -149,6 +149,11 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   that email or inits the lowest free `slot-NN`, then runs
   `relogin --slot <id> --add` into it; the TUI Account-ops add dispatches
   the same way in slot mode (never into the CC Switch OAuth store).
+  Pre-slot host sessions are bulk-imported with `slot import-host`
+  (`slot_import_host_sessions`: host threads rows -> destination slot via
+  `slot_migrate_session("host", ...)`, skipping destination-existing ids
+  and rollouts modified within 10 min; `--dry-run` previews; the active
+  slot daemon is stopped/re-activated around a real import).
 - `account_backend: "slot"` dispatches `official_providers`,
   `current_provider_id`, `cc_quota`/`_live_quota_raw`, `account_email`/
   `account_profile`, `account_cfg_for` (slot.json `enabled`/disabled marks),

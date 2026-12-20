@@ -562,4 +562,39 @@ try:
 except ValueError:
     pass
 
+# ---- host bulk import: pre-slot ~/.codex sessions into a slot ----
+_old_home = os.environ.get("HOME")
+try:
+    _fh_codex = _tmp / "fakehome" / ".codex"
+    _hsess = _fh_codex / "sessions" / "2026" / "01" / "01"
+    _hsess.mkdir(parents=True, exist_ok=True)
+    _hfile = _hsess / "host1.jsonl"
+    _hfile.write_bytes((json.dumps({"type": "session_meta", "payload": {
+        "id": "host-sess", "cwd": "/tmp/h", "creator_account_id": "acct-x",
+        "account_scoped": True}}, separators=(",", ":")) + "\n").encode()
+        + b'{"type":"response_item","payload":{"role":"user","content":"old"}}\n')
+    _old = time.time() - 86400
+    os.utime(_hfile, (_old, _old))
+    make_state_db(_fh_codex / "state_5.sqlite", [
+        {"id": "host-sess", "rollout_path": str(_hfile), "created_at": 1,
+         "updated_at": 1, "source": "cli", "model_provider": "openai", "cwd": "/tmp/h",
+         "title": "h", "sandbox_policy": "x", "approval_mode": "never",
+         "creator_account_id": "acct-x"}])
+    os.environ["HOME"] = str(_tmp / "fakehome")
+    _dry = cas.slot_import_host_sessions("slot-02", {}, dry_run=True)
+    assert _dry["total"] == 1 and _dry["migrated"] == ["host-sess"] and not _dry["failed"], _dry
+    _imp = cas.slot_import_host_sessions("slot-02", {})
+    assert _imp["migrated"] == ["host-sess"] and not _imp["failed"], _imp
+    _dst_file = cas._slot_home("slot-02") / "sessions" / "2026" / "01" / "01" / "host1.jsonl"
+    assert _dst_file.exists()
+    _hobj = json.loads(_dst_file.read_text().splitlines()[0])
+    assert "creator_account_id" not in _hobj["payload"]
+    _imp2 = cas.slot_import_host_sessions("slot-02", {})
+    assert _imp2["skipped_existing"] == 1 and _imp2["migrated"] == [], _imp2
+finally:
+    if _old_home is None:
+        os.environ.pop("HOME", None)
+    else:
+        os.environ["HOME"] = _old_home
+
 print("slot isolation tests OK")
