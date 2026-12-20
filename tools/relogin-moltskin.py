@@ -1062,6 +1062,7 @@ def drive_browser_login(mk, pid, url, email, expected_ws, plan_type, timeout=90,
     choose_misses = 0
     manual_key = None
     manual_deadline = None
+    login_page_deadline = None
     phone_clicked_val = ""
     phone_tel_seen = ""
     phone_tel_since = 0.0
@@ -1221,8 +1222,19 @@ def drive_browser_login(mk, pid, url, email, expected_ws, plan_type, timeout=90,
             time.sleep(0.8)
             continue
         if "log-in" in u or "log-in-or-create-account" in u or "type=\"password\"" in text:
-            raise ReloginError(f"Moltskin 配置 {email} 的 ChatGPT 登录已失效（已尝试用已存凭据自动登录仍停在登录页），"
-                               "请在该配置的浏览器窗口中手动登录一次后重新运行同一命令")
+            # No stored password (email-code account) or stored credentials
+            # expired: pause on the login page instead of failing immediately,
+            # so the user can finish the login in the visible Moltskin window.
+            if login_page_deadline is None:
+                login_page_deadline = time.time() + manual_timeout
+                log(f"  ⏸ 授权页停在 ChatGPT 登录页，请在 Moltskin 窗口手动完成邮箱验证码登录"
+                    f"（脚本会自动继续，最多等待 {manual_timeout}s）")
+            if time.time() >= login_page_deadline:
+                raise ReloginError(f"等待人工在 Moltskin 窗口完成 ChatGPT 登录超时（{manual_timeout}s），"
+                                   "页面已保留；登录成功后重新运行同一命令即可继续")
+            deadline = max(deadline, login_page_deadline + 5)
+            time.sleep(0.8)
+            continue
         if "/consent" in u or "/workspace" in u or "select a workspace" in low or "选择工作区" in text or "选择一个工作空间" in text or "选择工作空间" in text:
             if not _act_throttled():
                 res = _select_workspace_and_continue(mk, pid, tid, expected_ws, plan_type)
@@ -3245,6 +3257,8 @@ def main(argv=None):
     ap.add_argument("--slot", metavar="SLOT_ID",
                     help="槽位模式：登录并原子写入 <slot>/codex-home/auth.json 与 slot.json（不触碰 CC Switch DB/存储/GUI）")
     ap.add_argument("--email-profile", help="Moltskin 接码邮箱配置 id/名称（自动填充邮箱验证码）")
+    ap.add_argument("--no-credentials", action="store_true",
+                    help="创建 Moltskin 配置时不存密码/TOTP（邮箱验证码/无密码账号用；授权页停在登录页时请在窗口手动登录）")
     ap.add_argument("--manual-timeout", type=int, default=600, help="登录（含 --add 与重新登录的网页登录阶段）遇到手机/邮箱/人机验证时等待人工完成的秒数")
     ap.add_argument("--timeout", type=int, default=180, help="等待剪贴板登录链接的秒数")
     ap.add_argument("--login-timeout", type=int, default=90, help="浏览器内完成授权的超时秒数")
@@ -3281,14 +3295,26 @@ def main(argv=None):
                 if "@" not in email or not password or not totp_secret:
                     raise ReloginError("凭据格式应为 email---password---2FA密钥")
                 email_override = email
+                # Moltskin stores password/TOTP as encrypted blobs and tries to
+                # decrypt on create; a placeholder like "x" fails with
+                # 422 INVALID_SOCIAL_ACCOUNT / Incorrect padding. Treat common
+                # placeholders (and --no-credentials) as "no stored secrets":
+                # the OAuth driver then pauses on the login page for a manual
+                # email-code login, which is the path for passwordless accounts.
+                placeholders = {"x", "X", "-", "none", "None", "N/A", "n/a", "placeholder", "无"}
+                use_creds = (not args.no_credentials and
+                             password not in placeholders and totp_secret not in placeholders)
                 mk = Moltskin(args.moltskin_data)
                 mk._discover()
                 mk.ensure_service()
                 pid, _pname, _created = mk.create_or_update_profile(
-                    email, email, password, totp_secret, store_credentials=True)
+                    email, email, password, totp_secret, store_credentials=use_creds)
                 _slot_update_meta(args.slot, {"account_email": email,
                                               "moltskin_profile_id": str(pid)})
                 log(f"  已创建/绑定 Moltskin 配置 {pid} 到槽位 {args.slot}")
+                if not use_creds:
+                    log("  ⊘ 未向 Moltskin 存储密码/TOTP（邮箱验证码账号）；"
+                        "授权页若停在 ChatGPT 登录页，请在窗口手动输入邮箱验证码")
             slot_relogin_one(args, args.slot, email_override=email_override)
             return 0
         except ReloginError as e:
