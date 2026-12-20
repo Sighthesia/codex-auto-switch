@@ -562,6 +562,87 @@ try:
 except ValueError:
     pass
 
+# ---- 4b. paginated rollout lineage (history_base names a rollout id) ----
+# base rollout (rollout id == thread id) <- segment <- leaf child, canonical names.
+cas.slot_init("slot-07", email="g@example.test")
+cas.slot_init("slot-08", email="h@example.test")
+_lsrc = cas._slot_home("slot-07")
+_ldir = _lsrc / "sessions" / "2026" / "12" / "20"
+_ldir.mkdir(parents=True, exist_ok=True)
+_base_tid = "aaaaaaaa-1111-2222-3333-444444444444"
+_seg_rid = "bbbbbbbb-1111-2222-3333-444444444444"
+_leaf_tid = "cccccccc-1111-2222-3333-444444444444"
+
+
+def _rollout_bytes(meta, extra=b'{"type":"response_item","payload":{"role":"user","content":"x"}}\n'):
+    return (json.dumps(meta, ensure_ascii=False, separators=(",", ":")) + "\n").encode() + extra
+
+
+_base_meta = {"type": "session_meta", "payload": {
+    "id": _base_tid, "cwd": "/tmp/b", "creator_account_id": "acct-x", "account_scoped": True}}
+_base_path = _ldir / f"rollout-2026-12-20T10-00-00-{_base_tid}.jsonl"
+_base_raw = _rollout_bytes(_base_meta)
+_base_path.write_bytes(_base_raw)
+_base_delta = len(_base_raw) - len(_rollout_bytes({"type": "session_meta", "payload": {
+    "id": _base_tid, "cwd": "/tmp/b"}}))
+_seg_meta = {"type": "session_meta", "payload": {
+    "id": _base_tid, "cwd": "/tmp/b", "creator_account_id": "acct-x",
+    "history_base": {"thread_id": _base_tid, "end_ordinal_exclusive": 5,
+                     "end_byte_offset": len(_base_raw)}}}
+_seg_path = _ldir / f"rollout-2026-12-20T11-00-00-{_base_tid}_{_seg_rid}.jsonl"
+_seg_raw = _rollout_bytes(_seg_meta)
+_seg_path.write_bytes(_seg_raw)
+_seg_delta = len(_seg_raw) - len(_rollout_bytes({"type": "session_meta", "payload": {
+    "id": _base_tid, "cwd": "/tmp/b",
+    "history_base": {"thread_id": _base_tid, "end_ordinal_exclusive": 5,
+                     "end_byte_offset": len(_base_raw) - _base_delta}}}))
+_leaf_meta = {"type": "session_meta", "payload": {
+    "id": _leaf_tid, "cwd": "/tmp/b", "creator_account_id": "acct-x",
+    "history_base": {"thread_id": _seg_rid, "end_ordinal_exclusive": 9,
+                     "end_byte_offset": len(_seg_raw)}}}
+_leaf_path = _ldir / f"rollout-2026-12-20T12-00-00-{_leaf_tid}.jsonl"
+_leaf_path.write_bytes(_rollout_bytes(_leaf_meta))
+make_state_db(_lsrc / "state_5.sqlite", [
+    {"id": _leaf_tid, "rollout_path": str(_leaf_path), "created_at": 3, "updated_at": 3,
+     "source": "cli", "model_provider": "openai", "cwd": "/tmp/b", "title": "leaf",
+     "sandbox_policy": "x", "approval_mode": "never", "creator_account_id": "acct-x"}])
+_res_lineage = cas.slot_migrate_session("slot-07", "slot-08", _leaf_tid)
+assert _res_lineage["ok"], _res_lineage
+assert _res_lineage["migrated_ids"] == [_leaf_tid], _res_lineage
+assert set(_res_lineage["migrated_rollouts"]) == {_seg_rid, _base_tid}, _res_lineage
+_dst_leaf = cas._slot_home("slot-08") / "sessions" / "2026" / "12" / "20" / _leaf_path.name
+_dst_seg = cas._slot_home("slot-08") / "sessions" / "2026" / "12" / "20" / _seg_path.name
+_dst_base = cas._slot_home("slot-08") / "sessions" / "2026" / "12" / "20" / _base_path.name
+assert _dst_leaf.exists() and _dst_seg.exists() and _dst_base.exists()
+for _p in (_dst_leaf, _dst_seg, _dst_base):
+    assert "creator_account_id" not in json.loads(_p.read_text().splitlines()[0])["payload"], _p
+_leaf_obj = json.loads(_dst_leaf.read_text().splitlines()[0])
+_seg_obj = json.loads(_dst_seg.read_text().splitlines()[0])
+assert _leaf_obj["payload"]["history_base"]["end_byte_offset"] == len(_seg_raw) - _seg_delta
+assert _seg_obj["payload"]["history_base"]["end_byte_offset"] == len(_base_raw) - _base_delta
+_con8 = sqlite3.connect(str(cas._slot_home("slot-08") / "state_5.sqlite"))
+assert _con8.execute("SELECT COUNT(*) FROM threads").fetchone()[0] == 1
+assert _con8.execute("SELECT COUNT(*) FROM threads WHERE id IN (?,?)", (_seg_rid, _base_tid)).fetchone()[0] == 0
+_con8.close()
+# A missing lineage rollout fails closed.
+_orphan_meta = {"type": "session_meta", "payload": {
+    "id": "dddddddd-1111-2222-3333-444444444444", "cwd": "/tmp/o",
+    "history_base": {"thread_id": "eeeeeeee-1111-2222-3333-444444444444",
+                     "end_ordinal_exclusive": 3, "end_byte_offset": 10}}}
+cas.slot_init("slot-09", email="i@example.test")
+cas.slot_init("slot-10", email="j@example.test")
+_osrc = cas._slot_home("slot-09")
+_odir = _osrc / "sessions" / "2026" / "12" / "20"
+_odir.mkdir(parents=True, exist_ok=True)
+_orphan_path = _odir / "rollout-2026-12-20T13-00-00-dddddddd-1111-2222-3333-444444444444.jsonl"
+_orphan_path.write_bytes(_rollout_bytes(_orphan_meta))
+make_state_db(_osrc / "state_5.sqlite", [
+    {"id": "dddddddd-1111-2222-3333-444444444444", "rollout_path": str(_orphan_path),
+     "created_at": 4, "updated_at": 4, "source": "cli", "model_provider": "openai",
+     "cwd": "/tmp/o", "title": "o", "sandbox_policy": "x", "approval_mode": "never"}])
+_res_orphan = cas.slot_migrate_session("slot-09", "slot-10", "dddddddd-1111-2222-3333-444444444444")
+assert not _res_orphan["ok"] and "lineage rollout missing" in _res_orphan["error"], _res_orphan
+
 # ---- host bulk import: pre-slot ~/.codex sessions into a slot ----
 _old_home = os.environ.get("HOME")
 try:

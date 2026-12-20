@@ -152,8 +152,9 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   Pre-slot host sessions are bulk-imported with `slot import-host`
   (`slot_import_host_sessions`: host threads rows -> destination slot via
   `slot_migrate_session("host", ...)`, skipping destination-existing ids
-  and rollouts modified within 10 min; `--dry-run` previews; the active
-  slot daemon is stopped/re-activated around a real import).
+  (use `--repair` to re-migrate them and refresh lineage/offsets) and
+  rollouts modified within 10 min; `--dry-run` previews; the active slot
+  daemon is stopped/re-activated around a real import).
 - `account_backend: "slot"` dispatches `official_providers`,
   `current_provider_id`, `cc_quota`/`_live_quota_raw`, `account_email`/
   `account_profile`, `account_cfg_for` (slot.json `enabled`/disabled marks),
@@ -169,12 +170,17 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   mode (mode signal only; auth/quota/switching are slot-native), and the
   migrated official cards stay in the CC Switch DB as that mode selector.
 - Cross-slot session handoff defaults to copying only the requested closed
-  session's rollout and `threads` row (plus fork-parent lineage if
-  referenced) into the destination slot
-  (`slot_migrate_sessions_on_switch=true`): strip
-  `creator_*`/`account_scoped` meta keys, propagate the parent's stripped-size
-  delta to child `history_base.end_byte_offset`, create missing schema from
-  source DDL, update `rollout_path`, back up both state DBs under
+  session's rollout and `threads` row (plus lineage) into the destination slot
+  (`slot_migrate_sessions_on_switch=true`): `session_meta.history_base.thread_id`
+  is a rollout id (the `_<rollout_id>` filename suffix, or the thread id for
+  base rollouts), so ancestors are resolved against `sessions/` +
+  `archived_sessions/` rollout filenames and copied file-only (no `threads`
+  row), recursing the chain; a ref naming a parent thread row (legacy fork)
+  still migrates that row. Strip `creator_*`/`account_scoped` meta keys from
+  leading `session_meta` lines, propagate the parent's stripped-size delta to
+  the child's `history_base.end_byte_offset` (only the first `session_meta`
+  header, which is what Codex reads), create missing schema from source DDL,
+  update `rollout_path`, back up both state DBs under
   `STATE_DIR/backups/slot-migrate-*` with a ledger. Setting
   `slot_migrate_sessions_on_switch=false` enables the safe handoff: before the
   switch, extract a bounded, redacted plain-text summary from the old slot

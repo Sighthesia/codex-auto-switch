@@ -2276,6 +2276,7 @@ def _slot_strip_creator_rollout(src_path, dst_path, parent_delta=0):
     dst_path.parent.mkdir(parents=True, exist_ok=True)
     changed = 0
     delta_bytes = 0
+    first_meta_seen = False
     with open(src_path, "rb") as fin, open(dst_path, "wb") as fout:
         for idx, raw in enumerate(fin):
             if idx < 5:
@@ -2286,13 +2287,18 @@ def _slot_strip_creator_rollout(src_path, dst_path, parent_delta=0):
                 if isinstance(obj, dict) and obj.get("type") == "session_meta":
                     pay = obj.get("payload")
                     modified = False
+                    is_first = not first_meta_seen
+                    first_meta_seen = True
                     if isinstance(pay, dict):
                         if any(k in pay for k in SLOT_CREATOR_KEYS):
                             for k in SLOT_CREATOR_KEYS:
                                 pay.pop(k, None)
                             modified = True
                         hb = pay.get("history_base")
-                        if isinstance(hb, dict) and isinstance(hb.get("end_byte_offset"), int):
+                        # Only the first session_meta is the rollout header Codex
+                        # reads for lineage; later session_meta lines are copied
+                        # parent context and must not have their offsets rewritten.
+                        if is_first and isinstance(hb, dict) and isinstance(hb.get("end_byte_offset"), int):
                             if parent_delta:
                                 new_off = hb["end_byte_offset"] - parent_delta
                                 if new_off < 0:
@@ -2313,23 +2319,55 @@ def _slot_strip_creator_rollout(src_path, dst_path, parent_delta=0):
         pass
     return changed, delta_bytes
 
+ROLLOUT_FILENAME_RE = re.compile(
+    r"^rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-([0-9a-fA-F-]{36})"
+    r"(?:_([0-9a-fA-F-]{36}))?\.jsonl$")
+
+
+def _rollout_file_ids(path):
+    """(thread_id, rollout_id) parsed from a canonical rollout filename."""
+    m = ROLLOUT_FILENAME_RE.match(Path(path).name)
+    if not m:
+        return None, None
+    return m.group(1), (m.group(2) or m.group(1))
+
+
+def _first_session_meta_payload(path):
+    """Payload of the leading session_meta line (Codex reads the first one)."""
+    with open(path, "rb") as fh:
+        for idx, raw in enumerate(fh):
+            if idx >= 5:
+                break
+            try:
+                obj = json.loads(raw.decode("utf-8", "ignore"))
+            except Exception:
+                break
+            if obj.get("type") == "session_meta":
+                return obj.get("payload") or {}
+            break
+    return {}
+
+
 def slot_migrate_session(src_slot, dst_slot, session_id, cfg=None):
     """Copy one closed session (rollout + threads row) into the destination slot.
 
     Never shares sessions/ or the whole state DB; only the requested session's
-    rollout (plus any fork-parent lineage) and threads rows are exported with
-    creator_* stripped and fork byte offsets corrected. Returns a result dict.
-    src_slot may be "host" to import from the host ~/.codex (pre-slot era
-    sessions) instead of another slot.
+    rollout, its paginated history lineage files (session_meta.history_base
+    references a rollout id, i.e. the `_<rollout_id>` filename suffix or the
+    thread id for base rollouts) and, for legacy forks, parent threads rows
+    are exported with creator_* stripped and history_base byte offsets
+    corrected. Lineage ancestor rollout files are copied file-only (no
+    threads row), matching Codex's file-based lineage resolution. Returns a
+    result dict. src_slot may be "host" to import from the host ~/.codex
+    (pre-slot era sessions) instead of another slot.
     """
     src_home = (Path.home() / ".codex") if src_slot == "host" else _slot_home(src_slot)
     dst_home = _slot_home(dst_slot)
     src_db = src_home / "state_5.sqlite"
     dst_db = dst_home / "state_5.sqlite"
-    src_sessions = src_home / "sessions"
     result = {"ok": False, "session_id": session_id, "src": src_slot,
               "dst": dst_slot, "backup_dir": None, "creator_lines_cleaned": 0,
-              "migrated_ids": []}
+              "migrated_ids": [], "migrated_rollouts": []}
     if not src_db.exists():
         result["error"] = "source state_5.sqlite missing"
         return result
@@ -2338,13 +2376,35 @@ def slot_migrate_session(src_slot, dst_slot, session_id, cfg=None):
     if dst_db.exists():
         _slot_sqlite_backup(dst_db, backup_dir / f"{dst_slot}-state_5.sqlite")
     result["backup_dir"] = str(backup_dir)
-    seen = set()
-    deltas = {}
+    seen_rows = set()
+    seen_rollouts = set()
+    deltas = {}          # rollout id (or legacy thread id) -> stripped byte delta
+    rollout_index = None  # rollout_id -> (src_path, root subdir name)
 
-    def _migrate_one(sid):
-        if sid in seen:
-            return True, 0, ""
-        seen.add(sid)
+    def _index():
+        nonlocal rollout_index
+        if rollout_index is not None:
+            return rollout_index
+        idx = {}
+        for sub in ("sessions", "archived_sessions"):
+            root = src_home / sub
+            if not root.exists():
+                continue
+            for p in root.glob("**/rollout-*.jsonl"):
+                _tid, rid = _rollout_file_ids(p)
+                if rid and rid not in idx:
+                    idx[rid] = (p, sub)
+        rollout_index = idx
+        return idx
+
+    def _dst_path_for(src_path, sub):
+        try:
+            rel = src_path.resolve().relative_to((src_home / sub).resolve())
+        except Exception:
+            rel = Path("migrated") / src_path.name
+        return dst_home / sub / rel
+
+    def _source_row(sid):
         con = sqlite3.connect(f"file:{src_db}?mode=ro", uri=True)
         con.row_factory = sqlite3.Row
         try:
@@ -2352,46 +2412,82 @@ def slot_migrate_session(src_slot, dst_slot, session_id, cfg=None):
             cols = [r[1] for r in con.execute("PRAGMA table_info(threads)").fetchall()]
         finally:
             con.close()
+        return row, cols
+
+    def _migrate_segment(src_path, sub, rid):
+        """Copy one lineage ancestor rollout file (no threads row)."""
+        if rid in deltas:
+            return True, deltas[rid], ""
+        if rid in seen_rollouts:
+            return False, 0, "lineage cycle"
+        seen_rollouts.add(rid)
+        try:
+            meta = _first_session_meta_payload(src_path)
+        except OSError as e:
+            return False, 0, f"lineage read failed: {e}"
+        hb = meta.get("history_base") if isinstance(meta.get("history_base"), dict) else {}
+        parent_ref = str(hb.get("thread_id") or "")
+        okp, parent_delta, errp = _resolve_parent(parent_ref, rid)
+        if not okp:
+            return False, 0, f"lineage parent failed: {errp}"
+        dst_path = _dst_path_for(src_path, sub)
+        _slot_ensure_dir(dst_path.parent, 0o700)
+        try:
+            cleaned, delta = _slot_strip_creator_rollout(
+                src_path, dst_path, parent_delta=parent_delta)
+        except Exception as e:
+            return False, 0, f"lineage copy failed: {type(e).__name__}: {e}"
+        deltas[rid] = delta
+        result["creator_lines_cleaned"] += cleaned
+        result["migrated_rollouts"].append(rid)
+        return True, delta, ""
+
+    def _resolve_parent(ref, own_rid):
+        """Migrate the lineage parent named by history_base.thread_id `ref`."""
+        if not ref or (own_rid and ref == own_rid):
+            return True, 0, ""
+        if ref in deltas:
+            return True, deltas[ref], ""
+        if ref in seen_rollouts:
+            return False, 0, "lineage cycle"
+        hit = _index().get(ref)
+        if hit:
+            p, sub = hit
+            return _migrate_segment(p, sub, ref)
+        # Legacy fork: history_base.thread_id names a parent thread row.
+        row, _cols = _source_row(ref)
+        if row:
+            return _migrate_row(ref)
+        return False, 0, f"lineage rollout missing: {ref}"
+
+    def _migrate_row(sid):
+        if sid in seen_rows:
+            return True, deltas.get(sid, 0), ""
+        seen_rows.add(sid)
+        row, cols = _source_row(sid)
         if not row:
             return False, 0, "session not found in source slot"
         rec = dict(row)
         rollout_src = Path(rec.get("rollout_path") or "")
         if not rollout_src.exists():
             return False, 0, "rollout file missing"
-        # Inspect leading meta for a fork parent; migrate the lineage first
-        # so offsets stay valid in the destination CODEX_HOME.
-        parent_id, parent_delta = None, 0
         try:
-            with open(rollout_src, "rb") as fh:
-                for idx, raw in enumerate(fh):
-                    if idx >= 5:
-                        break
-                    try:
-                        obj = json.loads(raw.decode("utf-8", "ignore"))
-                    except Exception:
-                        break
-                    if obj.get("type") != "session_meta":
-                        break
-                    hb = (obj.get("payload") or {}).get("history_base")
-                    if isinstance(hb, dict) and hb.get("thread_id") and hb.get("thread_id") != sid:
-                        parent_id = str(hb["thread_id"])
-                        break
+            meta = _first_session_meta_payload(rollout_src)
         except OSError as e:
             return False, 0, f"rollout read failed: {e}"
-        if parent_id:
-            if parent_id in deltas:
-                parent_delta = deltas[parent_id]
-            else:
-                okp, pd, errp = _migrate_one(parent_id)
-                if not okp:
-                    return False, 0, f"fork parent migration failed: {errp}"
-                deltas[parent_id] = pd
-                parent_delta = pd
+        _tid, own_rid = _rollout_file_ids(rollout_src)
+        hb = meta.get("history_base") if isinstance(meta.get("history_base"), dict) else {}
+        parent_ref = str(hb.get("thread_id") or "")
+        okp, parent_delta, errp = _resolve_parent(parent_ref, own_rid or sid)
+        if not okp:
+            return False, 0, f"fork parent migration failed: {errp}"
+        sub = "sessions"
         try:
-            rel = rollout_src.resolve().relative_to(src_sessions.resolve())
+            rollout_src.resolve().relative_to((src_home / "archived_sessions").resolve())
+            sub = "archived_sessions"
         except Exception:
-            rel = Path("migrated") / rollout_src.name
-        rollout_dst = dst_home / "sessions" / rel
+            pass
+        rollout_dst = _dst_path_for(rollout_src, sub)
         _slot_ensure_dir(rollout_dst.parent, 0o700)
         try:
             cleaned, delta = _slot_strip_creator_rollout(rollout_src, rollout_dst,
@@ -2399,6 +2495,8 @@ def slot_migrate_session(src_slot, dst_slot, session_id, cfg=None):
         except Exception as e:
             return False, 0, f"rollout copy failed: {type(e).__name__}: {e}"
         deltas[sid] = delta
+        if own_rid:
+            deltas[own_rid] = delta
         try:
             _slot_ensure_state_schema(src_db, dst_db)
             rec["rollout_path"] = str(rollout_dst)
@@ -2425,7 +2523,7 @@ def slot_migrate_session(src_slot, dst_slot, session_id, cfg=None):
         result["rollout_dst"] = str(rollout_dst)
         return True, delta, ""
 
-    ok, _delta, err = _migrate_one(session_id)
+    ok, _delta, err = _migrate_row(session_id)
     if not ok:
         result["error"] = err
         return result
@@ -2434,21 +2532,24 @@ def slot_migrate_session(src_slot, dst_slot, session_id, cfg=None):
     result["ok"] = True
     return result
 
+
 def slot_import_host_sessions(dst_slot, cfg=None, dry_run=False,
-                              recent_skip_sec=600, progress=None):
+                              recent_skip_sec=600, progress=None,
+                              repair_existing=False):
     """Bulk-import pre-slot host ~/.codex sessions into a destination slot.
 
-    Iterates host threads rows; skips ids already in the destination and
+    Iterates host threads rows; skips ids already in the destination (unless
+    repair_existing, which re-migrates them to refresh lineage/offsets) and
     sessions whose rollout was modified within recent_skip_sec (likely
     still open in a host client). Each import reuses slot_migrate_session
-    (backup, creator strip, fork-parent lineage + offset correction).
+    (backup, creator strip, paginated history lineage + offset correction).
     Returns a summary dict; per-session failures are collected, not raised.
     """
     cfg = cfg if cfg is not None else (CFG or {})
     src_db = Path.home() / ".codex" / "state_5.sqlite"
     dst_db = _slot_home(dst_slot) / "state_5.sqlite"
     summary = {"dst": dst_slot, "dry_run": bool(dry_run), "total": 0,
-               "migrated": [], "skipped_existing": 0,
+               "migrated": [], "repaired": [], "skipped_existing": 0,
                "skipped_recent": [], "failed": [], "bytes": 0}
     if not src_db.exists():
         summary["error"] = "host state_5.sqlite missing"
@@ -2474,7 +2575,8 @@ def slot_import_host_sessions(dst_slot, cfg=None, dry_run=False,
     now = time.time()
     done = 0
     for sid, rollout_path in rows:
-        if sid in dst_ids:
+        existing = sid in dst_ids
+        if existing and not repair_existing:
             summary["skipped_existing"] += 1
             continue
         rp = Path(rollout_path or "")
@@ -2491,11 +2593,12 @@ def slot_import_host_sessions(dst_slot, cfg=None, dry_run=False,
             continue
         summary["bytes"] += st.st_size
         if dry_run:
-            summary["migrated"].append(sid)
+            (summary["repaired"] if existing else summary["migrated"]).append(sid)
             continue
         res = slot_migrate_session("host", dst_slot, sid, cfg=cfg)
         if res.get("ok"):
-            summary["migrated"].extend(res.get("migrated_ids") or [sid])
+            target = summary["repaired"] if existing else summary["migrated"]
+            target.extend(res.get("migrated_ids") or [sid])
             dst_ids.update(res.get("migrated_ids") or [sid])
         else:
             summary["failed"].append((sid, res.get("error") or "unknown error"))
@@ -2760,9 +2863,10 @@ def cmd_slot(args):
         # 批量导入宿主旧会话（pre-slot 时代）到指定槽位，默认当前激活槽位。
         sid = _opt("--slot") or pos[0] if pos else (_opt("--slot") or _slot_active() or "slot-01")
         if not SLOT_ID_RE.match(str(sid)):
-            print(f"用法: slot import-host [--slot <slot-id>] [--dry-run]（非法槽位 {sid!r}）", file=sys.stderr)
+            print(f"用法: slot import-host [--slot <slot-id>] [--dry-run] [--repair]（非法槽位 {sid!r}）", file=sys.stderr)
             return 2
         dry = _flag("--dry-run")
+        repair = _flag("--repair")
         meta = _load_slot_meta(sid)
         if meta is None:
             print(f"槽位不存在: {sid}", file=sys.stderr)
@@ -2777,7 +2881,8 @@ def cmd_slot(args):
         try:
             def _prog(done, total):
                 print(f"  已处理 {done}/{total} …", flush=True)
-            summary = slot_import_host_sessions(sid, cfg, dry_run=dry, progress=_prog)
+            summary = slot_import_host_sessions(sid, cfg, dry_run=dry,
+                                                progress=_prog, repair_existing=repair)
         finally:
             if stopped:
                 ok_act, det = slot_activate(sid, cfg, None, migrate_sessions=[])
@@ -2785,8 +2890,8 @@ def cmd_slot(args):
         print(json.dumps(summary, ensure_ascii=False, indent=1)[:4000])
         if summary.get("error"):
             return 1
-        print(f"完成: 导入 {len(summary['migrated'])} 条，跳过(已存在) "
-              f"{summary['skipped_existing']} 条，跳过(近期活跃) "
+        print(f"完成: 导入 {len(summary['migrated'])} 条，修复 {len(summary.get('repaired') or [])} 条，"
+              f"跳过(已存在) {summary['skipped_existing']} 条，跳过(近期活跃) "
               f"{len(summary['skipped_recent'])} 条，失败 {len(summary['failed'])} 条"
               + ("（dry-run，未实际导入）" if dry else ""))
         return 0 if not summary["failed"] else 1
