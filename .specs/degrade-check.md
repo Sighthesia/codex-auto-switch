@@ -2,7 +2,11 @@
 
 按 `skills/codex-account-check/SKILL.md` 三层判据做工具：连接层（延迟/过载）、
 指纹层（Dubias 数值指纹，官方 `lmfpd` CLI 判定，不自造统计口径）、能力层
-（luna 与旗舰同题差分），并新增持久化模式层：对 astra ≥ 6.3（默认
+（luna 与旗舰同题差分），并新增音频输入层与持久化模式层。音频层向
+`gpt-6.3-astra`（Astra ≥ 6.3）发送 1 秒 WAV `input_audio`；HTTP 400
+`Audio input is not supported by this model.`（或 `audio_input_unavailable`）
+说明请求被路由到不支持音频的 `gpt-5.6-luna` 池，直接判降智并跳过后续所有层。
+持久化模式层：对 astra ≥ 6.3（默认
 `gpt-6.3-astra`）分别发送 `reasoning.effort=disabled`（GPT-6.3 Astra 新增
 persistent 思考强度的线上取值）与 `high`；被降智账号会被路由到不支持 disabled 的
 luna 池并返回 `unsupported_value`，persistent 无法使用即判降智；被标记的账号
@@ -41,7 +45,7 @@ capacity，直接判降智（高思考强度探针可捕获 disabled 探测恢�
 | 键 | 默认 | 说明 |
 |---|---|---|
 | `degrade_check_on_switch` | `true` | 每次成功切号后自动检测一次 |
-| `degrade_check_level` | `"latency"` | `latency`/`fingerprint`/`full`（仍只测一个模型） |
+| `degrade_check_level` | `"latency"` | `latency`/`audio`/`fingerprint`/`full`（仍只测一个模型） |
 | `degrade_check_models` | `[]` | 检测模型列表（可多选，均配 luna 对照；空=自动最新旗舰） |
 | `degrade_check_model` | `null` | 旧单模型键（仍兼容，加载时迁移进 models） |
 | `degrade_check_runs` | `2` | 指纹采样条数 1–3（3 才有置信分） |
@@ -64,7 +68,8 @@ capacity，直接判降智（高思考强度探针可捕获 disabled 探测恢�
 ## 手动命令
 
 ```bash
-codex-auto-switch check                 # 全量四层（串行）
+codex-auto-switch check                 # 全量五层（串行）
+codex-auto-switch check audio           # 仅音频输入层（astra ≥ 6.3）
 codex-auto-switch check latency [模型...]
 codex-auto-switch check fingerprint <模型...> [--runs N] [--no-control]
 codex-auto-switch check capability [模型...]
@@ -136,3 +141,15 @@ codex-auto-switch-degrade --plan --level full --trigger tui-manual --json
       被标记（不等 `task_complete`），自动标注、停用并切号；无 session 绑定的 pane
       先按 cwd 自愈解析并回绑。检测入口跨进程单飞 + 最小间隔，探针串行并设请求
       间隔；被跳过时不发任何请求。
+- [x] AC-15 音频输入层：仅对 Astra ≥ 6.3（如 `gpt-6.3-astra`）发送 1 秒 8kHz
+      单声道 WAV `input_audio`（进程内生成 `data:audio/wav;base64,` data URL 并缓存）。
+      200 且无错误 → 音频输入可用；400 `Audio input is not supported by this model.`
+      / `audio_input_unavailable` / `Audio input is not available.` → 请求实际被路由
+      到不支持音频的 luna 池，判降智；`server_is_overloaded` / Selected model is at
+      capacity → 账号已被标记，判降智；401/403、`token_revoked`、其他 400 与网络
+      错误只记 inconclusive，绝不判成不支持音频。`full` 默认先跑音频层，命中即
+      写入 `layers.audio` + `verdict=degraded` + `skipped_after_audio=true` 并立即
+      返回，不再发连接/指纹/能力/持久化探针；`audio` 可单独跑，无适用模型时前置
+      失败（退出码 2）。CLI 报告与 TUI 证据面板分行展示（✓ 可用 / ✕ 拒绝或已标记
+      判降智 / ▲ 无法确认），早停时提示后续层级未执行。单测覆盖 WAV 解析、Astra
+      门槛、错误分类、早停/继续/独立层与报告冒烟；`py_compile` 与全量 tests 通过。

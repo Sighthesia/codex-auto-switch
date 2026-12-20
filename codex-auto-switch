@@ -104,7 +104,7 @@ DEFAULT_CONFIG = {
     "auto_switch_on_capacity": True,  # switch away when the account is flagged (at capacity)
     "auto_switch_on_degraded": False,  # degraded verdict: mark+disable only; switch only when true
     "pause_on_non_official": True,  # current provider not official (e.g. third-party relay): pause watcher
-    "degrade_check_level": "full",  # latency | fingerprint | full
+    "degrade_check_level": "full",  # latency | audio | fingerprint | full
     "degrade_check_models": [],  # ticked target models; [] = auto newest flagship + luna control
     "degrade_check_model": None,  # legacy single-model key (migrated into degrade_check_models)
     "degrade_check_runs": 2,  # fingerprint samples 1-3 (3 needed for confidence)
@@ -137,7 +137,7 @@ BOOL_KEYS = ("auto_switch", "auto_continue", "restart_daemon", "exit_when_idle",
              "auto_switch_on_limit", "auto_switch_on_capacity",
              "auto_switch_on_degraded", "pause_on_non_official",
              "relogin_no_restart_gui", "slot_migrate_sessions_on_switch")
-DEGRADE_LEVELS = ("latency", "fingerprint", "full")
+DEGRADE_LEVELS = ("latency", "audio", "fingerprint", "full")
 INT_RANGES = {
     "min_five_hour_remaining": (0, 100), "min_weekly_remaining": (0, 100),
     "max_switches_per_hour": (0, 100), "poll_sec": (5, 3600),
@@ -7773,8 +7773,9 @@ def _trigger_label(trigger, zh=True):
 
 def _kind_label(kind, zh=True):
     labels = {
-        "full": ("四层全量", "full"),
+        "full": ("五层全量", "full"),
         "latency": ("连接层", "latency"),
+        "audio": ("音频层", "audio"),
         "fingerprint": ("指纹层", "fingerprint"),
         "capability": ("能力层", "capability"),
         "persistent": ("持久化模式", "persistent"),
@@ -7786,13 +7787,15 @@ def _kind_label(kind, zh=True):
 def _reason_ui(reason):
     s = str(reason or "")
     if any(k in s for k in ("降智证据", "判 luna", "互相印证", "过载体", "同题同错",
-                            "判降智", "persistent 不可用", "已被标记", "at capacity")):
+                            "判降智", "persistent 不可用", "已被标记", "at capacity",
+                            "音频层命中", "不支持音频输入")):
         return "✕", "err_bold"
     if any(k in s for k in ("无官方判定", "无法", "作废", "失败", "无模型成功")):
         return "▲", "warn"
     if any(k in s for k in ("不判降智", "不符", "混淆", "无 luna 对照")):
         return "•", "muted"
-    if any(k in s for k in ("通过", "可信", "正常", "成功", "全对", "persistent 可用")):
+    if any(k in s for k in ("通过", "可信", "正常", "成功", "全对", "persistent 可用",
+                            "音频输入可用")):
         return "✓", "ok"
     if "综合:" in s:
         return "•", "accent_bold"
@@ -7864,6 +7867,33 @@ def format_check_evidence_rich(ev, lang="zh"):
             if err and st != 200:
                 line += f" · {t('错误', 'err')}={str(err)[:100]}"
             rows.append((line, ms))
+
+    aud = layers.get("audio")
+    if aud:
+        rows.append(("", "muted"))
+        rows.append((f"── {t('音频层', 'Audio')} · input_audio ──", "accent_bold"))
+        for r in aud.get("rows") or []:
+            m = str(r.get("model") or r.get("model_req") or "?")
+            oc = r.get("outcome")
+            if oc == "ok":
+                ai, as_, atag = "✓", "ok", t("音频输入可用", "audio input available")
+            elif oc == "unsupported":
+                ai, as_, atag = "✕", "err_bold", t("input_audio 被拒绝（路由到 luna 池，判降智）",
+                                                    "input_audio rejected (routed to luna, degraded)")
+            elif oc == "capacity":
+                ai, as_, atag = "✕", "err_bold", t("Selected model is at capacity（已被标记，判降智）",
+                                                    "Selected model is at capacity (flagged, degraded)")
+            else:
+                ai, as_, atag = "▲", "warn", t("无法确认（网络/鉴权/异常）", "inconclusive (network/auth/error)")
+            line = (f"  {ai} {m:<18} {t('状态', 'status')}={r.get('status')} · "
+                    f"{t('总', 'total')}={r.get('ms')}ms → {atag}")
+            if oc in ("unsupported", "capacity"):
+                err = re.sub(r"\s+", " ", str(r.get("error_body") or r.get("sse_error") or "")).strip()[:100]
+                if err:
+                    line += f" · {err}"
+            rows.append((line, as_))
+    if ev.get("skipped_after_audio"):
+        rows.append((f"  ▲ {t('音频层已命中, 后续层级未执行', 'Audio hit; remaining layers skipped')}", "warn"))
 
     fp = layers.get("fingerprint")
     if fp:

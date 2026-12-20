@@ -9,7 +9,7 @@ The tool is stdlib-only. Tokens are read-only and never printed; probes run
 strictly serially. Evidence JSON is written under STATE_DIR/checks/.
 
 Usage:
-  codex-auto-switch-degrade [latency|fingerprint|capability|persistent|full] [models...]
+  codex-auto-switch-degrade [latency|audio|fingerprint|capability|persistent|full] [models...]
   codex-auto-switch-degrade --plan --level full --trigger tui-manual \
       --config ~/.config/codex-auto-switch/config.json
   codex-auto-switch-degrade --plan --level full --json   # machine-readable
@@ -22,15 +22,20 @@ Exit codes: 0 healthy/inconclusive, 1 degraded verdict, 2 prerequisite error,
 from __future__ import annotations
 
 import argparse
+import base64
+import io
 import json
+import math
 import os
 import re
 import shutil
 import socket
 import statistics
+import struct
 import subprocess
 import sys
 import time
+import wave
 import urllib.error
 import urllib.request
 from datetime import datetime
@@ -77,7 +82,8 @@ DEGRADE_DEFAULTS = {
     "slot_shared_proxy_url": None,
     "slot_gateway_health_timeout_sec": 2,
 }
-DEGRADE_LEVELS = ("latency", "fingerprint", "full")
+DEGRADE_LEVELS = ("latency", "audio", "fingerprint", "full")
+_AUDIO_DATA_URL = None
 DEGRADE_LOCK_FILE = STATE_DIR / "degrade-check.lock"
 DEGRADE_LAST_FILE = STATE_DIR / "degrade-check-last.json"
 DEGRADE_ENV_LOCKED = "CODEX_AUTO_SWITCH_DEGRADE_LOCKED"
@@ -92,10 +98,11 @@ def describe():
             {"key": "degrade_check_on_switch", "type": "bool", "default": True,
              "label": {"zh": "切号后自动检测", "en": "Check after switch"}},
             {"key": "degrade_check_level", "type": "enum",
-             "options": ["latency", "fingerprint", "full"], "default": "full",
+             "options": ["latency", "audio", "fingerprint", "full"], "default": "full",
              "labels": {"latency": {"zh": "连接层", "en": "Connectivity"},
+                        "audio": {"zh": "音频层", "en": "Audio"},
                         "fingerprint": {"zh": "指纹层", "en": "Fingerprint"},
-                        "full": {"zh": "全量（四层）", "en": "Full (4 layers)"}},
+                        "full": {"zh": "全量（五层）", "en": "Full (5 layers)"}},
              "label": {"zh": "自动检测层级", "en": "Auto-check level"}},
             {"key": "degrade_check_runs", "type": "int", "min": 1, "max": 3, "step": 1,
              "default": 2, "label": {"zh": "指纹采样数", "en": "Fingerprint samples"}},
@@ -509,12 +516,19 @@ def _pace_probe_after():
 
 
 def _codex_probe(opener, token, account, originator, model, prompt,
-                 effort="low", max_out=64, timeout=180):
-    """One streaming Responses call; records status/ttft/model_resp/text."""
+                 effort="low", max_out=64, timeout=180, audio_url=None):
+    """One streaming Responses call; records status/ttft/model_resp/text.
+
+    When audio_url is given, an input_audio part is appended so audio-capable
+    models (Astra >= 6.3) accept it and non-audio models reject it.
+    """
     _pace_probe_before()
+    content = [{"type": "input_text", "text": prompt}]
+    if audio_url:
+        content.append({"type": "input_audio", "audio_url": audio_url})
     body = {"model": model, "store": False, "stream": True,
             "instructions": "You are a helpful assistant.",
-            "input": [{"role": "user", "content": [{"type": "input_text", "text": prompt}]}],
+            "input": [{"role": "user", "content": content}],
             "reasoning": {"effort": effort}, "max_output_tokens": max_out}
     req = urllib.request.Request(DEGRADE_URL, data=json.dumps(body).encode(), headers={
         "Authorization": f"Bearer {token}", "ChatGPT-Account-ID": account,
@@ -785,6 +799,93 @@ def _persistent_verdict(rows):
     return bad, notes
 
 
+def _audio_data_url():
+    """Tiny valid WAV data URL used to test audio-input support."""
+    global _AUDIO_DATA_URL
+    if _AUDIO_DATA_URL is None:
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(8000)
+            frames = b"".join(
+                struct.pack("<h", int(12000 * math.sin(2 * math.pi * 440 * i / 8000)))
+                for i in range(8000))
+            w.writeframes(frames)
+        _AUDIO_DATA_URL = ("data:audio/wav;base64,"
+                           + base64.b64encode(buf.getvalue()).decode())
+    return _AUDIO_DATA_URL
+
+
+def _supports_audio(model):
+    """Only Astra >= 6.3 currently supports input_audio on the Codex backend."""
+    v = _model_version_tier(model)
+    if not v:
+        return False
+    major, minor, tier = v
+    return tier == "astra" and (major, minor) >= (6, 3)
+
+
+def _audio_outcome(row):
+    if _is_overloaded(row):
+        return "capacity"
+    blob = " ".join(str(row.get(k) or "") for k in
+                    ("error_body", "sse_error", "error")).lower()
+    status = row.get("status")
+    if status == 400 and ("audio input is not supported" in blob
+                          or "audio_input_unavailable" in blob
+                          or "audio input is not available" in blob):
+        return "unsupported"
+    if status == 200 and not row.get("sse_error") and not row.get("error"):
+        return "ok"
+    return "inconclusive"
+
+
+def _check_audio(opener, token, account, originator, models, progress=None):
+    rows = []
+    url = _audio_data_url()
+    for i, m in enumerate(models):  # serial
+        if progress:
+            progress(f"音频层 {i + 1}/{len(models)}: {m}")
+        r = _codex_probe(opener, token, account, originator, m, "只回答ok",
+                         effort="low", max_out=16, timeout=90, audio_url=url)
+        r["model"] = m
+        r["outcome"] = _audio_outcome(r)
+        r.pop("text", None)
+        rows.append(r)
+    return rows
+
+
+def _audio_verdict(rows):
+    """Returns (models rejecting audio / flagged, notes).
+
+    Astra >= 6.3 is the only model that accepts audio input. If it rejects
+    input_audio with the unsupported-audio error, the request was routed to
+    the luna pool -> degraded, and the remaining layers can be skipped.
+    """
+    bad, notes = set(), []
+    for r in rows:
+        m = r.get("model") or r.get("model_req")
+        oc = r.get("outcome")
+        if oc == "unsupported":
+            bad.add(m)
+            err = re.sub(r"\s+", " ", str(r.get("error_body") or r.get("sse_error") or ""))[:160]
+            notes.append(f"音频层 {m}: input_audio 被拒绝（不支持音频输入）"
+                         f"—— 该模型实际被路由到不支持音频的 luna 池, 判降智 [{err}]")
+        elif oc == "capacity":
+            bad.add(m)
+            notes.append(f"音频层 {m}: 出现 Selected model is at capacity"
+                         f"（server_is_overloaded）—— 账号已被标记, 判降智")
+        elif oc == "ok":
+            notes.append(f"音频层 {m}: input_audio 被接受（音频输入可用）")
+        else:
+            notes.append(f"音频层 {m}: 无法确认（status={r.get('status')} "
+                         f"网络/鉴权/参数异常），不计入判定")
+    if not rows:
+        notes.append("音频层: 无适用模型")
+    return bad, notes
+
+
 def _latency_verdict(rows):
     if not rows:
         return "inconclusive", ["连接层: 无样本"]
@@ -902,7 +1003,7 @@ def run_degrade_check(kind="full", models=None, source="codex", runs=2, count=25
           "layers": {}, "verdict": None, "reasons": []}
     if slot_id:
         ev["slot_id"] = slot_id
-    lat_models = fp_models = cap_models = persist_models = None
+    lat_models = fp_models = cap_models = persist_models = audio_models = None
     if single_model:
         _dsel = _degrade_selected_models(cfg)
         flagship = (models[0] if models else (_dsel[0] if _dsel else None)
@@ -913,11 +1014,22 @@ def run_degrade_check(kind="full", models=None, source="codex", runs=2, count=25
         lat_models = fp_models = cap_models = [flagship]
         if _supports_persistent(flagship):
             persist_models = [flagship]
+        if _supports_audio(flagship):
+            audio_models = [flagship]
         luna = _pick_luna(catalog()) if not models else _pick_luna(models)
     else:
         luna = None
         if kind == "latency":
             lat_models = list(models or catalog())
+        elif kind == "audio":
+            base = list(models or [])
+            if not base:
+                base = [_pick_flagship(catalog())]
+            audio_models = _dedup([m for m in base if _supports_audio(m)])
+            if not audio_models:
+                raise _CheckUnavailable(
+                    "audio 模式仅适用于 Astra ≥ 6.3 模型（如 gpt-6.3-astra）")
+            luna = _pick_luna(catalog()) if not models else _pick_luna(base)
         elif kind == "fingerprint":
             fp_models = list(models or [_pick_flagship(catalog())])
         elif kind == "capability":
@@ -940,9 +1052,36 @@ def run_degrade_check(kind="full", models=None, source="codex", runs=2, count=25
             fp_models = _dedup([m for m in base if m != luna] or [_pick_flagship(base)])
             cap_models = _dedup([luna] + fp_models)
             persist_models = [m for m in fp_models if _supports_persistent(m)]
+            audio_models = [m for m in fp_models if _supports_audio(m)]
     if luna is None:
         luna = LUNA_MODEL
     reasons = []
+    if audio_models:
+        arows = _check_audio(opener, token, account, originator, audio_models, progress)
+        ev["layers"]["audio"] = {"rows": arows, "models": audio_models,
+                                 "probe": "input_audio (WAV)"}
+        abad, ar = _audio_verdict(arows)
+        reasons += ar
+        if abad:
+            verdict = "degraded"
+            reasons.append("综合: 音频层命中——Astra 被路由到不支持音频输入的 luna 池, 跳过后续测试")
+            ev["verdict"] = verdict
+            ev["reasons"] = reasons
+            ev["skipped_after_audio"] = True
+            path = _save_check_evidence(ev, out_path) if save else None
+            return ev, path
+        if kind == "audio":
+            verdict = ("healthy" if arows and all(r.get("outcome") == "ok" for r in arows)
+                       else "inconclusive")
+            ev["verdict"] = verdict
+            ev["reasons"] = reasons
+            path = _save_check_evidence(ev, out_path) if save else None
+            return ev, path
+    elif kind == "audio":
+        raise _CheckUnavailable(
+            "audio 模式仅适用于 Astra ≥ 6.3 模型（如 gpt-6.3-astra）")
+    elif kind == "full":
+        reasons.append("音频层: 无 Astra ≥ 6.3 目标，跳过音频输入检测")
     lat_v = None
     flagged, matched, control_ok = set(), set(), None
     if lat_models is not None:
@@ -1048,6 +1187,30 @@ def _print_check_report(ev, path):
                 ri, rc = "•", "0"
             print(f"  {c(rc, ri)} {r}")
     layers = ev.get("layers") or {}
+    aud = layers.get("audio")
+    if aud:
+        arows = aud.get("rows") or []
+        print(f"── 音频层（{len(arows)} 个模型，input_audio）──")
+        for r in arows:
+            oc = r.get("outcome")
+            if oc == "ok":
+                ai, ac, atag = "✓", "32", "音频输入可用"
+            elif oc == "unsupported":
+                ai, ac, atag = "✕", "1;31", "input_audio 被拒绝（路由到 luna 池，判降智）"
+            elif oc == "capacity":
+                ai, ac, atag = "✕", "1;31", "Selected model is at capacity（已被标记，判降智）"
+            else:
+                ai, ac, atag = "▲", "33", "无法确认（网络/鉴权/异常）"
+            line = (f"{c(ac, ai)} {str(r.get('model') or r.get('model_req') or '?'):16s} "
+                    f"status={r.get('status')} ms={r.get('ms')} → {atag}")
+            if oc in ("unsupported", "capacity"):
+                err = re.sub(r"\s+", " ",
+                             str(r.get("error_body") or r.get("sse_error") or "")).strip()
+                if err:
+                    line += f"  [{err[:120]}]"
+            print("  " + line)
+        if ev.get("skipped_after_audio"):
+            print("  " + c("33", "▲ 音频层已命中, 后续层级未执行"))
     lat = layers.get("latency")
     if lat:
         print(f"── 连接层（{len(lat.get('rows') or [])} 个模型）──")
@@ -1165,16 +1328,16 @@ def _print_check_report(ev, path):
 
 
 def main(argv=None):
-    kinds = ("latency", "fingerprint", "capability", "persistent", "full")
+    kinds = ("latency", "audio", "fingerprint", "capability", "persistent", "full")
     kind, rest = "full", list(sys.argv[1:] if argv is None else argv)
     if rest and rest[0] in kinds:
         kind, rest = rest[0], rest[1:]
     ap = argparse.ArgumentParser(
         prog="codex-auto-switch-degrade",
-        description="Codex 降智检测（连接层/指纹层/能力层，串行探针，令牌只读不打印）")
+        description="Codex 降智检测（连接层/音频层/指纹层/能力层/持久化模式，串行探针，令牌只读不打印）")
     ap.add_argument("models", nargs="*", help="模型名（缺省按子命令选默认集）")
     ap.add_argument("--level", choices=kinds, default=None,
-                    help="检测层级（等价于位置参数 latency|fingerprint|capability|full）")
+                    help="检测层级（等价于位置参数 latency|audio|fingerprint|capability|persistent|full）")
     ap.add_argument("--plan", action="store_true",
                     help="按配置的检测模型（空=自动旗舰）选择模型，而不是命令行模型")
     ap.add_argument("--describe", action="store_true",
