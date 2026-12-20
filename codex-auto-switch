@@ -1682,31 +1682,15 @@ def slot_daemon_running(slot_id, cfg=None):
     d = slot_daemon_info(slot_id, cfg)
     return bool(d and d.get("status") == "running")
 
-def _slot_publish_host_control(slot_id, host_home=None):
-    """Repoint the host ~/.codex control-socket symlink at this slot's daemon.
-
-    Normal Codex clients keep using their default CODEX_HOME but discover the
-    daemon through $CODEX_HOME/app-server-control/app-server-control.sock.
-    Publishing the active slot's socket target there lets existing TUI/CLI
-    clients reconnect after a slot switch without restarting them.
-    """
-    link_src = _slot_home(slot_id) / "app-server-control" / "app-server-control.sock"
-    try:
-        target = os.readlink(link_src) if link_src.is_symlink() else ""
-    except OSError:
-        target = ""
-    if not target or not os.path.exists(target):
-        log(f"WARN slot {slot_id} control socket link/target missing; host link unchanged")
-        return False
-    link = (Path(host_home) if host_home is not None else Path.home()) \
-        / ".codex" / "app-server-control" / "app-server-control.sock"
+def _slot_atomic_symlink(target, link):
+    """Atomically replace `link` with a symlink to `target` (same dir tmp)."""
     try:
         link.parent.mkdir(parents=True, exist_ok=True)
         try:
             os.chmod(link.parent, 0o700)
         except OSError:
             pass
-        tmp = link.parent / f".control.sock.tmp.{os.getpid()}"
+        tmp = link.parent / f".link.tmp.{os.getpid()}"
         try:
             if tmp.exists() or tmp.is_symlink():
                 tmp.unlink()
@@ -1716,8 +1700,67 @@ def _slot_publish_host_control(slot_id, host_home=None):
         os.replace(tmp, link)
         return True
     except Exception as e:
-        log(f"WARN publish host control link {slot_id}: {type(e).__name__}: {e}")
+        log(f"WARN publish link {link}: {type(e).__name__}: {e}")
         return False
+
+def _slot_publish_host_control(slot_id, host_home=None):
+    """Repoint host ~/.codex links at this slot's daemon and auth file.
+
+    Normal Codex clients keep using their default CODEX_HOME but discover the
+    daemon through $CODEX_HOME/app-server-control/app-server-control.sock.
+    Publishing the active slot's socket target there lets existing TUI/CLI
+    clients reconnect after a slot switch without restarting them. Fresh
+    clients check local $CODEX_HOME/auth.json *before* daemon discovery and
+    prompt for login when it is absent, so host auth.json is symlinked at
+    the slot's auth file too: the daemon refreshes the slot path (atomic
+    replace there), and the symlink follows by path. Returns the socket
+    publish result; the auth link is best-effort.
+    """
+    home = Path(host_home) if host_home is not None else Path.home()
+    link_src = _slot_home(slot_id) / "app-server-control" / "app-server-control.sock"
+    try:
+        target = os.readlink(link_src) if link_src.is_symlink() else ""
+    except OSError:
+        target = ""
+    ok = False
+    if not target or not os.path.exists(target):
+        log(f"WARN slot {slot_id} control socket link/target missing; host link unchanged")
+    else:
+        ok = _slot_atomic_symlink(
+            target, home / ".codex" / "app-server-control" / "app-server-control.sock")
+    auth_src = _slot_auth_path(slot_id)
+    if auth_src.exists():
+        _slot_atomic_symlink(str(auth_src), home / ".codex" / "auth.json")
+    return ok
+
+def _slot_ensure_host_links(slot_id, host_home=None):
+    """Republish host socket/auth links iff they drifted from this slot.
+
+    Host clients (or a CC Switch manual switch back to an official card)
+    can replace the host links with regular files; in slot mode the active
+    slot's links are authoritative, so repair them each watcher cycle.
+    """
+    home = Path(host_home) if host_home is not None else Path.home()
+    link_src = _slot_home(slot_id) / "app-server-control" / "app-server-control.sock"
+    try:
+        exp_sock = os.readlink(link_src) if link_src.is_symlink() else ""
+    except OSError:
+        exp_sock = ""
+    sock_link = home / ".codex" / "app-server-control" / "app-server-control.sock"
+    try:
+        cur_sock = os.readlink(sock_link) if sock_link.is_symlink() else None
+    except OSError:
+        cur_sock = None
+    auth_src = _slot_auth_path(slot_id)
+    auth_link = home / ".codex" / "auth.json"
+    try:
+        cur_auth = os.readlink(auth_link) if auth_link.is_symlink() else None
+    except OSError:
+        cur_auth = None
+    if exp_sock and cur_sock == exp_sock and \
+            (not auth_src.exists() or cur_auth == str(auth_src)):
+        return True
+    return _slot_publish_host_control(slot_id, host_home=host_home)
 
 def _slot_unpublish_host_control(host_home=None):
     """Remove the host control-socket symlink iff it points at a slot daemon.
@@ -1728,31 +1771,52 @@ def _slot_unpublish_host_control(host_home=None):
     symlink that does not target a slot (the host daemon's own link), and
     never unlinks a non-symlink.
     """
-    link = (Path(host_home) if host_home is not None else Path.home()) \
-        / ".codex" / "app-server-control" / "app-server-control.sock"
-    if not link.is_symlink():
-        return not link.exists()
-    try:
-        target = os.readlink(link)
-    except OSError:
-        return False
-    slot_targets = set()
-    for sid in _slot_ids():
-        src = _slot_home(sid) / "app-server-control" / "app-server-control.sock"
+    home = Path(host_home) if host_home is not None else Path.home()
+    link = home / ".codex" / "app-server-control" / "app-server-control.sock"
+    sock_ok = None  # None = no slot link to remove (already unpublished)
+    if link.is_symlink():
         try:
-            if src.is_symlink():
-                slot_targets.add(os.readlink(src))
+            target = os.readlink(link)
         except OSError:
-            pass
-        slot_targets.add(str(src))
-    if target not in slot_targets:
-        return False
-    try:
-        link.unlink()
-        return True
-    except OSError as e:
-        log(f"WARN unpublish host control link: {type(e).__name__}: {e}")
-        return False
+            target = None
+        slot_targets = set()
+        for sid in _slot_ids():
+            src = _slot_home(sid) / "app-server-control" / "app-server-control.sock"
+            try:
+                if src.is_symlink():
+                    slot_targets.add(os.readlink(src))
+            except OSError:
+                pass
+            slot_targets.add(str(src))
+        if target in slot_targets:
+            try:
+                link.unlink()
+                sock_ok = True
+            except OSError as e:
+                log(f"WARN unpublish host control link: {type(e).__name__}: {e}")
+                sock_ok = False
+        else:
+            sock_ok = False  # foreign (host daemon's own) link: untouched
+    elif not link.exists():
+        sock_ok = True
+    else:
+        sock_ok = False
+    # Auth link mirror: drop it only when it points at a slot auth file.
+    # A regular host auth.json (e.g. just written by a CC Switch relay
+    # switch) is never touched.
+    auth_link = home / ".codex" / "auth.json"
+    if auth_link.is_symlink():
+        try:
+            auth_target = os.readlink(auth_link)
+        except OSError:
+            auth_target = None
+        slot_auths = {str(_slot_auth_path(sid)) for sid in _slot_ids()}
+        if auth_target in slot_auths:
+            try:
+                auth_link.unlink()
+            except OSError as e:
+                log(f"WARN unpublish host auth link: {type(e).__name__}: {e}")
+    return bool(sock_ok)
 
 def _slot_wait_running(slot_id, cfg=None, timeout=60, want=True):
     deadline = time.time() + timeout
@@ -11430,6 +11494,16 @@ def cycle(st, cfg, from_start=False):
                     log(f"WARN official resume slot activate {_act}: "
                         f"{type(_e).__name__}: {_e}")
         save_state(st)
+    if _is_slot_backend(cfg):
+        # Keep fresh host clients logged in: repair host socket/auth links
+        # if a host client or CC Switch switch replaced them.
+        _act = _slot_active()
+        if _act:
+            try:
+                _slot_ensure_host_links(_act)
+            except Exception as _e:
+                log(f"WARN slot ensure host links {_act}: "
+                    f"{type(_e).__name__}: {_e}")
     # Degrade-check signal: a background check (after a switch) found the
     # account degraded / flagged. Mark it and switch away on this cycle.
     _sig = _FLAGGED_SIGNAL.pop("pending", None)

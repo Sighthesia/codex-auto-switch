@@ -114,7 +114,12 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   starts the new slot inside bwrap and verifies `daemon version`. On success
   the active slot's control-socket target is published to
   `~/.codex/app-server-control/app-server-control.sock` (atomic symlink
-  replace), so existing CLI/TUI clients reconnect to the new slot; runtime
+  replace), so existing CLI/TUI clients reconnect to the new slot; host
+  `~/.codex/auth.json` is likewise symlinked at the active slot's auth file
+  (fresh clients check local auth before daemon discovery and would
+  otherwise prompt for login), the watcher repairs both links each cycle
+  (`_slot_ensure_host_links`), and relay-pause unpublish removes only
+  slot-targeted links; runtime
   session monitoring reads the active slot's `codex-home/state_5.sqlite`
   (host DB in cc-switch mode).
 - `SlotRunner` (bwrap): `--ro-bind / /`, writable `$HOME` and `/tmp`, slot

@@ -127,6 +127,16 @@ _host_link.unlink()
 _host_link.write_text("")  # non-symlink: never unlinked
 assert cas._slot_unpublish_host_control(host_home=_host_home) is False
 assert _host_link.exists()
+# Auth link mirrors the socket link (fresh clients check local auth first).
+_auth_file = cas._slot_auth_path("slot-01")
+_auth_file.parent.mkdir(parents=True, exist_ok=True)
+_auth_file.write_text(json.dumps({"auth_mode": "chatgpt"}))
+assert cas._slot_publish_host_control("slot-01", host_home=_host_home) is True
+_host_auth = _host_home / ".codex" / "auth.json"
+assert _host_auth.is_symlink() and os.readlink(_host_auth) == str(_auth_file)
+assert cas._slot_ensure_host_links("slot-01", host_home=_host_home) is True
+assert cas._slot_unpublish_host_control(host_home=_host_home) is True
+assert not _host_auth.is_symlink() and not _host_link.exists()
 
 # contract validation errors
 assert cas._slot_validate_meta("slot-01", {**m1, "slot_id": "slot-99"})
