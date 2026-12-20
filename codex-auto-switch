@@ -701,7 +701,7 @@ _STR = {
         "sess_account": "账号", "sess_title": "标题", "sess_merged": "无主/已合并",
         "sess_hint": "↑↓ 选择 · Enter 在此终端续聊 · / 过滤 · Esc 返回",
         "sess_no_match": "（无匹配会话）",
-        "src_line": "数据来源: cc-switch CLI 同源查询 · 更新于 {time}",
+        "src_line": "数据来源: 本地查询 · 更新于 {time}",
         "cached_suffix": "（缓存，未重新查询）",
         "snap_info": "上次查询: {queried} · 缓存至下次重置 {valid} 前有效",
         "snap_valid": "缓存至 {valid}",
@@ -882,7 +882,7 @@ _STR = {
         "sess_account": "Account", "sess_title": "Title", "sess_merged": "merged",
         "sess_hint": "↑↓ select · Enter resume here · / filter · Esc back",
         "sess_no_match": "(no matching sessions)",
-        "src_line": "Data source: CC Switch CLI (same source) · updated {time}",
+        "src_line": "Data source: local query · updated {time}",
         "cached_suffix": " (cached — not re-queried)",
         "snap_info": "Last queried: {queried} · cached until next reset {valid}",
         "snap_valid": "cached to {valid}",
@@ -1675,6 +1675,41 @@ def _slot_publish_host_control(slot_id, host_home=None):
         return True
     except Exception as e:
         log(f"WARN publish host control link {slot_id}: {type(e).__name__}: {e}")
+        return False
+
+def _slot_unpublish_host_control(host_home=None):
+    """Remove the host control-socket symlink iff it points at a slot daemon.
+
+    Mirror of _slot_publish_host_control for relay pauses: once the slot
+    daemon stops, host Codex clients must fall back to the host daemon /
+    host auth instead of attaching to a dead slot socket. Never touches a
+    symlink that does not target a slot (the host daemon's own link), and
+    never unlinks a non-symlink.
+    """
+    link = (Path(host_home) if host_home is not None else Path.home()) \
+        / ".codex" / "app-server-control" / "app-server-control.sock"
+    if not link.is_symlink():
+        return not link.exists()
+    try:
+        target = os.readlink(link)
+    except OSError:
+        return False
+    slot_targets = set()
+    for sid in _slot_ids():
+        src = _slot_home(sid) / "app-server-control" / "app-server-control.sock"
+        try:
+            if src.is_symlink():
+                slot_targets.add(os.readlink(src))
+        except OSError:
+            pass
+        slot_targets.add(str(src))
+    if target not in slot_targets:
+        return False
+    try:
+        link.unlink()
+        return True
+    except OSError as e:
+        log(f"WARN unpublish host control link: {type(e).__name__}: {e}")
         return False
 
 def _slot_wait_running(slot_id, cfg=None, timeout=60, want=True):
@@ -11280,10 +11315,38 @@ def cycle(st, cfg, from_start=False):
             st["_non_official_paused"] = True
             log(f"EVENT non-official current provider {str(_cur_now)[:8]}: "
                 f"watcher paused (pause_on_non_official=true)")
+            if _is_slot_backend(cfg):
+                # Relay mode: stop hijacking host clients. Unpublish first
+                # (slot_stop cleans the slot's own sockets), then stop the
+                # active slot daemon so host Codex uses the relay config
+                # CC Switch just wrote to ~/.codex directly.
+                _act = _slot_active()
+                if _act:
+                    try:
+                        _slot_unpublish_host_control()
+                        _ok_stop = slot_stop(_act, cfg)
+                        log(f"EVENT relay pause: slot {_act} stopped={_ok_stop}")
+                    except Exception as _e:
+                        log(f"WARN relay pause slot stop {_act}: "
+                            f"{type(_e).__name__}: {_e}")
         save_state(st)
         return bool(panes)
     if st.pop("_non_official_paused", None):
         log("EVENT back on official provider: watcher resumed")
+        if _is_slot_backend(cfg):
+            # Back on an official card: restart the active slot daemon and
+            # republish its socket so interactive clients reattach to the
+            # official pool and automatic switching resumes.
+            _act = _slot_active()
+            if _act:
+                try:
+                    _ok_act, _det_act = slot_activate(
+                        _act, cfg, st, migrate_sessions=[])
+                    log(f"EVENT official resume: slot {_act} "
+                        f"activated={_ok_act} ({_det_act})")
+                except Exception as _e:
+                    log(f"WARN official resume slot activate {_act}: "
+                        f"{type(_e).__name__}: {_e}")
         save_state(st)
     # Degrade-check signal: a background check (after a switch) found the
     # account degraded / flagged. Mark it and switch away on this cycle.

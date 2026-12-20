@@ -146,7 +146,13 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   worker, `_invoke_degrade_plan`/`cmd_check`) to the slot backend. Slot
   `enabled=false`/degraded marks are written to `slot.json` and mirrored into
   config annotations. `pause_on_non_official` in slot mode pauses when CC
-  Switch's current card is non-official (D4).
+  Switch's current card is non-official (D4): on entering the pause it
+  unpublishes the host control link and stops the active slot daemon (host
+  Codex then uses the relay config CC Switch wrote), and on switching back
+  to an official card it re-activates the active slot and resumes the cycle.
+  The CC card read is the only remaining CC Switch runtime coupling in slot
+  mode (mode signal only; auth/quota/switching are slot-native), and the
+  migrated official cards stay in the CC Switch DB as that mode selector.
 - Cross-slot session handoff defaults to copying only the requested closed
   session's rollout and `threads` row (plus fork-parent lineage if
   referenced) into the destination slot

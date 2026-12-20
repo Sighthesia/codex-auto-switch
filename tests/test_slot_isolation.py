@@ -114,6 +114,19 @@ assert _host_link.is_symlink() and os.readlink(_host_link) == str(_fake_sock)
 (_ctrl_dir / "app-server-control.sock").unlink()
 assert cas._slot_publish_host_control("slot-01", host_home=_host_home) is False
 assert os.readlink(_host_link) == str(_fake_sock)
+# Unpublish (relay pause): removes the host link only when it targets a slot.
+(_ctrl_dir / "app-server-control.sock").symlink_to(str(_fake_sock))
+assert cas._slot_unpublish_host_control(host_home=_host_home) is True
+assert not _host_link.exists() and not _host_link.is_symlink()
+# A host-daemon-owned link (foreign target) is left untouched.
+_host_link.parent.mkdir(parents=True, exist_ok=True)
+_host_link.symlink_to(str(_tmp / "host-daemon.sock"))
+assert cas._slot_unpublish_host_control(host_home=_host_home) is False
+assert _host_link.is_symlink()
+_host_link.unlink()
+_host_link.write_text("")  # non-symlink: never unlinked
+assert cas._slot_unpublish_host_control(host_home=_host_home) is False
+assert _host_link.exists()
 
 # contract validation errors
 assert cas._slot_validate_meta("slot-01", {**m1, "slot_id": "slot-99"})
