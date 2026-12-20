@@ -12,7 +12,8 @@ persistent 思考强度的线上取值）与 `high`；被降智账号会被路�
 luna 池并返回 `unsupported_value`，persistent 无法使用即判降智；被标记的账号
 则在其中一个或两个强度上返回 `server_is_overloaded` / Selected model is at
 capacity，直接判降智（高思考强度探针可捕获 disabled 探测恢复时的瞬时标记）。
-手动可查；自动在每次成功切号后检测一次（full 层级包含该层）。
+手动可查；自动在每次成功切号后按 `degrade_check_layers`（默认全量五层，音频最先、
+命中即停）检测一次。
 
 ## 硬约束
 
@@ -45,7 +46,8 @@ capacity，直接判降智（高思考强度探针可捕获 disabled 探测恢�
 | 键 | 默认 | 说明 |
 |---|---|---|
 | `degrade_check_on_switch` | `true` | 每次成功切号后自动检测一次 |
-| `degrade_check_level` | `"latency"` | `latency`/`audio`/`fingerprint`/`full`（仍只测一个模型） |
+| `degrade_check_layers` | 全部五层 | 检测层多选（`audio`/`latency`/`fingerprint`/`capability`/`persistent` 任意非空子集）。固定执行顺序音频→延迟→指纹→能力→持久化；音频层为主判据，命中即判降智并早停。显式列表优先，TUI 复选/`config set degrade_check_layers audio,latency`/`--layers a,b` 均可。 |
+| `degrade_check_level` | `"latency"` | 旧版单选档位：`latency`/`audio`/`fingerprint`/`full`（仅无显式 `degrade_check_layers` 时生效，设置时清除显式层列表） |
 | `degrade_check_models` | `[]` | 检测模型列表（可多选，均配 luna 对照；空=自动最新旗舰） |
 | `degrade_check_model` | `null` | 旧单模型键（仍兼容，加载时迁移进 models） |
 | `degrade_check_runs` | `2` | 指纹采样条数 1–3（3 才有置信分） |
@@ -68,16 +70,24 @@ capacity，直接判降智（高思考强度探针可捕获 disabled 探测恢�
 ## 手动命令
 
 ```bash
-codex-auto-switch check                 # 全量五层（串行）
-codex-auto-switch check audio           # 仅音频输入层（astra ≥ 6.3）
+codex-auto-switch check                 # 按配置的检测层（默认全量五层，音频优先）
+codex-auto-switch check audio           # 仅音频输入层（astra ≥ 6.3，上传 input_audio 附件）
+codex-auto-switch check audio+latency   # 自定义层组合（位置参数 / --layers audio,latency 均可）
 codex-auto-switch check latency [模型...]
 codex-auto-switch check fingerprint <模型...> [--runs N] [--no-control]
 codex-auto-switch check capability [模型...]
 codex-auto-switch check persistent      # 仅持久化模式层（astra ≥ 6.3, effort=disabled + high）
 codex-auto-switch check full [模型...] [--runs N]
 codex-auto-switch-degrade --plan --level full --trigger tui-manual --json
+codex-auto-switch-degrade --plan --layers audio,fingerprint --json
 # 通用: --source codex|pi  --json  --out FILE  --no-save  --progress
 ```
+
+`--layers`（或位置参数 `a+b`/`a,b`）选任意非空层子集；未选层不发请求。音频层
+作为主判据始终最先执行：以 `input_audio` 附件（1 秒 WAV data URL）上传，若返回
+不支持音频的 400，立即 `degraded` 并跳过后续层。子集判定互不吞没：能力同错需
+指纹判 luna 才互相印证升为 `degraded`，仅能力层最多 `suspicious`；连接层全失败
+仅单测连接层时为 `error`。
 
 退出码：0 健康/证据不足但无降智证据，1 判降智，2 前置错误（无令牌等），
 3 跳过（已有检测进行中或未到最小间隔，不发起请求）。
@@ -153,3 +163,12 @@ codex-auto-switch-degrade --plan --level full --trigger tui-manual --json
       失败（退出码 2）。CLI 报告与 TUI 证据面板分行展示（✓ 可用 / ✕ 拒绝或已标记
       判降智 / ▲ 无法确认），早停时提示后续层级未执行。单测覆盖 WAV 解析、Astra
       门槛、错误分类、早停/继续/独立层与报告冒烟；`py_compile` 与全量 tests 通过。
+- [x] AC-16 多档/可选层：`degrade_check_layers` 支持 `audio`/`latency`/`fingerprint`/
+      `capability`/`persistent` 任意非空子集，TUI 复选（音频输入优先标签、至少保留
+      一层）、CLI `--layers`/位置组合（如 `audio+latency`）与主脚本 `--layers` 传递；
+      固定顺序音频→延迟→指纹→能力→持久化，未选层零请求；音频作为主判据用
+      `input_audio` 附件上传并命中即判降智早停；旧 `degrade_check_level` 自动迁移为
+      对应层列表，显式层列表优先；子集判定规则（能力单独不升 degraded、单连接层
+      全失败为 error、单持久化为自身结论）。`tests/test_degrade_layers.py` 覆盖
+      schema/TUI 行、配置迁移、`input_audio` 请求体、层组合与早停/跳过、CLI 校验；
+      py_compile 与全量 tests 通过。

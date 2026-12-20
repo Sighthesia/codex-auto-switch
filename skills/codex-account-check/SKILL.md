@@ -22,6 +22,16 @@ python3 scripts/codex_probe.py latency
 - 注意：服务端回显 `model_resp` 名义一致只是弱证据（可被透传伪造），不能单独定性，必须做步骤 2、3。
 - 直连不通时退回 pi 本身测：逐模型 `pi -p --no-session --model openai-codex/<m> "只回答ok"` 计时（要减去 pi 启动开销，只作粗筛）。
 
+## 步骤 1.5：音频输入探针（主判据，最快，仅 Astra ≥ 6.3）
+
+当前只有 **GPT-6.3 Astra** 支持音频理解。向 `gpt-6.3-astra` 发送 `stream: true` 的 Responses 请求，在 `input[0].content` 追加 `{"type":"input_audio","audio_url":"data:audio/wav;base64,..."}`（1 秒 8kHz 单声道 WAV 附件，见 `developers.openai.com/api/docs/guides/audio-understanding`）。工具实现：`codex-auto-switch-degrade --level audio --slot <slot-id> --json --no-save`；`full` 或 `--layers audio,...` 默认最先跑此层。
+
+- **判降智（直接定性，不必再做指纹/能力差分）**：HTTP 400 + `error.code=invalid_value` + `message="Audio input is not supported by this model."`（或 `audio_input_unavailable` / `Audio input is not available.`）——说明请求实际被路由到不支持音频的 `gpt-5.6-luna` 池。命中后跳过后续所有层，证据写 `layers.audio` 与 `skipped_after_audio=true`。
+- **判正常**：HTTP 200（回显 `gpt-6.3-astra`、无错误）——继续步骤 2、3。
+- **不算证据**：401/403、`token_revoked`、网络错误、其他 400 都不能判成“不支持音频”；`server_is_overloaded` / `Selected model is at capacity` 是账号被标记，另行判降智。
+
+`codex-auto-switch` 的 `degrade_check_layers` 可多选 `audio`/`latency`/`fingerprint`/`capability`/`persistent`（`check audio+latency` 或 `--layers audio,fingerprint`），未选层不发请求。
+
 ## 步骤 2：指纹测试（步骤 1 正常才做）
 
 方法同 Dubias（lm.ikale.io）：让模型凭直觉写几百个 1–355 的整数，靠数值分布指纹识别背后真实模型。官方判定用其开源 CLI——不要自己发明统计口径冒充官方结论。
@@ -57,7 +67,9 @@ bunx --bun lmfpd@latest --input /tmp/opencode/dubias-input-<model>.json -m <mode
 `--source pi` 为本 Skill 的 pi 原路径；pi 与 CC Switch 当前 provider 不是同一
 账号时必须以实际所探账号为准并在报告中注明。手动深挖仍可按下面步骤用探针脚本。
 
-集成版还在 `full` 中附带持久化模式层：对 GPT-6.3 Astra（astra ≥ 6.3）分别发送
+集成版以音频输入层为主判据（`degrade_check_layers` 可多选 `audio`/`latency`/
+`fingerprint`/`capability`/`persistent`，默认全五层且音频最先、命中即停），并在
+`full` 中附带持久化模式层：对 GPT-6.3 Astra（astra ≥ 6.3）分别发送
 `reasoning.effort="disabled"`（该模型新增 persistent 思考强度的线上取值）与
 `"high"`。正常号会正常应答；被降智账号被路由到不支持 `disabled` 的 gpt-5.6-luna
 池，返回 `unsupported_value`（`Unsupported value: 'disabled' is not supported ...`），
@@ -70,4 +82,4 @@ persistent 无法使用即直接判降智。被标记账号会在其中一个或
 
 ## 结论写法
 
-三段证据合并定性，缺一不可省略其一冒充结论：连接层（全模型耗时分布 + 有无过载体）、指纹层（每模型 prediction 与 luna 排名/分数表）、能力层（luna 与旗舰的得分差）。证据文件存 `/tmp/opencode/`（`codex_latency.json`、`codex_fingerprint.json`、`codex_capability.json`、`dubias-out-<model>.json`）。报告须注明：样本数、判定完整性（partial/置信分）、以及“单次快照、测不出间歇替换”的边界。不要打印任何令牌。
+音频层命中 400「不支持音频输入」可直接定性（证据：被拒模型与错误文案，无需后续层）；否则三段证据合并定性，缺一不可省略其一冒充结论：连接层（全模型耗时分布 + 有无过载体）、指纹层（每模型 prediction 与 luna 排名/分数表）、能力层（luna 与旗舰的得分差）。证据文件存 `/tmp/opencode/`（`codex_latency.json`、`codex_fingerprint.json`、`codex_capability.json`、`dubias-out-<model>.json`）。报告须注明：样本数、判定完整性（partial/置信分）、以及“单次快照、测不出间歇替换”的边界。不要打印任何令牌。

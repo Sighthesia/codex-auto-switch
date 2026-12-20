@@ -9,7 +9,9 @@ The tool is stdlib-only. Tokens are read-only and never printed; probes run
 strictly serially. Evidence JSON is written under STATE_DIR/checks/.
 
 Usage:
-  codex-auto-switch-degrade [latency|audio|fingerprint|capability|persistent|full] [models...]
+  codex-auto-switch-degrade [audio|latency|fingerprint|capability|persistent|full] [models...]
+  codex-auto-switch-degrade audio+latency [models...]     # custom layer combo
+  codex-auto-switch-degrade --layers audio,fingerprint [models...]
   codex-auto-switch-degrade --plan --level full --trigger tui-manual \
       --config ~/.config/codex-auto-switch/config.json
   codex-auto-switch-degrade --plan --level full --json   # machine-readable
@@ -72,6 +74,7 @@ CONFIG_FILE = Path(os.environ.get("CODEX_AUTO_SWITCH_CONFIG", _default_config_fi
 DEGRADE_DEFAULTS = {
     "degrade_check_models": [],
     "degrade_check_model": None,
+    "degrade_check_layers": None,
     "degrade_check_runs": 2,
     "degrade_check_proxy": None,
     "degrade_check_min_interval_sec": 900,
@@ -82,11 +85,55 @@ DEGRADE_DEFAULTS = {
     "slot_shared_proxy_url": None,
     "slot_gateway_health_timeout_sec": 2,
 }
+# Canonical execution order: audio is the primary (fast, early-stopping)
+# judgment layer, followed by the slower corroborating layers.
+DEGRADE_LAYERS = ("audio", "latency", "fingerprint", "capability", "persistent")
 DEGRADE_LEVELS = ("latency", "audio", "fingerprint", "full")
+_LEGACY_LEVEL_LAYERS = {
+    "latency": ("latency",),
+    "audio": ("audio",),
+    "fingerprint": ("fingerprint",),
+    "full": DEGRADE_LAYERS,
+}
+LAYER_LABELS = {
+    "audio": {"zh": "音频输入", "en": "Audio input"},
+    "latency": {"zh": "延迟/连接", "en": "Latency"},
+    "fingerprint": {"zh": "指纹", "en": "Fingerprint"},
+    "capability": {"zh": "能力", "en": "Capability"},
+    "persistent": {"zh": "持久化模式", "en": "Persistent"},
+}
 _AUDIO_DATA_URL = None
 DEGRADE_LOCK_FILE = STATE_DIR / "degrade-check.lock"
 DEGRADE_LAST_FILE = STATE_DIR / "degrade-check-last.json"
 DEGRADE_ENV_LOCKED = "CODEX_AUTO_SWITCH_DEGRADE_LOCKED"
+
+
+def _canonical_layers(value):
+    """Normalize a layer selection to canonical order; None when empty/invalid."""
+    if isinstance(value, str):
+        items = [x for x in re.split(r"[+,;\s]+", value) if x]
+    elif isinstance(value, (list, tuple)):
+        items = [x.strip() if isinstance(x, str) else x for x in value]
+    else:
+        return None
+    picked = {str(x) for x in items if isinstance(x, str) and x in DEGRADE_LAYERS}
+    if not picked:
+        return None
+    return [l for l in DEGRADE_LAYERS if l in picked]
+
+
+def _resolve_layers(kind=None, layers=None):
+    """Layers to run: explicit `layers` > kind ('full'=all, single, combo)."""
+    picked = _canonical_layers(layers)
+    if picked:
+        return tuple(picked)
+    k = str(kind or "full")
+    if k == "full":
+        return DEGRADE_LAYERS
+    picked = _canonical_layers(k)
+    if picked:
+        return tuple(picked)
+    return DEGRADE_LAYERS
 
 
 def describe():
@@ -97,13 +144,20 @@ def describe():
         "params": [
             {"key": "degrade_check_on_switch", "type": "bool", "default": True,
              "label": {"zh": "切号后自动检测", "en": "Check after switch"}},
+            {"key": "degrade_check_layers", "type": "multi",
+             "options": list(DEGRADE_LAYERS),
+             "labels": {k: dict(v) for k, v in LAYER_LABELS.items()},
+             "default": list(DEGRADE_LAYERS),
+             "label": {"zh": "检测层（多选，音频优先）", "en": "Check layers (multi, audio first)"},
+             "empty_hint": {"zh": "至少保留一层；音频层命中即判降智并停止后续层",
+                            "en": "keep at least one; an audio hit is degraded and stops later layers"}},
             {"key": "degrade_check_level", "type": "enum",
              "options": ["latency", "audio", "fingerprint", "full"], "default": "full",
              "labels": {"latency": {"zh": "连接层", "en": "Connectivity"},
                         "audio": {"zh": "音频层", "en": "Audio"},
                         "fingerprint": {"zh": "指纹层", "en": "Fingerprint"},
                         "full": {"zh": "全量（五层）", "en": "Full (5 layers)"}},
-             "label": {"zh": "自动检测层级", "en": "Auto-check level"}},
+             "label": {"zh": "检测档位（旧预设）", "en": "Check preset (legacy)"}},
             {"key": "degrade_check_runs", "type": "int", "min": 1, "max": 3, "step": 1,
              "default": 2, "label": {"zh": "指纹采样数", "en": "Fingerprint samples"}},
             {"key": "degrade_check_min_interval_sec", "type": "int", "min": 0, "max": 86400,
@@ -184,6 +238,16 @@ def _load_config(path=None):
         cfg["degrade_check_models"] = [m.strip() for m in raw_list]
     elif legacy_val:
         cfg["degrade_check_models"] = [legacy_val]
+
+    # Explicit layer multi-select wins; otherwise derive from the legacy
+    # single-choice preset (absent = all five layers, audio first).
+    explicit_layers = _canonical_layers(raw.get("degrade_check_layers"))
+    if explicit_layers:
+        cfg["degrade_check_layers"] = explicit_layers
+    else:
+        preset = raw.get("degrade_check_level")
+        cfg["degrade_check_layers"] = list(
+            _LEGACY_LEVEL_LAYERS.get(preset, DEGRADE_LAYERS))
     return cfg
 
 
@@ -972,9 +1036,21 @@ def _save_check_evidence(ev, out_path=None):
 def run_degrade_check(kind="full", models=None, source="codex", runs=2, count=250,
                       no_control=False, cfg=None, trigger="manual", single_model=False,
                       save=True, out_path=None, progress=None, slot_id=None,
-                      auth_file=None, slot_proxy=None, slot_email=None):
-    """Run the requested layers serially; returns (evidence, saved_path|None)."""
+                      auth_file=None, slot_proxy=None, slot_email=None, layers=None):
+    """Run the requested layers serially; returns (evidence, saved_path|None).
+
+    `layers` (subset of DEGRADE_LAYERS) selects layers directly and overrides
+    the legacy single-choice `kind` preset ('full' = all five, audio first).
+    """
     global _PROBE_MIN_INTERVAL
+    requested = _resolve_layers(kind, layers)
+    all_layers = requested == DEGRADE_LAYERS
+    if all_layers:
+        ev_kind = "full"
+    elif len(requested) == 1:
+        ev_kind = requested[0]
+    else:
+        ev_kind = "+".join(requested)
     cfg = cfg if cfg is not None else _load_config()
     if slot_id:
         auth_file = auth_file or (_slots_root() / slot_id / "codex-home" / "auth.json")
@@ -997,13 +1073,17 @@ def run_degrade_check(kind="full", models=None, source="codex", runs=2, count=25
         return catalog_cache[0]
 
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    ev = {"ts": stamp, "kind": kind, "trigger": trigger, "source": source,
+    ev = {"ts": stamp, "kind": ev_kind, "layers_selected": list(requested),
+          "trigger": trigger, "source": source,
           "account_suffix": str(account)[-6:],
           "account_email": slot_email or _check_account_email(account),
           "layers": {}, "verdict": None, "reasons": []}
     if slot_id:
         ev["slot_id"] = slot_id
+    reasons = []
     lat_models = fp_models = cap_models = persist_models = audio_models = None
+    luna = None
+    flagship = None
     if single_model:
         _dsel = _degrade_selected_models(cfg)
         flagship = (models[0] if models else (_dsel[0] if _dsel else None)
@@ -1011,52 +1091,85 @@ def run_degrade_check(kind="full", models=None, source="codex", runs=2, count=25
         if not flagship:
             raise _CheckUnavailable("无法确定自动检测模型，请在检测模型中勾选或配置 degrade_check_models")
         ev["auto_model"] = flagship
-        lat_models = fp_models = cap_models = [flagship]
-        if _supports_persistent(flagship):
+        if "latency" in requested:
+            lat_models = [flagship]
+        if "fingerprint" in requested:
+            fp_models = [flagship]
+        if "capability" in requested:
+            cap_models = [flagship]
+        if "persistent" in requested and _supports_persistent(flagship):
             persist_models = [flagship]
-        if _supports_audio(flagship):
+        if "audio" in requested and _supports_audio(flagship):
             audio_models = [flagship]
         luna = _pick_luna(catalog()) if not models else _pick_luna(models)
+    elif all_layers:
+        base = list(models or catalog())
+        luna = _pick_luna(base)
+        flagship = _pick_flagship(base)
+        lat_models = base
+        fp_models = _dedup([m for m in base if m != luna]
+                           or ([flagship] if flagship else []))
+        cap_models = _dedup([luna] + fp_models)
+        persist_models = [m for m in fp_models if _supports_persistent(m)]
+        audio_models = [m for m in fp_models if _supports_audio(m)]
     else:
-        luna = None
-        if kind == "latency":
-            lat_models = list(models or catalog())
-        elif kind == "audio":
-            base = list(models or [])
-            if not base:
-                base = [_pick_flagship(catalog())]
-            audio_models = _dedup([m for m in base if _supports_audio(m)])
-            if not audio_models:
-                raise _CheckUnavailable(
-                    "audio 模式仅适用于 Astra ≥ 6.3 模型（如 gpt-6.3-astra）")
-            luna = _pick_luna(catalog()) if not models else _pick_luna(base)
-        elif kind == "fingerprint":
-            fp_models = list(models or [_pick_flagship(catalog())])
-        elif kind == "capability":
-            base = list(models or [])
-            luna = _pick_luna(catalog()) if not base else _pick_luna(base)
-            cap_models = _dedup(base + [luna] if base else [luna, _pick_flagship(catalog())])
-        elif kind == "persistent":
-            base = list(models or [])
-            if not base:
-                base = [m for m in catalog() if _supports_persistent(m)]
-            persist_models = _dedup([m for m in base if _supports_persistent(m)])
-            if not persist_models:
-                raise _CheckUnavailable(
-                    "persistent 模式仅适用于 astra ≥ 6.3 模型（如 gpt-6.3-astra）")
-            luna = _pick_luna(catalog()) if not models else _pick_luna(base)
-        else:  # full
-            base = list(models or catalog())
-            luna = _pick_luna(base)
-            lat_models = base
-            fp_models = _dedup([m for m in base if m != luna] or [_pick_flagship(base)])
-            cap_models = _dedup([luna] + fp_models)
-            persist_models = [m for m in fp_models if _supports_persistent(m)]
-            audio_models = [m for m in fp_models if _supports_audio(m)]
+        base = list(models or [])
+
+        def _luna():
+            nonlocal luna
+            if luna is None:
+                luna = _pick_luna(base) if base else _pick_luna(catalog())
+            return luna
+
+        if "latency" in requested:
+            lat_models = list(base or catalog())
+        if "audio" in requested:
+            if base:
+                cand = base
+            else:
+                f = _pick_flagship(catalog())
+                cand = [f] if f else []
+            audio_models = _dedup([m for m in cand if _supports_audio(m)])
+        if "fingerprint" in requested:
+            if base:
+                _l = _luna()
+                f = _pick_flagship(base)
+                fp_models = _dedup([m for m in base if m != _l]
+                                   or ([f] if f else []))
+            else:
+                f = _pick_flagship(catalog())
+                fp_models = [f] if f else []
+        if "capability" in requested:
+            _l = _luna()
+            if base:
+                cap_models = _dedup([_l] + [m for m in base if m != _l])
+            else:
+                f = _pick_flagship(catalog())
+                cap_models = _dedup([_l] + ([f] if f else []))
+        if "persistent" in requested:
+            cand = base or [m for m in catalog() if _supports_persistent(m)]
+            persist_models = _dedup([m for m in cand if _supports_persistent(m)])
     if luna is None:
         luna = LUNA_MODEL
-    reasons = []
-    if audio_models:
+    if "audio" in requested and not audio_models:
+        if requested == ("audio",):
+            raise _CheckUnavailable(
+                "audio 模式仅适用于 Astra ≥ 6.3 模型（如 gpt-6.3-astra）")
+        reasons.append("音频层: 无 Astra ≥ 6.3 目标，跳过音频输入检测")
+    if "fingerprint" in requested and not fp_models:
+        if requested == ("fingerprint",):
+            raise _CheckUnavailable("指纹层: 无可用的目标模型")
+        reasons.append("指纹层: 无可用的目标模型，跳过该层")
+    if "capability" in requested and not cap_models:
+        if requested == ("capability",):
+            raise _CheckUnavailable("能力层: 无可用的目标模型")
+        reasons.append("能力层: 无可用的目标模型，跳过该层")
+    if "persistent" in requested and not persist_models:
+        if requested == ("persistent",):
+            raise _CheckUnavailable(
+                "persistent 模式仅适用于 astra ≥ 6.3 模型（如 gpt-6.3-astra）")
+        reasons.append("持久化模式: 无 astra ≥ 6.3 目标，跳过该层")
+    if "audio" in requested and audio_models:
         arows = _check_audio(opener, token, account, originator, audio_models, progress)
         ev["layers"]["audio"] = {"rows": arows, "models": audio_models,
                                  "probe": "input_audio (WAV)"}
@@ -1070,46 +1183,39 @@ def run_degrade_check(kind="full", models=None, source="codex", runs=2, count=25
             ev["skipped_after_audio"] = True
             path = _save_check_evidence(ev, out_path) if save else None
             return ev, path
-        if kind == "audio":
+        if requested == ("audio",):
             verdict = ("healthy" if arows and all(r.get("outcome") == "ok" for r in arows)
                        else "inconclusive")
             ev["verdict"] = verdict
             ev["reasons"] = reasons
             path = _save_check_evidence(ev, out_path) if save else None
             return ev, path
-    elif kind == "audio":
-        raise _CheckUnavailable(
-            "audio 模式仅适用于 Astra ≥ 6.3 模型（如 gpt-6.3-astra）")
-    elif kind == "full":
-        reasons.append("音频层: 无 Astra ≥ 6.3 目标，跳过音频输入检测")
     lat_v = None
     flagged, matched, control_ok = set(), set(), None
-    if lat_models is not None:
+    if "latency" in requested and lat_models:
         rows = _check_latency(opener, token, account, originator, lat_models, progress)
         ev["layers"]["latency"] = {"rows": rows, "models": lat_models}
         lat_v, lr = _latency_verdict(rows)
         reasons += lr
-    if kind in ("fingerprint", "full"):
-        if fp_models is not None:
-            targets = list(fp_models)
-            if not no_control and not single_model and luna not in targets:
-                targets.append(luna)
-            entries = {}
-            for m in targets:  # serial per model
-                entries[m] = _check_fingerprint(opener, token, account, originator,
-                                                m, runs, count, stamp, luna, progress)
-            ev["layers"]["fingerprint"] = {"entries": entries, "luna_control": luna,
-                                           "runs": runs, "count": count}
-            flagged, fr, control_ok = _fingerprint_verdict(entries, luna)
-            reasons += fr
-    if kind in ("capability", "full"):
-        if cap_models is not None:
-            cap = _check_capability(opener, token, account, originator, cap_models, progress)
-            ev["layers"]["capability"] = {"per_model": cap, "luna": luna}
-            matched, cr = _capability_match(cap, luna)
-            reasons += cr
+    if "fingerprint" in requested and fp_models:
+        targets = list(fp_models)
+        if not no_control and not single_model and luna not in targets:
+            targets.append(luna)
+        entries = {}
+        for m in targets:  # serial per model
+            entries[m] = _check_fingerprint(opener, token, account, originator,
+                                            m, runs, count, stamp, luna, progress)
+        ev["layers"]["fingerprint"] = {"entries": entries, "luna_control": luna,
+                                       "runs": runs, "count": count}
+        flagged, fr, control_ok = _fingerprint_verdict(entries, luna)
+        reasons += fr
+    if "capability" in requested and cap_models:
+        cap = _check_capability(opener, token, account, originator, cap_models, progress)
+        ev["layers"]["capability"] = {"per_model": cap, "luna": luna}
+        matched, cr = _capability_match(cap, luna)
+        reasons += cr
     pbad, pers_ok = set(), False
-    if persist_models:
+    if "persistent" in requested and persist_models:
         prows = _check_persistent(opener, token, account, originator, persist_models, progress)
         ev["layers"]["persistent"] = {"rows": prows, "models": persist_models,
                                       "effort": PERSISTENT_EFFORT,
@@ -1123,7 +1229,7 @@ def run_degrade_check(kind="full", models=None, source="codex", runs=2, count=25
     if pbad:
         verdict = "degraded"
         reasons.append("综合: persistent 模式不可用, 判降智")
-    elif kind == "persistent":
+    elif requested == ("persistent",):
         verdict = "healthy" if pers_ok else "inconclusive"
     elif lat_v == "degraded" and any("过载体" in r for r in reasons):
         verdict = "degraded"
@@ -1134,7 +1240,7 @@ def run_degrade_check(kind="full", models=None, source="codex", runs=2, count=25
         verdict = "degraded"
     elif effective_flagged or matched or lat_v == "suspicious":
         verdict = "suspicious"
-    elif lat_v == "error" and kind == "latency":
+    elif lat_v == "error" and requested == ("latency",):
         verdict = "error"
     elif lat_v == "error":
         verdict = "inconclusive"
@@ -1327,17 +1433,29 @@ def _print_check_report(ev, path):
     print(c("2", "边界: 单次快照, 测不出间歇性/概率性替换; 指纹样本 <3 为 partial, 无置信分。"))
 
 
+def _is_layer_expr(token):
+    if not isinstance(token, str) or not token:
+        return False
+    if token in DEGRADE_LAYERS or token == "full":
+        return True
+    return bool(re.search(r"[+,]", token)) and _canonical_layers(token) is not None
+
+
 def main(argv=None):
     kinds = ("latency", "audio", "fingerprint", "capability", "persistent", "full")
     kind, rest = "full", list(sys.argv[1:] if argv is None else argv)
-    if rest and rest[0] in kinds:
+    if rest and _is_layer_expr(rest[0]):
         kind, rest = rest[0], rest[1:]
     ap = argparse.ArgumentParser(
         prog="codex-auto-switch-degrade",
-        description="Codex 降智检测（连接层/音频层/指纹层/能力层/持久化模式，串行探针，令牌只读不打印）")
+        description="Codex 降智检测（音频输入优先；可选延迟/指纹/能力/持久化模式层，串行探针，令牌只读不打印）")
     ap.add_argument("models", nargs="*", help="模型名（缺省按子命令选默认集）")
     ap.add_argument("--level", choices=kinds, default=None,
-                    help="检测层级（等价于位置参数 latency|audio|fingerprint|capability|persistent|full）")
+                    help="单层或全部: latency|audio|fingerprint|capability|persistent|full"
+                         "（也可用位置参数或组合如 audio+latency）")
+    ap.add_argument("--layers", action="append", default=None, metavar="L1,L2",
+                    help="自定义检测层组合（逗号/加号分隔，任取 audio,latency,fingerprint,"
+                         "capability,persistent；音频优先且命中即停止）")
     ap.add_argument("--plan", action="store_true",
                     help="按配置的检测模型（空=自动旗舰）选择模型，而不是命令行模型")
     ap.add_argument("--describe", action="store_true",
@@ -1363,6 +1481,11 @@ def main(argv=None):
         return 0
     if a.level:
         kind = a.level
+    layers_explicit = None
+    if a.layers:
+        layers_explicit = _canonical_layers(",".join(a.layers))
+        if not layers_explicit:
+            ap.error("--layers 需要 audio/latency/fingerprint/capability/persistent 的任意非空组合")
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     cfg = _load_config(a.config)
     slot_auth = slot_proxy = slot_email = None
@@ -1385,7 +1508,8 @@ def main(argv=None):
                 kind, models, "codex", runs, a.count, False, cfg=cfg,
                 trigger=a.trigger, single_model=False, save=False,
                 out_path=a.out, progress=progress, slot_id=a.slot,
-                auth_file=slot_auth, slot_proxy=slot_proxy, slot_email=slot_email)
+                auth_file=slot_auth, slot_proxy=slot_proxy, slot_email=slot_email,
+                layers=layers_explicit)
             ev["auto_model"] = flagship
             ev["check_models"] = [m for m in models if m != luna] or [flagship]
             ev["control_model"] = luna
@@ -1396,7 +1520,7 @@ def main(argv=None):
                 cfg=cfg, trigger=a.trigger, save=not a.no_save,
                 out_path=a.out, progress=progress, slot_id=a.slot,
                 auth_file=slot_auth or a.auth_file, slot_proxy=slot_proxy,
-                slot_email=slot_email)
+                slot_email=slot_email, layers=layers_explicit)
     except _CheckUnavailable as e:
         print(f"降智检测前置失败: {e}", file=sys.stderr)
         return 2

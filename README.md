@@ -249,10 +249,13 @@ codex-auto-switch status --json     # machine-readable
 codex-auto-switch check             # degrade check, all five layers (serial, manual)
 codex-auto-switch-degrade --plan --level full --json   # detector directly (machine-readable)
 codex-auto-switch-degrade full gpt-6.2-sol gpt-6.3-astra  # explicit models instead of the plan
-codex-auto-switch check audio [model...]      # audio-input layer only (Astra >= 6.3)
+codex-auto-switch check audio [model...]      # audio-input layer only (Astra >= 6.3, primary)
+codex-auto-switch check audio+latency         # custom layer combo (audio always runs first)
+codex-auto-switch check --layers audio,capability  # same, explicit comma list
 codex-auto-switch check latency [model...]    # connectivity layer only
 codex-auto-switch check fingerprint <model>   # number fingerprint + official Dubias verdict
 codex-auto-switch check capability [model...] # capability differential (luna control)
+codex-auto-switch check persistent [model...] # persistent reasoning-effort layer (Astra >= 6.3)
 codex-auto-switch pool              # account pool: enabled/priority/thresholds
 codex-auto-switch pool disable <account>   # exclude from auto-switch candidates
 codex-auto-switch pool enable <account>
@@ -383,7 +386,8 @@ prefix), account email, or provider name.
 | `exit_when_idle` | `false` in code, `true` in the installed default config | Exit the watch loop when no Codex client is present (paired with the timer for on-demand startup). |
 | `idle_grace_sec` | `300` | How long to stay alive after the last Codex client disappears. |
 | `degrade_check_on_switch` | `true` | Auto-run a degrade check after every successful switch (background, serial, never blocks the switch; skipped while one is running). |
-| `degrade_check_level` | `"full"` | Auto-check depth: `latency` / `audio` / `fingerprint` / `full` (default full, five layers). |
+| `degrade_check_layers` | `["audio","latency","fingerprint","capability","persistent"]` | Layer multi-select for auto checks and the TUI check action. Audio runs first and is the primary verdict: an `input_audio` attachment rejected with "Audio input is not supported by this model." directly marks the account degraded and skips all later layers. Any non-empty subset of `audio`, `latency`, `fingerprint`, `capability`, `persistent` is allowed (TUI checkboxes or `config set degrade_check_layers audio,latency`); explicit layers win over `degrade_check_level`. |
+| `degrade_check_level` | `"full"` | Legacy single-choice preset: `latency` / `audio` / `fingerprint` / `full` (full = all five layers, audio first). Used only when `degrade_check_layers` is absent; setting it clears the explicit layer selection. |
 | `degrade_check_models` | `[]` | Target models to check (multi-select in the TUI, all compared against luna). Empty = the script picks the newest astra/sol flagship automatically. `degrade_check_model` remains as the legacy single-model key and is migrated on load. |
 | `degrade_check_runs` | `2` | Fingerprint samples 1–3 (3 for confidence scores; 2 is a partial verdict). |
 | `degrade_check_min_interval_sec` | `900` | Cross-process minimum interval between check starts (shared by watcher, TUI and CLI; `0` disables the frequency guard). Skipped checks send no requests. |

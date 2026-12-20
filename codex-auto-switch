@@ -104,7 +104,8 @@ DEFAULT_CONFIG = {
     "auto_switch_on_capacity": True,  # switch away when the account is flagged (at capacity)
     "auto_switch_on_degraded": False,  # degraded verdict: mark+disable only; switch only when true
     "pause_on_non_official": True,  # current provider not official (e.g. third-party relay): pause watcher
-    "degrade_check_level": "full",  # latency | audio | fingerprint | full
+    "degrade_check_level": "full",  # legacy preset: latency | audio | fingerprint | full
+    "degrade_check_layers": ["audio", "latency", "fingerprint", "capability", "persistent"],
     "degrade_check_models": [],  # ticked target models; [] = auto newest flagship + luna control
     "degrade_check_model": None,  # legacy single-model key (migrated into degrade_check_models)
     "degrade_check_runs": 2,  # fingerprint samples 1-3 (3 needed for confidence)
@@ -137,7 +138,16 @@ BOOL_KEYS = ("auto_switch", "auto_continue", "restart_daemon", "exit_when_idle",
              "auto_switch_on_limit", "auto_switch_on_capacity",
              "auto_switch_on_degraded", "pause_on_non_official",
              "relogin_no_restart_gui", "slot_migrate_sessions_on_switch")
-DEGRADE_LEVELS = ("latency", "audio", "fingerprint", "full")
+DEGRADE_LEVELS = ("latency", "audio", "fingerprint", "full")  # legacy single-choice presets
+# Canonical execution order: audio is the primary (fast, early-stopping)
+# judgment layer, followed by the slower corroborating layers.
+DEGRADE_LAYERS = ("audio", "latency", "fingerprint", "capability", "persistent")
+DEGRADE_LEVEL_LAYERS = {
+    "latency": ("latency",),
+    "audio": ("audio",),
+    "fingerprint": ("fingerprint",),
+    "full": DEGRADE_LAYERS,
+}
 INT_RANGES = {
     "min_five_hour_remaining": (0, 100), "min_weekly_remaining": (0, 100),
     "max_switches_per_hour": (0, 100), "poll_sec": (5, 3600),
@@ -510,6 +520,11 @@ def _valid_value(key, value):
         return value in QUOTA_REFRESH_MODES
     if key == "degrade_check_level":
         return value in DEGRADE_LEVELS
+    if key == "degrade_check_layers":
+        return (isinstance(value, list)
+                and 0 < len(value) <= len(DEGRADE_LAYERS)
+                and all(isinstance(x, str) and x in DEGRADE_LAYERS for x in value)
+                and len(set(value)) == len(value))
     if key == "degrade_check_models":
         return (isinstance(value, list) and len(value) <= 64
                 and all(isinstance(m, str) and m.strip() for m in value))
@@ -532,6 +547,16 @@ def load_config():
         elif key not in _WARNED_CONFIG:
             _WARNED_CONFIG.add(key)
             log(f"WARN config key {key} invalid value {value!r}; using default")
+    # Explicit layer multi-select wins; otherwise migrate the legacy
+    # single-choice preset (absent = all five layers, audio first).
+    raw_layers = raw.get("degrade_check_layers")
+    if _valid_value("degrade_check_layers", raw_layers):
+        picked = set(raw_layers)
+        cfg["degrade_check_layers"] = [l for l in DEGRADE_LAYERS if l in picked]
+    else:
+        preset = cfg.get("degrade_check_level")
+        cfg["degrade_check_layers"] = list(
+            DEGRADE_LEVEL_LAYERS.get(preset, DEGRADE_LAYERS))
     # Migrate the legacy single model key into the model list (the list is now
     # the sole switch: non-empty = manual targets, empty = auto flagship).
     legacy = cfg.get("degrade_check_model")
@@ -610,6 +635,7 @@ _STR = {
         "pol_degrade_runs": "指纹采样数",
         "pol_degrade_models": "检测模型", "pol_degrade_selected": "已选模型",
         "degrade_models_loading": "获取中…", "degrade_models_none": "无可用模型",
+        "degrade_layers_min_one": "至少保留一个检测层",
         "degrade_models_empty_hint": "未勾选，自动选最新 astra/sol 旗舰",
         "info_degrade_script": "检测脚本", "info_relogin_script": "账号脚本",
         "info_config_path": "配置路径",
@@ -791,6 +817,7 @@ _STR = {
         "pol_degrade_runs": "Fingerprint samples",
         "pol_degrade_models": "Check models", "pol_degrade_selected": "Selected models",
         "degrade_models_loading": "loading…", "degrade_models_none": "no models found",
+        "degrade_layers_min_one": "Keep at least one check layer",
         "degrade_models_empty_hint": "none ticked: auto newest astra/sol flagship",
         "info_degrade_script": "Degrade script", "info_relogin_script": "Account script",
         "info_config_path": "Config path",
@@ -7308,6 +7335,35 @@ def _degrade_pass_fds(lf):
     return ()
 
 
+def _degrade_layers_from_cfg(cfg):
+    """Selected layers: explicit multi-select wins, else legacy level preset."""
+    raw = (cfg or {}).get("degrade_check_layers")
+    if isinstance(raw, (list, tuple)):
+        picked = {str(x) for x in raw if isinstance(x, str) and x in DEGRADE_LAYERS}
+        if picked:
+            return [l for l in DEGRADE_LAYERS if l in picked]
+    lv = (cfg or {}).get("degrade_check_level")
+    if lv in DEGRADE_LEVEL_LAYERS:
+        return list(DEGRADE_LEVEL_LAYERS[lv])
+    return list(DEGRADE_LAYERS)
+
+
+def _degrade_kind_for_layers(layers):
+    """Evidence `kind` label: full / single layer / 'audio+latency' combo."""
+    picked = {str(x) for x in (layers or ()) if isinstance(x, str) and x in DEGRADE_LAYERS}
+    ordered = [l for l in DEGRADE_LAYERS if l in picked] or list(DEGRADE_LAYERS)
+    if tuple(ordered) == DEGRADE_LAYERS:
+        return "full"
+    return ordered[0] if len(ordered) == 1 else "+".join(ordered)
+
+
+def _degrade_layer_args(kind):
+    k = str(kind or "full")
+    if k == "full" or k in DEGRADE_LAYERS:
+        return ["--level", k]
+    return ["--layers", k.replace("+", ",")]
+
+
 def _invoke_degrade_plan(cfg, kind, trigger, timeout=1800):
     """Run the standalone detector using the script's configured models."""
     script = _degrade_script_path()
@@ -7316,8 +7372,9 @@ def _invoke_degrade_plan(cfg, kind, trigger, timeout=1800):
     gate, skip = _degrade_gate_acquire(cfg, trigger)
     if skip:
         raise _CheckSkipped(skip)
-    argv = [sys.executable, str(script), "--plan", "--level", kind,
-            "--trigger", trigger, "--config", str(CONFIG_FILE), "--json"]
+    argv = ([sys.executable, str(script), "--plan"]
+            + _degrade_layer_args(kind)
+            + ["--trigger", trigger, "--config", str(CONFIG_FILE), "--json"])
     if _is_slot_backend(cfg):
         _sid = current_provider_id()
         if not _sid:
@@ -7781,7 +7838,14 @@ def _kind_label(kind, zh=True):
         "persistent": ("持久化模式", "persistent"),
     }
     k = str(kind or "")
-    return labels[k][0 if zh else 1] if k in labels else (k or "—")
+    if k in labels:
+        return labels[k][0 if zh else 1]
+    if "+" in k or "," in k:
+        parts = [p for p in re.split(r"[+,]", k) if p]
+        if parts:
+            return "+".join(labels[p][0 if zh else 1] if p in labels else p
+                            for p in parts)
+    return k or "—"
 
 
 def _reason_ui(reason):
@@ -8086,8 +8150,8 @@ def _auto_degrade_check(cfg, trigger="after-switch", apply_direct=False):
     (or applied directly when no watcher cycle owns this process, e.g. TUI /
     manual CLI switch)."""
     acct_before = current_provider_id()
-    level = cfg.get("degrade_check_level", "full")
-    kind = level if level in DEGRADE_LEVELS else "full"
+    layers = _degrade_layers_from_cfg(cfg)
+    kind = _degrade_kind_for_layers(layers)
     ev, path = _invoke_degrade_plan(cfg, kind, trigger)
     models = ev.get("check_models") or []
     flagship = ev.get("auto_model") or (models[0] if models else "?")
@@ -8097,7 +8161,7 @@ def _auto_degrade_check(cfg, trigger="after-switch", apply_direct=False):
         ev["check_models"] = models
     _mtxt = ", ".join(models)
     v = ev.get("verdict")
-    log(f"degrade-check[{level}] model={flagship}"
+    log(f"degrade-check[{kind}] model={flagship}"
         + (f" models={_mtxt}" if len(models) > 1 else "")
         + f" control={luna} verdict={v} "
         f"account=…{ev.get('account_suffix')} evidence={path or '-'} reasons={ev.get('reasons')}")
@@ -8193,17 +8257,18 @@ def cmd_config(args):
         if key == "notify":
             lv = raw_val.strip().lower()
             value = True if lv == "true" else (False if lv == "false" else lv)
-        elif key == "degrade_check_models":
+        elif key in ("degrade_check_models", "degrade_check_layers"):
             sv = raw_val.strip()
             if sv.startswith("["):
                 try:
                     value = json.loads(sv)
                 except Exception:
                     value = sv
-            elif not sv or sv in ("[]", "null", "none", "off"):
+            elif key == "degrade_check_models" and (
+                    not sv or sv in ("[]", "null", "none", "off")):
                 value = []
             else:
-                value = [x for x in sv.replace(",", " ").split() if x]
+                value = [x for x in re.split(r"[\s,+]+", sv) if x]
         else:
             value = parse_config_value(raw_val)
         if key not in DEFAULT_CONFIG:
@@ -8213,7 +8278,12 @@ def cmd_config(args):
             print(f"值不合法: {key}={value!r}", file=sys.stderr)
             return 2
         raw = load_raw_config()
+        if key == "degrade_check_layers":
+            value = [l for l in DEGRADE_LAYERS if l in value]
         raw[key] = value
+        if key == "degrade_check_level":
+            # Preset choice replaces any earlier explicit custom selection.
+            raw.pop("degrade_check_layers", None)
         save_raw_config(raw)
         print(f"已设置 {key} = {value!r}（看门狗下一轮自动生效，无需重启）")
         return 0
@@ -8659,20 +8729,23 @@ def _schema_rows(schema, cfg, lang="zh", catalog_fn=None, catalog_loading=False)
         elif typ == "multi":
             selected = _cfg_str_list((cfg or {}).get(key))
             opts = []
-            if catalog_fn is not None:
+            if catalog_fn is not None and p.get("source") == "catalog":
                 try:
                     opts = list(catalog_fn() or [])
                 except Exception:
                     opts = []
             elif isinstance(p.get("options"), list):
                 opts = [str(x) for x in p.get("options") if isinstance(x, (str, int, float))]
+            lm = p.get("labels") if isinstance(p.get("labels"), dict) else {}
             for m in selected:
                 if m not in opts:
                     opts.append(m)
             if opts:
                 for m in opts:
+                    disp = (_schema_text(lm.get(m), lang, "") or str(m)
+                            if p.get("source") != "catalog" else str(m))
                     rows.append({"kind": "check", "param_key": key, "model": m,
-                                 "label": "  " + str(m)})
+                                 "label": "  " + disp})
             else:
                 rows.append({"kind": "info", "key": key + "_info", "label": label,
                              "value": s("degrade_models_loading" if catalog_loading
@@ -8809,9 +8882,11 @@ def _degrade_check_worker(holder, target_pid=None, target_email=None):
                                  f"{int(time.time() * 1000) % 1000:03d}-{os.getpid()}.json")
         # The standalone script owns probe/verdict logic; it prints progress
         # lines (streamed by _run_streaming) and writes evidence to out_path.
-        argv = [sys.executable, str(script), "--plan", "--level", "full",
-                "--trigger", "tui-manual", "--config", str(CONFIG_FILE),
-                "--out", str(out_path), "--progress"]
+        argv = ([sys.executable, str(script), "--plan"]
+                + _degrade_layer_args(_degrade_kind_for_layers(
+                    _degrade_layers_from_cfg(cfg_gate)))
+                + ["--trigger", "tui-manual", "--config", str(CONFIG_FILE),
+                   "--out", str(out_path), "--progress"])
         if _is_slot_backend(cfg_gate) and checked_pid:
             argv += ["--slot", str(checked_pid)]
         rc = _run_streaming(holder, argv, timeout=1800,
@@ -11490,6 +11565,11 @@ def run_tui():
                     step = -1 if ch in (curses.KEY_LEFT, ord("h")) else 1
                     newv = opts[(i + step) % len(opts)]
                     save_top(row["key"], newv)
+                    if row["key"] == "degrade_check_level":
+                        _raw_cfg = load_raw_config()
+                        if "degrade_check_layers" in _raw_cfg:
+                            _raw_cfg.pop("degrade_check_layers", None)
+                            save_raw_config(_raw_cfg)
                     if row["key"] == "selection":
                         _sync_local_view()
                     message = s("updated", cfg).format(label=row['label'])
@@ -11502,8 +11582,13 @@ def run_tui():
                         _sel_now = [x for x in _sel_now if x != _m]
                     else:
                         _sel_now.append(_m)
-                    save_top(_pk, _sel_now)
-                    message = s("updated", cfg).format(label=_m)
+                    if _pk == "degrade_check_layers" and not _sel_now:
+                        message = s("degrade_layers_min_one", cfg)
+                    else:
+                        if _pk == "degrade_check_layers":
+                            _sel_now = [l for l in DEGRADE_LAYERS if l in _sel_now]
+                        save_top(_pk, _sel_now)
+                        message = s("updated", cfg).format(label=_m)
             elif row["kind"] == "int":
                 if ch in (curses.KEY_LEFT, ord("h"), curses.KEY_RIGHT, ord("l")):
                     step = -1 if ch in (curses.KEY_LEFT, ord("h")) else 1

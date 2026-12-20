@@ -190,10 +190,13 @@ codex-auto-switch status --json     # 机读输出
 codex-auto-switch check             # 降智检测全量五层（串行，手动）
 codex-auto-switch-degrade --plan --level full --json   # 直接调用检测脚本（机读输出）
 codex-auto-switch-degrade full gpt-6.2-sol gpt-6.3-astra  # 显式指定模型，不按配置方案
-codex-auto-switch check audio [模型...]       # 只测音频输入层（astra ≥ 6.3）
+codex-auto-switch check audio [模型...]       # 只测音频输入层（astra ≥ 6.3，主判据）
+codex-auto-switch check audio+latency         # 自定义层组合（音频层始终最先执行）
+codex-auto-switch check --layers audio,capability  # 等价写法，逗号分隔
 codex-auto-switch check latency [模型...]     # 只测连接层（延迟/过载）
 codex-auto-switch check fingerprint <模型>    # 数值指纹 + Dubias 官方判定
 codex-auto-switch check capability [模型...]  # 能力差分题（luna 对照）
+codex-auto-switch check persistent [模型...]  # 持久化思考强度层（astra ≥ 6.3）
 codex-auto-switch pool              # 账号池：启用/优先级/门槛
 codex-auto-switch pool disable <账号>   # 排除出自动切换候选
 codex-auto-switch pool enable <账号>
@@ -306,7 +309,8 @@ Codex 给每个新会话打上创建者账号标签，原生续聊列表只显�
 | `exit_when_idle` | 代码默认 `false`，已安装配置默认 `true` | 无 Codex 客户端时退出看门狗循环（与 timer 配合实现按需启动）。 |
 | `idle_grace_sec` | `300` | 最后一个 Codex 客户端消失后继续存活的宽限期。 |
 | `degrade_check_on_switch` | `true` | 每次成功切号后自动做一次降智检测（后台串行执行，不阻塞切号/续跑；检测进行中再次切号则跳过）。 |
-| `degrade_check_level` | `"full"` | 自动检测层级：`latency`/`audio`/`fingerprint`/`full`（默认 full 五层全量）。 |
+| `degrade_check_layers` | `["audio","latency","fingerprint","capability","persistent"]` | 自动检测与 TUI 检测动作的层级多选。音频层最先执行且为主判据：以 `input_audio` 附件上传音频，若返回「不支持音频输入」直接判降智并跳过后续所有层。可选 `audio`、`latency`、`fingerprint`、`capability`、`persistent` 的任意非空子集（TUI 复选或 `config set degrade_check_layers audio,latency`）；显式层列表优先于 `degrade_check_level`。 |
+| `degrade_check_level` | `"full"` | 旧版单选档位：`latency`/`audio`/`fingerprint`/`full`（full = 五层全量，音频优先）。仅当未配置 `degrade_check_layers` 时生效；设置该键会清除显式层选择。 |
 | `degrade_check_models` | `[]` | 要检测的模型列表（TUI 可多选，均与 luna 对照比较）。空列表 = 检测脚本自动选最新 astra/sol 旗舰；`degrade_check_model` 保留为旧单模型键，加载时自动迁移。 |
 | `degrade_check_runs` | `2` | 指纹采样条数 1–3（3 才有置信分，2 为 partial 判定）。 |
 | `degrade_check_min_interval_sec` | `900` | 跨进程检测启动最小间隔（看门狗/TUI/CLI 共用；`0` 关闭频率保护）。跳过时不发任何请求。 |
