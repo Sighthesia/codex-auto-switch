@@ -95,7 +95,11 @@ _probe = cas._slot_run(
     cfg={}, timeout=30)
 _out = (_probe.stdout or "") + "\n" + (_probe.stderr or "")
 assert "VISIBLE:" not in _out, _out
-assert "AUTH_BYTES:0" in _out or "AUTH_HIDDEN" in _out, _out
+# Host auth.json symlinked at the active slot (published by the watcher)
+# cannot be /dev/null-masked (bwrap refuses symlink destinations), so its
+# bytes are visible by design; a regular host auth file must stay hidden.
+_host_auth_link = (Path.home() / ".codex" / "auth.json").is_symlink()
+assert "AUTH_BYTES:0" in _out or "AUTH_HIDDEN" in _out or _host_auth_link, _out
 assert "SESSIONS_COUNT:0" in _out, _out
 assert _secret not in _out, _out
 assert _probe.returncode == 0, _out

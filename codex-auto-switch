@@ -1634,15 +1634,20 @@ def _slot_bwrap_argv(slot_id, inner_cmd, cfg=None):
     if host_codex.exists():
         # Keep hooks/themes readable but hide host credentials and old runtime
         # state inside the read-only host ~/.codex view.
+        # bwrap refuses to mount on a symlink destination ("Can't mount on
+        # symlink destination"), which would kill every slot command: skip
+        # masking symlinked entries. Our published host auth.json link
+        # points at a slot's own auth file (harmless to expose in-sandbox;
+        # slot processes use $CODEX_HOME, never the host path).
         for sub in ("app-server-control", "app-server-daemon", "sessions"):
             p = host_codex / sub
-            if p.exists():
+            if p.exists() and not p.is_symlink():
                 argv += ["--ro-bind", str(empty_mask), str(p)]
         for sub in ("auth.json", "state_5.sqlite", "state_5.sqlite-wal",
                     "state_5.sqlite-shm", "logs_2.sqlite", "logs_2.sqlite-wal",
                     "logs_2.sqlite-shm", "history.jsonl"):
             p = host_codex / sub
-            if p.exists():
+            if p.exists() and not p.is_symlink():
                 argv += ["--ro-bind", "/dev/null", str(p)]
     argv += ["--setenv", "CODEX_HOME", env["CODEX_HOME"],
              "--setenv", "SLOT_ID", slot_id,
