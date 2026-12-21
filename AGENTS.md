@@ -83,7 +83,11 @@ usage limit, restart the Codex app-server daemon, and resume Herdr panes.
   directly. Probe starts are paced globally across processes by
   `degrade_check_request_interval_sec` (default 2 s), and skipped checks make
   no requests (helper exit code 3). `check --all-slots` runs all enabled,
-  token-ready slots concurrently and prints a summary.
+  token-ready slots concurrently and prints a summary. Every completed check
+  (healthy included) leaves a per-account latest check mark with timestamp
+  derived from evidence (`latest_check_marks`, slot/email/suffix lookup),
+  shown on TUI account cards, `pool` mark column, `status` (text/JSON) and
+  account detail (`last_check`); healthy marks never disable/flag accounts.
 - `packaging/macos/*.plist`, `packaging/windows/install.ps1` — macOS
   launchd and Windows Task Scheduler equivalents of the on-demand setup.
   Platform differences (locking, client-process detection, notifications,

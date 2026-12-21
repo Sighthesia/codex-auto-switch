@@ -190,3 +190,5 @@ codex-auto-switch-degrade --plan --layers audio,fingerprint --json
       层参数解析；全量 tests 通过。
 
 - [x] AC-18 多账号并发检测：按账号独立锁/时间戳与最小间隔，不同槽位可同时检测；全局并发上限 `degrade_check_max_concurrent`（默认 2，TUI 设置行与 config 校验 1–8）；探针启动全局跨进程节拍 `degrade_check_request_interval_sec`；`check --all-slots` 并发调度启用且有令牌的槽位并汇总（停用/缺令牌/失败单独跳过，判降智仅标注该槽位）。`tests/test_degrade_concurrent.py` 覆盖同/异账号锁、并发上限与释放、独立限频、跨进程探针节拍、批量调度汇总与标志，`tests/test_degrade_gate.py` 更新；py_compile 与全量 tests 通过。
+
+- [x] AC-19 检测标记覆盖正常结果：所有已完成检测（含 healthy）都从证据生成按账号的最近检测标记（slot/email/suffix 匹配，带时间），同一账号并发/多账号各自显示最新标记；TUI 账号卡片、`pool` 标记列、`status`（文本与 JSON `last_check`）和账号详情（`last_check`/当前标记）均展示，正常检测不改变启用状态或禁用标记。`tests/test_check_marks.py` 覆盖标记提取/缓存刷新/时间格式/详情/pool/status 与不影响启用状态；全量 tests 通过。

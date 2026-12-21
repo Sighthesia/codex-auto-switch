@@ -6910,6 +6910,7 @@ def print_status(cfg, json_only=False, force=False):
             cfg = {**cfg, "accounts": _raw_accts}
     except Exception:
         pass
+    _marks = latest_check_marks()
     if json_only:
         out_results = []
         for q in results:
@@ -6927,6 +6928,14 @@ def print_status(cfg, json_only=False, force=False):
                 qq["disabled_reason"] = _disabled_mark_kind(_acfg)
                 if isinstance(_acfg.get("disabled_at"), (int, float)):
                     qq["disabled_at"] = _acfg.get("disabled_at")
+            _cm = _latest_check_mark_for(q, _marks)
+            if _cm:
+                qq["last_check"] = {
+                    "ts": _cm.get("ts"), "ts_text": _cm.get("ts_text"),
+                    "verdict": _cm.get("verdict"), "kind": _cm.get("kind"),
+                    "trigger": _cm.get("trigger"),
+                    "evidence": _cm.get("evidence"),
+                }
             out_results.append(qq)
         print(json.dumps({"config": cfg, "results": out_results, "from_cache": from_cache,
                           "snapshot_saved_at": _SNAP_META.get("saved_at", 0),
@@ -6960,12 +6969,15 @@ def print_status(cfg, json_only=False, force=False):
         if not isinstance(used, (int, float)) or isinstance(used, bool):
             return None
         return max(0.0, 100.0 - float(used))
+    _zh_status = _ui_lang_code(cfg) == "zh"
     for q in results:
         mark = "✕" if not q.get("ok") else ("▶" if q.get("current") else " ")
         email = q.get("email") or account_email(q["id"], q.get("name", ""))
         email_col = pad_disp(trunc_disp(email, W_ACCT), W_ACCT)
         acfg = account_cfg_for(q, cfg)
         disabled = not acfg.get("enabled", True)
+        _cm = _latest_check_mark_for(q, _marks)
+        _mark_sfx = (" · " + _check_mark_tag(_cm, _zh_status)) if _cm else ""
         if q.get("ok"):
             five_rem = _rem_pct(q.get("five"))
             seven_rem = _rem_pct(q.get("seven"))
@@ -6997,7 +7009,7 @@ def print_status(cfg, json_only=False, force=False):
                 pad_disp(trunc_disp(r5, W_RST), W_RST),
                 pad_disp(trunc_disp(seven, W_BAR), W_BAR),
                 pad_disp(trunc_disp(r7, W_RST), W_RST),
-                state,
+                state + _mark_sfx,
             ]))
         else:
             _mk = _disabled_mark_key(acfg) if disabled else None
@@ -7016,7 +7028,7 @@ def print_status(cfg, json_only=False, force=False):
                 pad_disp("", W_RST),
                 pad_disp("-", W_BAR),
                 pad_disp("", W_RST),
-                state,
+                state + _mark_sfx,
             ]))
     if cands:
         c0 = cands[0]
@@ -7088,6 +7100,8 @@ def cmd_pool(args):
     cfg = load_config()
     cur = current_provider_id()
     if not args:
+        _pool_zh = _ui_lang_code(cfg) == "zh"
+        _pool_marks = latest_check_marks()
         print(f"{'':3} {'账号':38} {'启用':6} {'优先级':8} {'5h剩门槛':10} {'周剩门槛':10} 标记")
         for pid, name in official_providers():
             q = {"id": pid, "name": name}
@@ -7096,6 +7110,10 @@ def cmd_pool(args):
             marks = []
             if pid == cur:
                 marks.append("当前")
+            _cm = _latest_check_mark_for(
+                {"id": pid, "name": name, "email": email}, _pool_marks)
+            if _cm:
+                marks.append(_check_mark_tag(_cm, _pool_zh))
             if cfg.get("pinned_account") and matches_selector(q, cfg.get("pinned_account")):
                 marks.append("置顶")
             if acfg.get("shelved"):
@@ -7634,6 +7652,170 @@ def latest_check_evidence():
     return items[0] if items else (None, None)
 
 
+_VERDICT_SHORT_ZH = {
+    "healthy": "正常", "normal": "正常", "degraded": "降智",
+    "suspicious": "可疑", "inconclusive": "未定", "error": "失败",
+}
+_VERDICT_SHORT_EN = {
+    "healthy": "OK", "normal": "OK", "degraded": "degraded",
+    "suspicious": "suspect", "inconclusive": "unclear", "error": "error",
+}
+_CHECK_MARKS_CACHE = {"sig": None, "marks": None}
+
+
+def _verdict_short(v, zh=True):
+    key = "healthy" if v == "normal" else str(v or "")
+    table = _VERDICT_SHORT_ZH if zh else _VERDICT_SHORT_EN
+    return table.get(key, key or "?")
+
+
+def _check_verdict_tone(v):
+    v = "healthy" if v == "normal" else str(v or "")
+    if v == "healthy":
+        return "ok"
+    if v == "degraded":
+        return "err"
+    if v == "suspicious":
+        return "warn"
+    return "muted"
+
+
+def _parse_check_ts_epoch(ts, fallback=0.0):
+    """Evidence `ts` (YYYYMMDD-HHMMSS or ISO) -> epoch seconds."""
+    raw = str(ts or "").strip()
+    if len(raw) == 15 and raw[8] == "-":
+        try:
+            return time.mktime(time.strptime(raw, "%Y%m%d-%H%M%S"))
+        except Exception:
+            pass
+    if raw:
+        try:
+            return datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp()
+        except Exception:
+            pass
+    try:
+        return float(fallback or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _fmt_check_mark_when(ts_epoch, relative_today=False):
+    """Mark timestamp: HH:MM when today (optional) or MM-DD HH:MM."""
+    try:
+        lt = time.localtime(float(ts_epoch))
+    except (TypeError, ValueError, OSError):
+        return ""
+    if not ts_epoch:
+        return ""
+    if relative_today:
+        now = time.localtime()
+        if (lt.tm_year, lt.tm_mon, lt.tm_mday) == (now.tm_year, now.tm_mon, now.tm_mday):
+            return time.strftime("%H:%M", lt)
+    return time.strftime("%m-%d %H:%M", lt)
+
+
+def _check_mark_lookup_key(q):
+    pid = str((q or {}).get("id") or "")
+    email = str((q or {}).get("email") or "").strip().lower()
+    if not email and pid:
+        try:
+            email = str(account_email(pid, (q or {}).get("name") or "") or "").strip().lower()
+        except Exception:
+            email = ""
+    return pid, email
+
+
+def latest_check_marks():
+    """Latest check mark per account from evidence, for ALL verdicts.
+
+    Returns {"by_email": {...}, "by_slot": {...}, "latest": info|None,
+    "count": n}. Evidence files are already saved for every completed check
+    (healthy included); marks are derived (cached by file signature) so the
+    normal verdict also carries a timestamped mark without extra state.
+    """
+    try:
+        files = sorted(CHECKS_DIR.glob("check-*.json"),
+                       key=lambda p: p.stat().st_mtime, reverse=True)
+    except OSError:
+        files = []
+    sig = []
+    for p in files[:200]:
+        try:
+            stt = p.stat()
+            sig.append((p.name, stt.st_mtime_ns, stt.st_size))
+        except OSError:
+            continue
+    sig = tuple(sig)
+    if _CHECK_MARKS_CACHE["sig"] == sig and _CHECK_MARKS_CACHE["marks"] is not None:
+        return _CHECK_MARKS_CACHE["marks"]
+    by_email, by_slot = {}, {}
+    latest = None
+    count = 0
+    for p in files[:200]:
+        try:
+            ev = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(ev, dict) or "layers" not in ev or "verdict" not in ev:
+            continue
+        count += 1
+        try:
+            mtime = p.stat().st_mtime
+        except OSError:
+            mtime = 0.0
+        ts = str(ev.get("ts") or "")
+        info = {
+            "ts": _parse_check_ts_epoch(ts, fallback=mtime),
+            "ts_text": ts,
+            "verdict": ev.get("verdict") or "inconclusive",
+            "kind": ev.get("kind") or "",
+            "trigger": ev.get("trigger") or "",
+            "account_email": ev.get("account_email") or "",
+            "account_suffix": ev.get("account_suffix") or "",
+            "slot_id": ev.get("slot_id") or "",
+            "evidence": p.name,
+            "reasons": list(ev.get("reasons") or []),
+        }
+        if latest is None:
+            latest = info
+        em = str(info["account_email"]).strip().lower()
+        if em and em not in by_email:
+            by_email[em] = info
+        sid = str(info["slot_id"]).strip()
+        if sid and sid not in by_slot:
+            by_slot[sid] = info
+    result = {"by_email": by_email, "by_slot": by_slot,
+              "latest": latest, "count": count}
+    _CHECK_MARKS_CACHE["sig"] = sig
+    _CHECK_MARKS_CACHE["marks"] = result
+    return result
+
+
+def _latest_check_mark_for(q, marks=None):
+    """Latest check mark for one account row (slot id, email, suffix)."""
+    m = marks if marks is not None else latest_check_marks()
+    pid, email = _check_mark_lookup_key(q)
+    if pid and pid in m["by_slot"]:
+        return m["by_slot"][pid]
+    if email and email in m["by_email"]:
+        return m["by_email"][email]
+    suf = str((q or {}).get("account_suffix") or "")
+    if suf:
+        for info in m["by_email"].values():
+            if str(info.get("account_suffix") or "") == suf:
+                return info
+    return None
+
+
+def _check_mark_tag(info, zh=True, with_time=True):
+    """Plain mark text including timestamp, e.g. `正常@12-21 12:03`."""
+    if not info:
+        return ""
+    label = _verdict_short(info.get("verdict"), zh)
+    when = _fmt_check_mark_when(info.get("ts")) if with_time else ""
+    return f"{label}@{when}" if when else label
+
+
 def _provider_chatgpt_account_id(provider_id):
     """ChatGPT account id bound to a provider card (for evidence matching)."""
     try:
@@ -7704,9 +7886,13 @@ def _account_detail_data(q, cfg, st=None):
         state_key = "st_current"
     else:
         state_key = "st_usable"
+    _marks = latest_check_marks()
+    last_check = _latest_check_mark_for(
+        {"id": pid, "name": name, "email": email}, _marks)
     return {
         "id": pid, "name": name, "email": email,
         "plan": q.get("plan"), "login_at": q.get("login_at"),
+        "last_check": last_check,
         "providers": q.get("providers"), "current": bool(q.get("current")),
         "ok": q.get("ok"), "error": q.get("error"),
         "state_key": state_key,
@@ -7849,6 +8035,12 @@ def _account_detail_rows(d, cfg):
            _fmt_detail_ts(d.get("shelved_at")) if d.get("shelved_at") else t("是", "yes"),
            "muted")
     reason = d.get("disabled_reason")
+    lc = d.get("last_check") or {}
+    _lc_txt = ""
+    if lc:
+        _lc_when = _fmt_check_mark_when(lc.get("ts"))
+        _lc_lbl = _verdict_short(lc.get("verdict"), zh)
+        _lc_txt = f"{_lc_lbl} · {_lc_when}" if _lc_when else _lc_lbl
     if reason:
         kv(t("当前标记", "Mark"), s("mark_" + reason, cfg), "warn")
         kv(t("标注时间", "Marked at"), _fmt_detail_ts(d.get("disabled_at")), "text")
@@ -7857,6 +8049,12 @@ def _account_detail_rows(d, cfg):
             kv(t("标记时间", "Flagged at"),
                f"{_fmt_detail_ts(d.get('flagged_at'))} · {t('剩余', 'left')} {_fmt_dur(rem)}",
                "text")
+        if lc:
+            kv(t("最近检测", "Last check"), _lc_txt,
+               _check_verdict_tone(lc.get("verdict")))
+    elif lc:
+        kv(t("当前标记", "Mark"), _lc_txt,
+           _check_verdict_tone(lc.get("verdict")))
     else:
         kv(t("当前标记", "Mark"), t("无标记", "none"), "muted")
     ev = d.get("events") or {}
@@ -8025,6 +8223,7 @@ def _trigger_label(trigger, zh=True):
         "manual-switch": ("命令行切号", "manual switch"),
         "tui-manual": ("TUI 手动", "TUI manual"),
         "manual": ("手动", "manual"),
+        "cli-batch": ("批量并发", "batch"),
     }
     if trig in labels:
         return labels[trig][0 if zh else 1]
@@ -9846,51 +10045,25 @@ def run_tui():
             return None
 
         def _latest_check_summary(cfg_now):
-            try:
-                files = sorted(CHECKS_DIR.glob("check-*.json"),
-                               key=lambda p: p.stat().st_mtime, reverse=True)
-            except OSError:
-                files = []
-            if not files:
-                _check_cache["key"] = None
-                _check_cache["summary"] = None
-                return None
-            top = files[0]
-            try:
-                key = (str(top), top.stat().st_mtime, len(files))
-            except OSError:
-                return None
-            if key != _check_cache["key"]:
-                _check_cache["key"] = key
-                _check_cache["summary"] = None
-                try:
-                    ev = json.loads(top.read_text(encoding="utf-8"))
-                    if isinstance(ev, dict) and "verdict" in ev:
-                        ts = str(ev.get("ts") or "")
-                        hhmm = f"{ts[9:11]}:{ts[11:13]}" if len(ts) >= 13 and "-" in ts else ""
-                        _check_cache["summary"] = {
-                            "verdict": ev.get("verdict"),
-                            "hhmm": hhmm,
-                            "email": (ev.get("account_email") or "").lower(),
-                            "count": len(files),
-                        }
-                except Exception:
-                    pass
-            info = _check_cache["summary"]
+            marks = latest_check_marks()
+            info = marks.get("latest")
             if not info:
                 return None
             zh = ui_lang(cfg_now) != "en"
-            v = info["verdict"]
+            v = info.get("verdict")
             label = (VERDICT_LABELS if zh else VERDICT_LABELS_EN).get(v, str(v or ""))
-            icon, attr = (("●", theme.ok) if v == "normal"
-                          else (("▲", theme.warn) if v == "suspicious"
-                                else (("✕", theme.err) if v == "degraded" else ("·", theme.muted))))
-            short_lbl = ({"normal": "正常", "suspicious": "▲可疑", "degraded": "✕降智"} if zh
-                         else {"normal": "OK", "suspicious": "▲Suspect", "degraded": "✕Degraded"}).get(v, label)
-            cnt_s = ("  " + s("check_total_suffix", cfg_now).format(n=info["count"])) if info.get("count", 0) > 1 else ""
-            txt = f"{icon} {label}" + (f" · {info['hhmm']}" if info["hhmm"] else "") + cnt_s
-            return {"verdict": v, "text": txt, "attr": attr, "email": info["email"],
-                    "label": label, "short": short_lbl, "count": info.get("count", 1)}
+            icon, _short, style = _verdict_ui(v, zh)
+            attr = {"ok_bold": theme.ok_bold, "err_bold": theme.err_bold,
+                    "warn_bold": theme.warn_bold}.get(style, theme.muted)
+            when = _fmt_check_mark_when(info.get("ts"), relative_today=True)
+            count = int(marks.get("count") or 0)
+            cnt_s = ("  " + s("check_total_suffix", cfg_now).format(n=count)) if count > 1 else ""
+            txt = f"{icon} {label}" + (f" · {when}" if when else "") + cnt_s
+            return {"verdict": v, "text": txt, "attr": attr,
+                    "email": str(info.get("account_email") or "").lower(),
+                    "label": label,
+                    "short": f"{icon} {_verdict_short(v, zh)}",
+                    "count": count}
 
         def _sync_local_view():
             nonlocal cands
@@ -10259,7 +10432,7 @@ def run_tui():
             tab_scroll[active_tab] = scr
 
             rpad = 2 if total_h > view_h else 0
-            chk_sum = _latest_check_summary(cfg) if t_key == "accounts" else None
+            _chk_marks = latest_check_marks() if t_key == "accounts" else None
             acct_meta = ""
             if t_key == "accounts" and results:
                 avail_cnt = sum(1 for qq in results if qq.get("ok") and usable(qq, cfg))
@@ -10320,8 +10493,18 @@ def run_tui():
                         meta3.append((state, sattr))
                     if not q.get("_pending"):
                         meta3.append((f"  p{prio}", theme.accent if prio > 0 else theme.muted))
-                    if chk_sum and chk_sum["verdict"] in ("degraded", "suspicious") and chk_sum["email"] == email.lower():
-                        meta3.append(("  " + chk_sum["short"], chk_sum["attr"]))
+                    _cm = _latest_check_mark_for(q, _chk_marks) if _chk_marks else None
+                    if _cm:
+                        _cv = _cm.get("verdict")
+                        _czh = ui_lang(cfg) != "en"
+                        _cicon, _cs_short, _cstyle = _verdict_ui(_cv, _czh)
+                        _cattr = {"ok_bold": theme.ok, "err_bold": theme.err,
+                                  "warn_bold": theme.warn}.get(_cstyle, theme.muted)
+                        _cwhen = _fmt_check_mark_when(_cm.get("ts"), relative_today=True)
+                        _cbadge = f"{_cicon} {_verdict_short(_cv, _czh)}"
+                        if _cwhen:
+                            _cbadge += f" · {_cwhen}"
+                        meta3.append(("  " + _cbadge, _cattr))
                     left3.append(("  ", theme.text))
                     left3.extend(meta3)
 
