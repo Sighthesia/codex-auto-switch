@@ -22,7 +22,12 @@ usage limit, restart the Codex app-server daemon, and resume Herdr panes.
   when the browser session expired, then browser OAuth + atomic OAuth
   store commit + GUI restart), `--shelve` (Moltskin web sign-out +
   server-side refresh-token revocation, tokens blanked, card kept;
-  current account refused), `--add
+  current account refused; in slot backend `--slot <slot-id>` revokes and
+  blanks that slot's own `codex-home/auth.json` under `auth.lock` with a
+  backup instead of the CC Switch OAuth store, and the revoke request
+  follows the slot proxy policy with region-403 retries; `--shelve <email>`
+  also auto-detects a matching slot; `--slot <slot-id> --auto` re-logs in
+  to restore it), `--add
   email---password---2FA` one-command profile creation + ChatGPT login +
   browser OAuth + atomic OAuth store commit + GUI restart + provider-card
   sync/`meta.providerType` repair; never uses device-code login. Clipboard

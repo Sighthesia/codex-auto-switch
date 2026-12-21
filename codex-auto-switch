@@ -7394,8 +7394,11 @@ def cmd_pool(args):
             return 1
         save_account_cfg(pid, {"shelved": True, "shelved_at": time.time()})
         _extras = _script_config_args(_script_schema(script), cfg)
-        r = subprocess.run([sys.executable, str(script), "--shelve", _email] + _extras,
-                           timeout=900)
+        _argv = [sys.executable, str(script)]
+        if _is_slot_backend(cfg):
+            _argv += ["--slot", str(pid)]
+        _argv += ["--shelve", _email] + _extras
+        r = subprocess.run(_argv, timeout=900)
         if r.returncode == 0:
             print(f"已静置（退出 CC Switch 与 Moltskin 登录）: {_email}")
             return 0
@@ -7416,8 +7419,11 @@ def cmd_pool(args):
             print(s("relogin_missing", cfg), file=sys.stderr)
             return 1
         _extras = _script_config_args(_script_schema(script), cfg)
-        r = subprocess.run([sys.executable, str(script), "--auto", "--account", _email] + _extras,
-                           timeout=1800)
+        if _is_slot_backend(cfg):
+            _argv = [sys.executable, str(script), "--slot", str(pid), "--auto"] + _extras
+        else:
+            _argv = [sys.executable, str(script), "--auto", "--account", _email] + _extras
+        r = subprocess.run(_argv, timeout=1800)
         if r.returncode == 0:
             _enable_account(pid)
             print(f"已取消静置并恢复登录: {_email}")
@@ -10228,10 +10234,13 @@ def _run_streaming(holder, argv, input_text=None, timeout=1800, env=None, pass_f
     holder["rc"] = p.returncode if p.returncode is not None else -1
     return holder["rc"]
 
-def _relogin_worker(holder, script, target_email=None, extra_args=None):
+def _relogin_worker(holder, script, target_email=None, extra_args=None, slot_id=None):
     try:
-        argv = ([sys.executable, str(script), "--auto", "--account", str(target_email)]
-                if target_email else [sys.executable, str(script), "--auto", "--all"])
+        if slot_id:
+            argv = [sys.executable, str(script), "--slot", str(slot_id), "--auto"]
+        else:
+            argv = ([sys.executable, str(script), "--auto", "--account", str(target_email)]
+                    if target_email else [sys.executable, str(script), "--auto", "--all"])
         argv += list(extra_args or [])
         rc = _run_streaming(holder, argv)
         out = holder.get("lines") or []
@@ -10471,13 +10480,15 @@ def _delete_account_worker(holder, script, selector, extra_args=None):
         holder["result"] = ("err", str(e)[:180])
 
 
-def _shelve_worker(holder, script, email, extra_args=None):
+def _shelve_worker(holder, script, email, extra_args=None, slot_id=None):
     """Run the helper's --shelve flow (Moltskin web sign-out + server-side
     refresh-token revocation) in the background, streaming stage lines."""
     try:
-        rc = _run_streaming(holder, [sys.executable, str(script), "--shelve", str(email)]
-                            + list(extra_args or []),
-                            timeout=900)
+        argv = [sys.executable, str(script)]
+        if slot_id:
+            argv += ["--slot", str(slot_id)]
+        argv += ["--shelve", str(email)] + list(extra_args or [])
+        rc = _run_streaming(holder, argv, timeout=900)
         out = holder.get("lines") or []
         if rc == 0:
             good = [ln for ln in out if "✓" in ln]
@@ -11707,8 +11718,11 @@ def run_tui():
             relogin_worker["stage"] = ""
             relogin_worker["started_at"] = time.time()
             _otel = _script_config_args(_script_schema(script), cfg_now)
+            _rslot = (str(target_pid) if (_is_slot_backend(cfg_now) and target_pid)
+                      else None)
             t = threading.Thread(target=_relogin_worker,
-                                 args=(relogin_worker, script, target_email, _otel), daemon=True)
+                                 args=(relogin_worker, script, target_email, _otel, _rslot),
+                                 daemon=True)
             relogin_worker["thread"] = t
             t.start()
             message = (s("relogin_running_one", cfg_now).format(email=relogin_worker["email"])
@@ -11737,8 +11751,11 @@ def run_tui():
             shelve_worker["stage"] = ""
             shelve_worker["started_at"] = time.time()
             _stel = _script_config_args(_script_schema(script), cfg_now)
+            _sslot = (str(target_pid) if (_is_slot_backend(cfg_now) and target_pid)
+                      else None)
             t = threading.Thread(target=_shelve_worker,
-                                 args=(shelve_worker, script, target_email, _stel), daemon=True)
+                                 args=(shelve_worker, script, target_email, _stel, _sslot),
+                                 daemon=True)
             shelve_worker["thread"] = t
             t.start()
             message = s("shelve_running", cfg_now).format(email=target_email)

@@ -390,12 +390,13 @@ def exchange_code(code, verifier):
     return d
 
 
-def revoke_refresh_token(token):
+def revoke_refresh_token(token, proxy=None):
     """Server-side sign-out: revoke one OAuth refresh token at
     auth.openai.com/oauth/revoke (same endpoint Codex logout uses).
     Empty token = already signed out. Raises ReloginError on transport/
     HTTP failure so callers can abort before mutating any local state.
-    The token value is never logged."""
+    A region-rejection 403 (pooled proxy / egress rotation) is retried a few
+    times. The token value is never logged."""
     tok = str(token or "").strip()
     if not tok:
         return True
@@ -409,21 +410,36 @@ def revoke_refresh_token(token):
         headers={"Content-Type": "application/json",
                  "Accept": "application/json",
                  "User-Agent": "codex_cli_rs"})
-    try:
-        with urllib.request.urlopen(req, timeout=30) as r:
-            r.read()
-            status = r.status
-    except urllib.error.HTTPError as e:
+    open_fn = urllib.request.urlopen
+    if proxy:
+        open_fn = urllib.request.build_opener(
+            urllib.request.ProxyHandler({"http": proxy, "https": proxy})).open
+    last_exc = None
+    for attempt in range(5):
         try:
-            detail = e.read().decode("utf-8", "replace")[:200]
-        except Exception:
-            detail = ""
-        raise ReloginError(f"吊销 refresh token 失败 HTTP {e.code}: {detail}")
-    except Exception as e:
-        raise ReloginError(f"吊销 refresh token 失败: {e}")
-    if status not in (200, 204):
-        raise ReloginError(f"吊销 refresh token 失败 HTTP {status}")
-    return True
+            with open_fn(req, timeout=30) as r:
+                r.read()
+                status = r.status
+            if status not in (200, 204):
+                raise ReloginError(f"吊销 refresh token 失败 HTTP {status}")
+            return True
+        except urllib.error.HTTPError as e:
+            try:
+                detail = e.read().decode("utf-8", "replace")[:200]
+            except Exception:
+                detail = ""
+            if (e.code == 403 and "unsupported_country" in detail
+                    and attempt < 4):
+                time.sleep(3)
+                continue
+            raise ReloginError(f"吊销 refresh token 失败 HTTP {e.code}: {detail}")
+        except ReloginError:
+            raise
+        except Exception as e:
+            last_exc = e
+            if attempt < 4:
+                time.sleep(2)
+    raise ReloginError(f"吊销 refresh token 失败: {last_exc}")
 
 
 def _claims(token):
@@ -2533,15 +2549,183 @@ def delete_account_flow(args, selector):
     return aid
 
 
+def _moltskin_web_signout(args, email, profile_id=None, via="CC Switch"):
+    """Sign the account out of its Moltskin ChatGPT web profile (best effort
+    when no profile exists). Returns the Moltskin profile id or None."""
+    mk = Moltskin(args.moltskin_data)
+    mk._discover()
+    mk.ensure_service()
+    pid, prof_name = None, ""
+    if profile_id:
+        try:
+            prof = mk.get_profile(profile_id)
+            prof_name = str(prof.get("name") or "")
+            pid = profile_id
+        except Exception:
+            pid = None
+    if not pid:
+        pid, prof_name = mk.find_profile_optional(email)
+    if pid:
+        log(f"  Moltskin 配置: {prof_name} ({pid})，退出 ChatGPT 网页登录…")
+        started = mk.ensure_profile(pid)
+        try:
+            logout_chatgpt_web(mk, pid, email)
+        except ReloginError:
+            if not started:
+                raise
+            # Fallback for a profile we launched: stop it and clear
+            # its cookies so no web session remains in the profile.
+            mk.stop_profile(pid)
+            started = False
+            try:
+                mk.call(f"/profiles/{pid}/cookies", "DELETE", timeout=30)
+            except Exception as ce:
+                raise ReloginError(f"网页退出登录失败且清 cookies 失败: {ce}")
+            log("  网页 Log out 未生效，已回退清空该配置 cookies")
+        finally:
+            if started:
+                mk.stop_profile(pid)
+        return pid
+    log(f"  ⊘ Moltskin 中没有 {email} 的同名配置，跳过网页退出（仅退出 {via} 登录）")
+    return None
+
+
+def _slot_active_id():
+    try:
+        idx = json.loads((_slots_root() / "slots.json").read_text(encoding="utf-8"))
+        return idx.get("active_slot")
+    except Exception:
+        return None
+
+
+def _slot_for_selector(selector):
+    """Match a slot by id / account email / label / account_id."""
+    sel = str(selector or "").strip().lower()
+    if not sel:
+        return None
+    try:
+        idx = json.loads((_slots_root() / "slots.json").read_text(encoding="utf-8"))
+        ids = list(idx.get("slots") or [])
+    except Exception:
+        ids = [p.name for p in _slots_root().glob("slot-*") if p.is_dir()]
+    matches = []
+    for sid in ids:
+        try:
+            meta = _slot_load_meta(sid)
+        except ReloginError:
+            continue
+        if sel == str(sid).lower():
+            return sid, meta
+        fields = (meta.get("account_email"), meta.get("label"), meta.get("account_id"))
+        if any(str(f or "").strip().lower() == sel for f in fields):
+            matches.append((sid, meta))
+    return matches[0] if len(matches) == 1 else None
+
+
+def _slot_revoke_proxy(meta):
+    """Outbound proxy for the revoke request, mirroring the slot proxy policy
+    (shared -> slot_shared_proxy_url, slot_gateway -> local gateway, direct ->
+    no proxy)."""
+    mode = str((meta or {}).get("proxy_mode") or "direct")
+    if mode == "direct":
+        return None
+    if mode == "slot_gateway":
+        port = (meta or {}).get("gateway_port")
+        return f"http://127.0.0.1:{port}" if isinstance(port, int) else None
+    if mode == "shared":
+        try:
+            p = Path(os.environ.get("CODEX_AUTO_SWITCH_CONFIG")
+                     or (Path.home() / ".config/codex-auto-switch/config.json"))
+            cfg = json.loads(p.read_text(encoding="utf-8"))
+            v = cfg.get("slot_shared_proxy_url")
+            if isinstance(v, str) and v.strip():
+                return v.strip()
+        except Exception:
+            pass
+    return None
+
+
+def shelve_slot_flow(args, slot_id, selector=""):
+    """Shelve a slot-isolated account: Moltskin web sign-out + server-side
+    refresh-token revocation + slot auth.json tokens blanked (backup kept).
+    Slot metadata stays intact so --slot relogin restores the same slot."""
+    meta = _slot_load_meta(slot_id)
+    email = str(meta.get("account_email") or "").strip()
+    sel = str(selector or "").strip()
+    if sel and "@" in sel and email and sel.lower() != email.lower():
+        raise ReloginError(f"选择器 {selector} 与槽位 {slot_id} 的账号 {email} 不一致")
+    label = email or str(meta.get("label") or slot_id)
+    log(f"== 静置账号 {label} ({slot_id}) ==")
+    if _slot_active_id() == slot_id:
+        raise ReloginError("该账号是当前活跃槽位，请先切换到其他槽位后再静置")
+    pid = _moltskin_web_signout(args, email, profile_id=meta.get("moltskin_profile_id"),
+                                via=f"槽位 {slot_id}")
+    revoke_proxy = _slot_revoke_proxy(meta)
+    sdir = _slots_root() / slot_id
+    auth_path = sdir / "codex-home" / "auth.json"
+    with _slot_file_lock(sdir / "auth.lock"):
+        if auth_path.exists():
+            try:
+                raw = auth_path.read_text(encoding="utf-8")
+                store = json.loads(raw)
+            except Exception as e:
+                raise ReloginError(f"读取槽位 auth.json 失败: {e}")
+            if not isinstance(store, dict):
+                store = {}
+            tokens = store.get("tokens") if isinstance(store.get("tokens"), dict) else {}
+            token = str(tokens.get("refresh_token") or "")
+            if token:
+                log("  在服务端吊销 refresh token（退出该账号全部 Codex 登录）…")
+                revoke_refresh_token(token, proxy=revoke_proxy) if revoke_proxy \
+                    else revoke_refresh_token(token)
+            backup_dir = sdir / "backups"
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            ts = time.strftime("%Y%m%d-%H%M%S")
+            backup = backup_dir / f"auth.pre-shelve-{ts}.json"
+            backup.write_text(raw, encoding="utf-8")
+            try:
+                os.chmod(backup, 0o600)
+            except OSError:
+                pass
+            tokens["refresh_token"] = ""
+            tokens["id_token"] = ""
+            tokens["access_token"] = ""
+            if meta.get("account_id") and not tokens.get("account_id"):
+                tokens["account_id"] = str(meta.get("account_id"))
+            store["tokens"] = tokens
+            store["OPENAI_API_KEY"] = None
+            store["auth_mode"] = "chatgpt"
+            store["last_refresh"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            _atomic_write_private(auth_path,
+                                  json.dumps(store, ensure_ascii=False, indent=2) + "\n")
+        else:
+            log(f"  ⊘ 槽位 {slot_id} 没有 auth.json，跳过吊销与清空（仅退出网页登录）")
+    web_note = "，Moltskin 网页已退出" if pid else "；无 Moltskin 配置，未退出网页"
+    log(f"  ✓ 已静置 {label}（槽位 {slot_id} 登录已吊销{web_note}；槽位与记录保留，取消静置走重新登录）")
+    return slot_id
+
+
 def shelve_account_flow(args, selector):
     """Shelve one account: sign it out of CC Switch (server-side refresh
     token revocation; local tokens blanked, card + OAuth record kept so
     the usual --auto re-login restores it) and out of its Moltskin
     ChatGPT web profile. The GUI is stopped around the store write with
-    backups + locks, like delete/commit."""
+    backups + locks, like delete/commit.
+
+    In slot backend (or with --slot) the slot's own auth.json is revoked and
+    blanked instead of the CC Switch OAuth store."""
+    slot_id = str(getattr(args, "slot", None) or "").strip()
+    if slot_id:
+        return shelve_slot_flow(args, slot_id, selector)
     oauth_path = Path(args.oauth_store)
     cc_db = Path(args.cc_db)
-    aid, meta, _ = find_account(oauth_path, selector)
+    try:
+        aid, meta, _ = find_account(oauth_path, selector)
+    except ReloginError:
+        hit = _slot_for_selector(selector)
+        if hit:
+            return shelve_slot_flow(args, hit[0], selector)
+        raise
     email = (meta.get("email") or "").strip()
     log(f"== 静置账号 {email} ==")
     is_real = oauth_path.resolve() == DEFAULT_OAUTH.resolve()
@@ -2560,38 +2744,13 @@ def shelve_account_flow(args, selector):
     if is_real and _gui_pids() and getattr(args, "no_restart_gui", False):
         raise ReloginError("CC Switch GUI 正在运行；静置需临时关闭 GUI 以防内存 token 回写"
                            "（去掉 --no-restart-gui 或先手动关闭 GUI）")
-    mk = Moltskin(args.moltskin_data)
-    mk._discover()
-    mk.ensure_service()
-    pid, prof_name = mk.find_profile_optional(email)
     gui_was = False
     try:
         if is_real:
             gui_was = _stop_gui_for_write()
             if gui_was:
                 log("  已临时关闭 CC Switch GUI…")
-        if pid:
-            log(f"  Moltskin 配置: {prof_name} ({pid})，退出 ChatGPT 网页登录…")
-            started = mk.ensure_profile(pid)
-            try:
-                logout_chatgpt_web(mk, pid, email)
-            except ReloginError:
-                if not started:
-                    raise
-                # Fallback for a profile we launched: stop it and clear
-                # its cookies so no web session remains in the profile.
-                mk.stop_profile(pid)
-                started = False
-                try:
-                    mk.call(f"/profiles/{pid}/cookies", "DELETE", timeout=30)
-                except Exception as ce:
-                    raise ReloginError(f"网页退出登录失败且清 cookies 失败: {ce}")
-                log("  网页 Log out 未生效，已回退清空该配置 cookies")
-            finally:
-                if started:
-                    mk.stop_profile(pid)
-        else:
-            log(f"  ⊘ Moltskin 中没有 {email} 的同名配置，跳过网页退出（仅退出 CC Switch 登录）")
+        pid = _moltskin_web_signout(args, email, via="CC Switch")
         quota_lock = (Path.home() / ".local/state/codex-auto-switch/quota.lock"
                       if is_real else oauth_path.with_suffix(".quota.lock"))
         state_lock = oauth_path.parent / "state-mutation.lock"
@@ -3274,6 +3433,13 @@ def main(argv=None):
     args.seen_links = set()
 
     if args.slot:
+        if args.shelve is not None:
+            try:
+                shelve_slot_flow(args, args.slot, args.shelve)
+                return 0
+            except ReloginError as e:
+                log(f"  ✗ 槽位 {args.slot} 静置失败: {e}")
+                return 1
         email_override = ""
         try:
             if args.add_resume is not None:
