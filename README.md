@@ -392,6 +392,7 @@ prefix), account email, or provider name.
 | `min_weekly_remaining` | `null` (off) | Candidates need at least this % of the 7-day quota remaining (0–100); `null` = no floor. |
 | `max_switches_per_hour` | `0` | Anti-flap guard (`0` = disabled, default). |
 | `poll_sec` / `wait_poll_sec` / `trigger_cooldown_sec` / `quota_periodic_sec` | 15 / 120 / 600 / 300 | Detection loop, no-account recheck, per-pane trigger cooldown, periodic quota warning. |
+| `tui_live_refresh_sec` | `15` | Background live-refresh interval (seconds, TUI Settings → Live refresh) for the currently active/local account's quota, so usage changes appear without pressing `r`/`R`. `0` disables. A failed refresh keeps the last good row (no flicker); account switches and manual refresh still update all rows. |
 | `exit_when_idle` | `false` in code, `true` in the installed default config | Exit the watch loop when no Codex client is present (paired with the timer for on-demand startup). |
 | `idle_grace_sec` | `300` | How long to stay alive after the last Codex client disappears. |
 | `degrade_check_on_switch` | `true` | Auto-run a degrade check after every successful switch (background, serial, never blocks the switch; skipped while one is running). |

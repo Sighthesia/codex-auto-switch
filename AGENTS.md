@@ -277,6 +277,12 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   scrolling so the selected row stays visible; the 3-line account cards
   mirror CC Switch (plan/login date/provider count + remaining bars/percent/
   reset/relative update).
+- TUI live quota: every `tui_live_refresh_sec` (default 15 s, `0` disables)
+  the background silently refreshes ONLY the active account via
+  `query_one_live` + `merge_live_quota_row` (no spinner/message; auto-mode
+  query failure keeps the last good row). Other rows refresh on account
+  switch (`_sync_active_from_backend` restarts the timer + full forced load)
+  or manual `R`/`r`. The interval is a TUI Settings int row.
 - Runtime state/logs: `~/.local/state/codex-auto-switch/`; user config:
   `~/.config/codex-auto-switch/config.json` (hot-reloaded each cycle).
 

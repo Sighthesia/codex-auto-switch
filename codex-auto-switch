@@ -97,6 +97,7 @@ DEFAULT_CONFIG = {
     "wait_poll_sec": 120,
     "trigger_cooldown_sec": 600,
     "quota_periodic_sec": 300,
+    "tui_live_refresh_sec": 15,  # TUI live-refresh of active account quota (0 disables)
     "exit_when_idle": False,
     "idle_grace_sec": 300,
     "degrade_check_on_switch": True,  # run a degrade check after every successful switch
@@ -154,6 +155,7 @@ INT_RANGES = {
     "max_switches_per_hour": (0, 100), "poll_sec": (5, 3600),
     "wait_poll_sec": (30, 86400), "trigger_cooldown_sec": (0, 86400),
     "quota_periodic_sec": (30, 86400), "idle_grace_sec": (0, 86400),
+    "tui_live_refresh_sec": (0, 3600),
     "exec_resume_window_sec": (60, 86400),
     "quota_cache_ttl_sec": (0, 3600),
     "quota_rescan_min_sec": (0, 3600),
@@ -630,6 +632,7 @@ _STR = {
         "pol_pause_non_official": "非官方当前号时暂停",
         "pol_restart_daemon": "重启daemon", "pol_notify": "通知",
         "pol_selection": "选择策略", "pol_resume_backend": "续跑后端", "pol_quota_refresh": "额度刷新模式",
+        "pol_tui_live_refresh": "当前账号实时刷新(s)",
         "pol_five_floor": "5h剩门槛",
         "pol_weekly_floor": "周剩门槛", "pol_continue_prompt": "续跑提示词",
         "pol_language": "语言",
@@ -812,6 +815,7 @@ _STR = {
         "pol_pause_non_official": "Pause on non-official current",
         "pol_restart_daemon": "Restart daemon", "pol_notify": "Notify",
         "pol_selection": "Selection", "pol_resume_backend": "Resume backend", "pol_quota_refresh": "Quota refresh",
+        "pol_tui_live_refresh": "Live refresh (s)",
         "pol_five_floor": "5h floor",
         "pol_weekly_floor": "Weekly floor", "pol_continue_prompt": "Resume prompt",
         "pol_language": "Language",
@@ -3573,6 +3577,41 @@ def rebuild_quota_view(results, cfg):
                           if dt is not None and q.get("queried_at") else None)
         q["snap_state"] = _snap_state_key(q, cfg, cand_ids)
     return cands
+
+def tui_live_refresh_interval(cfg):
+    """Seconds between TUI live quota refreshes of the active account (0=off)."""
+    try:
+        v = int((cfg or {}).get("tui_live_refresh_sec",
+                                DEFAULT_CONFIG["tui_live_refresh_sec"]))
+    except (TypeError, ValueError):
+        v = DEFAULT_CONFIG["tui_live_refresh_sec"]
+    return max(0, min(3600, v))
+
+
+def merge_live_quota_row(results, raw, auto=False):
+    """Merge one live single-account quota row into TUI `results`.
+
+    Returns (row, changed). In auto mode a failed query keeps the previous
+    good row (avoids flicker/overwriting known values on a transient
+    network hiccup); manual refreshes always replace."""
+    if not isinstance(raw, dict) or not raw.get("id"):
+        return None, False
+    pid = raw["id"]
+    idx = next((i for i, q in enumerate(results) if q.get("id") == pid), None)
+    if auto and not raw.get("ok") and idx is not None and results[idx].get("ok"):
+        return results[idx], False
+    row = dict(raw)
+    prof = account_profile(pid, row.get("name", ""))
+    row["email"] = prof["email"]
+    row["plan"] = prof["plan"]
+    row["login_at"] = prof["login_at"]
+    row["providers"] = prof["providers"]
+    if idx is None:
+        results.append(row)
+    else:
+        results[idx] = row
+    return row, True
+
 
 def _live_quota_raw():
     raw = []
@@ -10504,6 +10543,7 @@ def run_tui():
             rows.append({"kind": "enum", "key": "selection", "label": s("pol_selection", cfg), "options": SELECTIONS})
             rows.append({"kind": "enum", "key": "resume_backend", "label": s("pol_resume_backend", cfg), "options": RESUME_BACKENDS})
             rows.append({"kind": "enum", "key": "quota_refresh_mode", "label": s("pol_quota_refresh", cfg), "options": QUOTA_REFRESH_MODES})
+            rows.append({"kind": "int", "key": "tui_live_refresh_sec", "label": s("pol_tui_live_refresh", cfg)})
             rows.append({"kind": "int", "key": "min_five_hour_remaining", "label": s("pol_five_floor", cfg)})
             rows.append({"kind": "int", "key": "min_weekly_remaining", "label": s("pol_weekly_floor", cfg)})
             rows.append({"kind": "text", "key": "continue_prompt", "label": s("pol_continue_prompt", cfg)})
@@ -11511,9 +11551,44 @@ def run_tui():
                     or delete_worker["thread"] is not None or degrade_worker["thread"] is not None
                     or switch_worker["thread"] is not None or bool(single_jobs))
 
+        last_auto_quota_at = time.time()
+
+        def _live_refresh_busy():
+            return (worker["thread"] is not None or bool(single_jobs)
+                    or switch_worker["thread"] is not None
+                    or add_worker["thread"] is not None
+                    or relogin_worker["thread"] is not None
+                    or shelve_worker["thread"] is not None
+                    or delete_worker["thread"] is not None
+                    or degrade_worker["thread"] is not None
+                    or update_worker["thread"] is not None
+                    or model_catalog["thread"] is not None)
+
         while True:
             if _sync_active_from_backend():
+                last_auto_quota_at = time.time()
                 dirty = True
+            # Live-refresh the locally active account's quota in the
+            # background (no spinner/message; keep last good values on a
+            # failed probe). Other rows refresh on switch / manual R / r.
+            _auto_sec = tui_live_refresh_interval(_cfg_now())
+            if (_auto_sec > 0 and not _live_refresh_busy()
+                    and time.time() - last_auto_quota_at >= _auto_sec):
+                _cur_live = current_provider_id()
+                _qref_live = next((qq for qq in results
+                                   if qq.get("id") == _cur_live), None)
+                if (_cur_live and _qref_live is not None
+                        and not _qref_live.get("_pending")
+                        and not _qref_live.get("_loading")):
+                    _holder = {"result": None, "error": None, "auto": True}
+                    _t = threading.Thread(target=_single_quota_worker,
+                                          args=(_holder, _cur_live), daemon=True)
+                    _holder["thread"] = _t
+                    single_jobs[_cur_live] = _holder
+                    _t.start()
+                    last_auto_quota_at = time.time()
+                else:
+                    last_auto_quota_at = time.time()
             if degrade_worker["thread"] is not None and not degrade_worker["thread"].is_alive():
                 degrade_worker["thread"].join()
                 degrade_worker["thread"] = None
@@ -11691,31 +11766,25 @@ def run_tui():
                 single_jobs.pop(_pid, None)
                 loading_ids.discard(_pid)
                 if _job.get("error"):
-                    message = s("load_failed", load_config()).format(err=_job["error"])
+                    if not _job.get("auto"):
+                        message = s("load_failed", load_config()).format(err=_job["error"])
                 elif _job.get("result") is not None:
-                    raw = dict(_job["result"])
-                    prof = account_profile(_pid, raw.get("name", ""))
-                    raw["email"] = prof["email"]
-                    raw["plan"] = prof["plan"]
-                    raw["login_at"] = prof["login_at"]
-                    raw["providers"] = prof["providers"]
-                    idx = next((ii for ii, qq in enumerate(results) if qq.get("id") == _pid), None)
-                    if idx is None:
-                        results.append(raw)
-                    else:
-                        results[idx] = raw
-                    cfg_now = load_config()
-                    cands = rebuild_quota_view(results, cfg_now)
-                    _ttl2 = cfg_now.get("quota_cache_ttl_sec", 120) or 0
-                    if _ttl2 > 0:
-                        _save_quota_snapshot(results, cands, fallback_ttl=_ttl2, cfg=cfg_now)
-                        _snap2 = _load_quota_snapshot(fallback_ttl=_ttl2)
-                        if _snap2:
-                            _SNAP_META.update({"saved_at": _snap2[0], "valid_until": _snap2[3],
-                                               "from_cache": False,
-                                               "queried_at_max": _snap2[4].get("queried_at_max", 0),
-                                               "cfg_snapshot": _snap2[4].get("cfg_snapshot")})
-                    message = s("refreshed_one", cfg_now).format(email=raw["email"])
+                    raw, _changed = merge_live_quota_row(
+                        results, _job["result"], auto=bool(_job.get("auto")))
+                    if _changed:
+                        cfg_now = load_config()
+                        cands = rebuild_quota_view(results, cfg_now)
+                        _ttl2 = cfg_now.get("quota_cache_ttl_sec", 120) or 0
+                        if _ttl2 > 0:
+                            _save_quota_snapshot(results, cands, fallback_ttl=_ttl2, cfg=cfg_now)
+                            _snap2 = _load_quota_snapshot(fallback_ttl=_ttl2)
+                            if _snap2:
+                                _SNAP_META.update({"saved_at": _snap2[0], "valid_until": _snap2[3],
+                                                   "from_cache": False,
+                                                   "queried_at_max": _snap2[4].get("queried_at_max", 0),
+                                                   "cfg_snapshot": _snap2[4].get("cfg_snapshot")})
+                        if not _job.get("auto"):
+                            message = s("refreshed_one", cfg_now).format(email=raw["email"])
             if worker["thread"] is not None and not worker["thread"].is_alive():
                 worker["thread"].join()
                 worker["thread"] = None
