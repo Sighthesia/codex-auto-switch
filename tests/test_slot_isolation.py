@@ -233,6 +233,11 @@ def make_state_db(path, rows):
         has_user_event INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0,
         cli_version TEXT NOT NULL DEFAULT '', first_user_message TEXT NOT NULL DEFAULT '',
         preview TEXT NOT NULL DEFAULT '', creator_user_id TEXT, creator_account_id TEXT)""")
+    con.execute("""CREATE TABLE _sqlx_migrations (
+        version BIGINT PRIMARY KEY, description TEXT NOT NULL, installed_on TEXT NOT NULL,
+        success BOOLEAN NOT NULL, checksum BLOB NOT NULL, execution_time BIGINT NOT NULL)""")
+    con.execute("INSERT INTO _sqlx_migrations VALUES (1, 'threads', '2026-12-19', 1, x'aa', 1)")
+    con.execute("INSERT INTO _sqlx_migrations VALUES (2, 'preview', '2026-12-19', 1, x'bb', 2)")
     for r in rows:
         cols = ",".join(r.keys())
         con.execute(f"INSERT INTO threads ({cols}) VALUES ({','.join('?'*len(r))})", list(r.values()))
@@ -289,7 +294,21 @@ row = con.execute("SELECT * FROM threads WHERE id='sess-child'").fetchone()
 assert row["creator_account_id"] is None and row["creator_user_id"] is None
 assert Path(row["rollout_path"]).exists()
 assert con.execute("SELECT COUNT(*) FROM threads").fetchone()[0] == 2
+# Migration ledger must be carried over; otherwise the app-server replays
+# CREATE TABLE threads and aborts with "threads already exists".
+migs = con.execute("SELECT version, description, success FROM _sqlx_migrations ORDER BY version").fetchall()
+assert [tuple(m) for m in migs] == [(1, "threads", 1), (2, "preview", 1)], migs
 con.close()
+# Pre-existing destination tables without migration rows (the broken-slot
+# case) get the ledger filled in by a follow-up schema ensure.
+_broken_dst = _tmp / "broken-state.sqlite"
+_bc = sqlite3.connect(str(_broken_dst))
+_bc.execute("CREATE TABLE threads (id TEXT PRIMARY KEY)")
+_bc.commit(); _bc.close()
+cas._slot_ensure_state_schema(cas._slot_home("slot-01") / "state_5.sqlite", _broken_dst)
+_bc = sqlite3.connect(str(_broken_dst))
+assert _bc.execute("SELECT COUNT(*) FROM _sqlx_migrations").fetchone()[0] == 2
+_bc.close()
 assert (cas._slot_home("slot-02") / "installation_id").read_text() == iid2_before
 assert not (cas._slot_home("slot-02") / "logs_2.sqlite").exists()
 

@@ -192,8 +192,10 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   still migrates that row. Strip `creator_*`/`account_scoped` meta keys from
   leading `session_meta` lines, propagate the parent's stripped-size delta to
   the child's `history_base.end_byte_offset` (only the first `session_meta`
-  header, which is what Codex reads), create missing schema from source DDL,
-  update `rollout_path`, back up both state DBs under
+  header, which is what Codex reads), create missing schema from source DDL
+  and copy its `_sqlx_migrations` ledger rows (without the ledger the
+  app-server replays `CREATE TABLE threads` and fails with "threads already
+  exists"), update `rollout_path`, back up both state DBs under
   `STATE_DIR/backups/slot-migrate-*` with a ledger. Setting
   `slot_migrate_sessions_on_switch=false` enables the safe handoff: before the
   switch, extract a bounded, redacted plain-text summary from the old slot
@@ -244,6 +246,10 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   display snapshot (`quota-cache.json`) is invalidated on every successful
   account switch (`_invalidate_quota_snapshot`) so `status` never keeps the
   old account's `current` marker until the reset-anchored TTL expires.
+  When every other account's quota query fails (`ok=false`, e.g. transient
+  proxy/network error), the watcher must NOT report "所有账号额度已用完":
+  it notifies a quota-query failure and retries; scan logs include each
+  row's `error`.
 - No account-specific IDs, emails, tokens, or local paths in the repo.
   Provider IDs are discovered from the CC Switch DB at runtime.
 - Detection is event-first: rollout `task_complete` errors with

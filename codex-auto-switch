@@ -1998,17 +1998,26 @@ def slot_start(slot_id, cfg=None, timeout=60):
         if other != slot_id and slot_daemon_running(other, cfg):
             raise RuntimeError(f"another slot daemon is running: {other} (stop it first)")
     log(f"ACTION slot start {slot_id}")
+    _rc = 0
     try:
         r = _slot_run(slot_id, ["codex", "app-server", "daemon", "start"],
                       cfg=cfg, timeout=300)
-        if r.returncode != 0:
-            log(f"WARN slot start {slot_id} rc={r.returncode} err={(r.stderr or '')[-200:]}")
+        _rc = r.returncode
+        if _rc != 0:
+            log(f"WARN slot start {slot_id} rc={_rc} err={(r.stderr or '')[-400:]}")
     except Exception as e:
+        _rc = -1
         log(f"WARN slot start {slot_id}: {type(e).__name__}: {e}")
-    if _slot_wait_running(slot_id, cfg, timeout=timeout, want=True):
+    _wait = timeout if _rc == 0 else min(timeout, 8)
+    if _slot_wait_running(slot_id, cfg, timeout=_wait, want=True):
         if _slot_active() == slot_id:
             _slot_publish_host_control(slot_id)
         return True
+    if _rc != 0:
+        # The start command itself failed (e.g. DB migration error); an
+        # immediate restart would fail the same way and just stall rollback.
+        log(f"WARN slot {slot_id} start command failed rc={_rc}")
+        return False
     log(f"WARN slot {slot_id} not running after start; trying restart")
     try:
         _slot_run(slot_id, ["codex", "app-server", "daemon", "restart"],
@@ -2388,13 +2397,28 @@ def _slot_sqlite_backup(src_path, dst_path):
         return False
 
 def _slot_ensure_state_schema(src_db, dst_db):
-    """Create missing tables/indexes in dst_db using src_db's schema."""
+    """Create missing tables/indexes in dst_db using src_db's schema.
+
+    Also carries over `_sqlx_migrations` rows: Codex opens the state DB with
+    SQLx migrations, so tables copied without their migration ledger make the
+    app-server replay `CREATE TABLE threads` and abort with "threads already
+    exists" on startup.
+    """
     src = sqlite3.connect(f"file:{src_db}?mode=ro", uri=True)
     try:
         objs = src.execute(
             "SELECT type, name, sql FROM sqlite_master WHERE sql IS NOT NULL "
             "AND name NOT LIKE 'sqlite_%' ORDER BY CASE type WHEN 'table' THEN 0 ELSE 1 END"
         ).fetchall()
+        mig_cols, mig_rows = [], []
+        try:
+            mig_cols = [r[1] for r in src.execute("PRAGMA table_info(_sqlx_migrations)")]
+            if mig_cols:
+                qcols = ",".join(mig_cols)
+                mig_rows = src.execute(
+                    f"SELECT {qcols} FROM _sqlx_migrations").fetchall()
+        except Exception:
+            mig_rows = []
     finally:
         src.close()
     dst = sqlite3.connect(str(dst_db))
@@ -2408,6 +2432,21 @@ def _slot_ensure_state_schema(src_db, dst_db):
                 dst.execute(sql)
             except Exception:
                 pass
+        if mig_cols and mig_rows:
+            dst_cols = [r[1] for r in dst.execute("PRAGMA table_info(_sqlx_migrations)")]
+            common = [c for c in mig_cols if c in dst_cols]
+            if common:
+                qcols = ",".join(common)
+                placeholders = ",".join("?" for _ in common)
+                idxs = [mig_cols.index(c) for c in common]
+                for row in mig_rows:
+                    try:
+                        dst.execute(
+                            f"INSERT OR IGNORE INTO _sqlx_migrations ({qcols}) "
+                            f"VALUES ({placeholders})",
+                            [row[i] for i in idxs])
+                    except Exception:
+                        pass
         dst.commit()
     finally:
         dst.close()
@@ -2792,16 +2831,29 @@ def slot_activate(slot_id, cfg=None, st=None, migrate_sessions=()):
     if not ok:
         # Best effort rollback: restore the previously active slot if it was
         # running before this attempt (single-active invariant stays intact).
+        # Always move the active pointer back so the watcher's ensure loop
+        # does not keep retrying an unstartable slot instead of recovery.
+        detail = f"slot {slot_id} daemon failed to start"
         if old and old != slot_id:
+            restored = False
             try:
-                if slot_start(old, cfg):
-                    _slot_set_active(old)
+                restored = bool(slot_start(old, cfg))
+                if restored:
                     _slot_publish_host_control(old)
-                    if st is not None:
-                        st["active_slot"] = old
             except Exception as e:
-                log(f"WARN slot rollback to {old} failed: {e}")
-        return False, f"slot {slot_id} daemon failed to start"
+                log(f"WARN slot rollback to {old} failed: {type(e).__name__}: {e}")
+            _slot_set_active(old)
+            if st is not None:
+                st["active_slot"] = old
+            if restored:
+                detail += f" (rolled back to {old})"
+            else:
+                detail += f"; rollback to {old} also failed"
+                try:
+                    _slot_cleanup_stale_host_link()
+                except Exception:
+                    pass
+        return False, detail
     if st is not None:
         st["active_slot"] = slot_id
     return True, "ok"
@@ -6366,7 +6418,9 @@ def handle_exhausted(st, affected, cfg):
         results, cands = [], []
     cands = _filter_flagged(cands, st)
     for q in results:
-        log(f"scan {q['name']} ok={q['ok']} five={q['five']} seven={q['seven']} cur={q['current']}")
+        _err = q.get("error")
+        log(f"scan {q['name']} ok={q['ok']} five={q['five']} seven={q['seven']} "
+            f"cur={q['current']}" + (f" err={str(_err)[:120]}" if _err else ""))
     try:
         _maybe_notify_low_pool(st, cfg, results)
     except Exception:
@@ -6405,7 +6459,19 @@ def handle_exhausted(st, affected, cfg):
             save_state(st)
         return ok
     plan = _recovery_plan(results, cfg)
-    pid_e, ts_e = _plan_earliest(plan)
+    _cur_id = current_provider_id()
+    _others = [q for q in (results or [])
+               if not (q.get("current") or q.get("id") == _cur_id)]
+    _other_ok = [q for q in _others if q.get("ok")]
+    _query_failed = bool(_others) and not _other_ok
+    if _other_ok:
+        # Prefer a known (successfully queried) account for the reset time;
+        # a failed row's retry timestamp is not a quota reset.
+        _ok_ids = {q.get("id") for q in _others if q.get("ok")}
+        _plan_known = {k: v for k, v in plan.items() if k in _ok_ids} or plan
+        pid_e, ts_e = _plan_earliest(_plan_known)
+    else:
+        pid_e, ts_e = _plan_earliest(plan)
     earliest = _ts_to_iso(ts_e)
     earliest_q = next((q for q in results if q.get("id") == pid_e), None) if pid_e else None
     if not st.get("waiting"):
@@ -6418,16 +6484,28 @@ def handle_exhausted(st, affected, cfg):
         usage = _usage_brief(earliest_q) if earliest_q else ""
         log(f"WAITING no usable account; earliest_reset={when} account={who}; "
             f"panes={pane_ids} plan={ {k[:8]: int(v.get('at', 0)) for k, v in plan.items()} }")
-        if earliest_q:
+        _failed_n = sum(1 for q in results or [] if not q.get("ok"))
+        if _query_failed:
+            # Every other account's quota query failed (network/proxy/token
+            # hiccup): this is NOT evidence that all accounts are exhausted.
+            _errs = [str(q.get("error") or "") for q in _others if q.get("error")]
+            _err = _errs[0] if _errs else "unknown"
+            body = ("当前账号额度已用完，但其他账号额度查询失败\n"
+                    f"无法确认可用账号（{trunc_disp(_err, 40)}），将自动重试并续跑")
+            _title = "Codex 额度查询失败，暂无法切号"
+        elif earliest_q:
             body = (f"所有账号额度已用完，最早恢复 {trunc_disp(who, 18)} {when}"
                     + (f"（{usage}）" if usage else "")
+                    + (f"\n另有 {_failed_n} 个账号查询失败，未计入" if _failed_n else "")
                     + "\n恢复后会自动切号并续跑，无需处理")
+            _title = "Codex 额度耗尽，无法自动继续"
         else:
             body = "暂时找不到可用账号（查询失败或无候选）\n将持续重试，恢复后自动切号并续跑"
+            _title = "Codex 额度耗尽，无法自动继续"
         # Fire once per waiting episode by construction (the waiting gate
         # above); never let the 1h exhausted throttle swallow a fresh
         # episode's only notice.
-        if notify("Codex 额度耗尽，无法自动继续", body, "critical", category="quota"):
+        if notify(_title, body, "critical", category="quota"):
             st["last_exhausted_warn"] = time.time()
             save_state(st)
     else:
