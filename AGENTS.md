@@ -313,6 +313,19 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   `thread/resume` with "cutoff byte offset is past the source rollout".
   Auto-merge on switch is opt-in (default off); while off, TUI/status
   show the guidance tip (`tip_merge_off`).
+- Rollout lineage ids must stay unique per Codex home: Codex resolves
+  `history_base.thread_id` by scanning rollout filenames and takes the first
+  file whose rollout id matches, so a thread's base rollout id (= its thread
+  id) must have exactly one file. Flattening/repointing writes a base file
+  beside the original base (and repeated passes add one per page); stale
+  duplicates make resume resolve the wrong small file and fail with "cutoff
+  byte offset is past the source rollout". `_slot_quarantine_duplicate_rollouts`
+  keeps the candidate covering the referencing pages' byte cutoffs (newest on
+  ties), moves the rest into a backup dir and repoints a threads row that
+  pointed at a moved file; flatten/migrate/sync repair pass all call it, and
+  lineage parent selection (`_pick_rollout_candidate`,
+  `slot_migrate_session._pick_parent_file`) prefers the candidate covering the
+  child's `end_byte_offset` over the newest timestamp.
 - Daemon handling: never unlink live app-server/updater sockets (protect symlink targets + /proc/net/unix paths), verify every restart with `daemon version` (a non-zero `daemon restart` is failure even if an older server still answers `version`; fall back to stop/start and, for an "unmanaged" server, terminate only the `app-server --managed-daemon` process owning the control socket before starting fresh), and keep the systemd unit `KillMode=process` so watcher lifecycle never kills the Codex daemon. If the current account appears in `flagged_accounts` (e.g. written by a manual CLI/TUI check), the watcher cycle switches away from it and preserves its annotated `disabled_reason`.
 - Degrade result panel (`v` / after manual check): record list with pinned
   aligned header (时间/结论/账号/决定性依据/触发) and decisive basis per row

@@ -2761,6 +2761,149 @@ def _first_session_meta_payload(path):
     return {}
 
 
+def _rollout_file_ts(path):
+    """Filename timestamp token (lexicographically sortable) of a rollout file."""
+    m = re.match(r"^rollout-(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2})-", Path(path).name)
+    return m.group(1) if m else ""
+
+
+def _rollout_covers_offset(path, offset):
+    """True when `path` ends a complete JSONL line at byte `offset`.
+
+    Codex follows `history_base.end_byte_offset` backwards into an ancestor
+    rollout and rejects the lineage ("cutoff byte offset is past the source
+    rollout") unless the source file is at least that long and the offset
+    lands on a line boundary.
+    """
+    try:
+        offset = int(offset)
+        size = Path(path).stat().st_size
+    except (OSError, TypeError, ValueError):
+        return False
+    if offset < 0 or size < offset:
+        return False
+    if offset == 0:
+        return True
+    pos = 0
+    try:
+        with open(path, "rb") as fh:
+            for raw in fh:
+                pos += len(raw)
+                if pos == offset:
+                    return True
+                if pos > offset:
+                    return False
+    except OSError:
+        return False
+    return False
+
+
+def _pick_rollout_candidate(paths, cutoff=None, keep=None):
+    """Pick the best file among duplicate rollout-id candidates.
+
+    Prefer a candidate that covers the requested byte `cutoff` (or the
+    explicit `keep` one when it is equally valid), then the newest filename
+    timestamp, then the largest file.
+    """
+    pool = [Path(p) for p in paths if Path(p).exists()]
+    if not pool:
+        return None
+    if cutoff is not None:
+        cover = [p for p in pool if _rollout_covers_offset(p, cutoff)]
+        if cover:
+            pool = cover
+    if keep is not None:
+        kp = Path(keep)
+        if kp in pool:
+            return kp
+    return max(pool, key=lambda p: (_rollout_file_ts(p),
+                                    p.stat().st_size if p.exists() else 0,
+                                    str(p)))
+
+
+def _slot_quarantine_duplicate_rollouts(home, thread_id, keep=None):
+    """Move obsolete duplicate base rollouts out of a Codex home.
+
+    Codex resolves `history_base.thread_id` by scanning rollout filenames for
+    the rollout id; a thread whose base rollout id equals the thread id must
+    therefore have exactly one such file. Flattening used to write a second
+    base file (and repeat passes left one per page), so resume could pick a
+    stale small copy and fail with "cutoff byte offset is past the source
+    rollout". Keep the candidate covering the page cutoffs (newest on ties)
+    and move every other duplicate into a backup directory. If the thread's
+    rollout_path points at a quarantined file, repoint it to the survivor.
+    Returns (kept_path_or_None, moved_paths).
+    """
+    home = Path(home)
+    tid = str(thread_id)
+    files = []
+    for sub in ("sessions", "archived_sessions"):
+        root = home / sub
+        if root.exists():
+            files.extend(root.glob("**/rollout-*.jsonl"))
+    cands = []
+    cutoffs = []
+    for p in files:
+        _tid, rid = _rollout_file_ids(p)
+        if not rid:
+            continue
+        if rid == tid:
+            cands.append(p)
+        try:
+            meta = _first_session_meta_payload(p)
+        except OSError:
+            continue
+        hb = meta.get("history_base") if isinstance(meta.get("history_base"), dict) else {}
+        if str(hb.get("thread_id") or "") == tid:
+            if isinstance(hb.get("end_byte_offset"), int):
+                cutoffs.append(hb["end_byte_offset"])
+    if len(cands) <= 1:
+        return (str(cands[0]) if cands else None), []
+    if cutoffs:
+        max_cut = max(cutoffs)
+        covering = [c for c in cands if _rollout_covers_offset(c, max_cut)]
+        chosen_pool = covering or [c for c in cands
+                                   if any(_rollout_covers_offset(c, co) for co in cutoffs)]
+    else:
+        chosen_pool = []
+    chosen = _pick_rollout_candidate(chosen_pool, keep=keep) if chosen_pool else None
+    if chosen is None:
+        chosen = _pick_rollout_candidate(cands, keep=keep)
+    moved = []
+    backup_dir = None
+    for c in sorted(str(x) for x in cands if Path(x).resolve() != chosen.resolve()):
+        try:
+            if backup_dir is None:
+                backup_dir = _slot_backup_dir("rollout-dedupe")
+            try:
+                rel = Path(c).resolve().relative_to(home.resolve())
+            except Exception:
+                rel = Path(c).name
+            dst = backup_dir / rel
+            _slot_ensure_dir(dst.parent, 0o700)
+            shutil.move(c, str(dst))
+            moved.append(c)
+        except Exception as e:
+            log(f"WARN rollout dedupe {str(Path(c).name)[:44]}: {type(e).__name__}: {e}")
+    if moved:
+        log(f"slot rollout dedupe {tid[:8]}: kept={chosen.name} moved={len(moved)}")
+        # Avoid leaving a threads row pointing at a quarantined base rollout.
+        db = home / "state_5.sqlite"
+        if db.exists():
+            try:
+                con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+                try:
+                    row = con.execute("SELECT rollout_path FROM threads WHERE id=?",
+                                      (tid,)).fetchone()
+                finally:
+                    con.close()
+                if row and row[0] and not Path(row[0]).exists():
+                    _slot_repoint_rollout(db, tid, chosen)
+            except Exception as e:
+                log(f"WARN rollout dedupe repoint {tid[:8]}: {type(e).__name__}: {e}")
+    return str(chosen), moved
+
+
 def _slot_reset_thread_projection(home, thread_id):
     """Drop a migrated thread's paginated-history projection in `home`.
 
@@ -2825,6 +2968,7 @@ def _slot_flatten_fork_rollout(home, thread_id):
     meta = _first_session_meta_payload(final)
     hb = meta.get("history_base") if isinstance(meta.get("history_base"), dict) else {}
     if not hb:
+        _slot_quarantine_duplicate_rollouts(home, thread_id, keep=final)
         return True, None, ""
     idx = {}
     for sub in ("sessions", "archived_sessions"):
@@ -2832,8 +2976,8 @@ def _slot_flatten_fork_rollout(home, thread_id):
         if root.exists():
             for p in root.glob("**/rollout-*.jsonl"):
                 _tid, rid = _rollout_file_ids(p)
-                if rid and rid not in idx:
-                    idx[rid] = p
+                if rid:
+                    idx.setdefault(rid, []).append(p)
     def _line_count(p):
         n = 0
         with open(p, "rb") as fh:
@@ -2863,11 +3007,13 @@ def _slot_flatten_fork_rollout(home, thread_id):
         h = m.get("history_base") if isinstance(m.get("history_base"), dict) else {}
         total = _line_count(path)
         if h and str(h.get("thread_id") or ""):
-            parent = idx.get(str(h["thread_id"]))
-            if parent is None:
+            parents = idx.get(str(h["thread_id"])) or []
+            if not parents:
                 raise ValueError(f"lineage parent missing: {h['thread_id']}")
             p_ord = h.get("end_ordinal_exclusive")
             p_byte = h.get("end_byte_offset")
+            parent = _pick_rollout_candidate(
+                parents, cutoff=p_byte if isinstance(p_byte, int) else None)
             _collect(parent,
                      p_ord if isinstance(p_ord, int) else None,
                      p_byte if isinstance(p_byte, int) else None)
@@ -2937,6 +3083,7 @@ def _slot_flatten_fork_rollout(home, thread_id):
             except Exception:
                 _flat_id_ok = False
             if _flat_id_ok:
+                _slot_quarantine_duplicate_rollouts(home, thread_id, keep=flat)
                 _ok_upd, _err_upd = _slot_repoint_rollout(db, thread_id, flat)
                 return (_ok_upd, str(flat) if _ok_upd else None, _err_upd)
             # Same-size stale flat with a wrong head id: rebuild over it.
@@ -2965,6 +3112,7 @@ def _slot_flatten_fork_rollout(home, thread_id):
         except OSError:
             pass
         return False, None, f"{type(e).__name__}: {e}"
+    _slot_quarantine_duplicate_rollouts(home, thread_id, keep=flat)
     _ok_upd, _err_upd = _slot_repoint_rollout(db, thread_id, flat)
     if not _ok_upd:
         return False, None, _err_upd
@@ -3094,10 +3242,28 @@ def slot_migrate_session(src_slot, dst_slot, session_id, cfg=None):
                 continue
             for p in root.glob("**/rollout-*.jsonl"):
                 _tid, rid = _rollout_file_ids(p)
-                if rid and rid not in idx:
-                    idx[rid] = (p, sub)
+                if rid:
+                    idx.setdefault(rid, []).append((p, sub))
         rollout_index = idx
         return idx
+
+    def _pick_parent_file(ref, byte_cutoff=None):
+        """Best source file for a history_base rollout id.
+
+        A flattened base rollout can coexist with the thread's original base
+        under the same rollout id; pick the copy that covers the referencing
+        page's byte cutoff, then the newest/largest one.
+        """
+        cands = _index().get(ref) or []
+        if not cands:
+            return None
+        if byte_cutoff is not None:
+            cover = [c for c in cands if _rollout_covers_offset(c[0], byte_cutoff)]
+            if cover:
+                cands = cover
+        return max(cands, key=lambda c: (_rollout_file_ts(c[0]),
+                                         c[0].stat().st_size if c[0].exists() else 0,
+                                         str(c[0])))
 
     def _dst_path_for(src_path, sub):
         try:
@@ -3129,7 +3295,8 @@ def slot_migrate_session(src_slot, dst_slot, session_id, cfg=None):
             return False, 0, f"lineage read failed: {e}"
         hb = meta.get("history_base") if isinstance(meta.get("history_base"), dict) else {}
         parent_ref = str(hb.get("thread_id") or "")
-        okp, parent_delta, errp = _resolve_parent(parent_ref, rid)
+        _hb_cut = hb.get("end_byte_offset") if isinstance(hb.get("end_byte_offset"), int) else None
+        okp, parent_delta, errp = _resolve_parent(parent_ref, rid, _hb_cut)
         if not okp:
             return False, 0, f"lineage parent failed: {errp}"
         dst_path = _dst_path_for(src_path, sub)
@@ -3144,7 +3311,7 @@ def slot_migrate_session(src_slot, dst_slot, session_id, cfg=None):
         result["migrated_rollouts"].append(rid)
         return True, delta, ""
 
-    def _resolve_parent(ref, own_rid):
+    def _resolve_parent(ref, own_rid, byte_cutoff=None):
         """Migrate the lineage parent named by history_base.thread_id `ref`."""
         if not ref or (own_rid and ref == own_rid):
             return True, 0, ""
@@ -3152,7 +3319,7 @@ def slot_migrate_session(src_slot, dst_slot, session_id, cfg=None):
             return True, deltas[ref], ""
         if ref in seen_rollouts:
             return False, 0, "lineage cycle"
-        hit = _index().get(ref)
+        hit = _pick_parent_file(ref, byte_cutoff)
         if hit:
             p, sub = hit
             return _migrate_segment(p, sub, ref)
@@ -3180,7 +3347,8 @@ def slot_migrate_session(src_slot, dst_slot, session_id, cfg=None):
         _tid, own_rid = _rollout_file_ids(rollout_src)
         hb = meta.get("history_base") if isinstance(meta.get("history_base"), dict) else {}
         parent_ref = str(hb.get("thread_id") or "")
-        okp, parent_delta, errp = _resolve_parent(parent_ref, own_rid or sid)
+        _hb_cut = hb.get("end_byte_offset") if isinstance(hb.get("end_byte_offset"), int) else None
+        okp, parent_delta, errp = _resolve_parent(parent_ref, own_rid or sid, _hb_cut)
         if not okp:
             return False, 0, f"fork parent migration failed: {errp}"
         sub = "sessions"
@@ -3236,6 +3404,7 @@ def slot_migrate_session(src_slot, dst_slot, session_id, cfg=None):
     result["flattened"] = {}
     result["flatten_failed"] = []
     result["projection_reset"] = []
+    result["deduped_rollouts"] = []
     for _mid in list(result.get("migrated_ids") or []):
         _okf, _flat, _errf = _slot_flatten_fork_rollout(dst_home, _mid)
         if _flat:
@@ -3243,6 +3412,9 @@ def slot_migrate_session(src_slot, dst_slot, session_id, cfg=None):
         if not _okf:
             result["flatten_failed"].append(_mid)
             log(f"WARN slot migrate flatten {str(_mid)[:8]}: {_errf} (keeping copied lineage)")
+        _kept, _moved = _slot_quarantine_duplicate_rollouts(dst_home, _mid)
+        if _moved:
+            result["deduped_rollouts"].append(_mid)
         # Repair head-meta id on any flattened rollout already sitting in the
         # destination (pre-existing or just produced above). Native fork files
         # carry the parent's id on the first line; thread/read rejects them.
@@ -3981,6 +4153,7 @@ def cmd_slot(args):
                 if (_i + 1) % 20 == 0:
                     print(f"  已同步 {_i + 1}/{len(_ids)} …", flush=True)
             _meta_repaired = []
+            _deduped_repair = []
             # Repair pass: flatten any fork-chain rollout now present in the
             # destination (e.g. migrated earlier but flattening failed then),
             # resetting its projection. Already-flat threads are untouched.
@@ -3992,6 +4165,9 @@ def cmd_slot(args):
                         _slot_reset_thread_projection(_slot_home(_dst), _tid)
                     elif not _okf:
                         log(f"WARN slot sync flatten repair {str(_tid)[:8]}: {_errf}")
+                    _kept, _moved = _slot_quarantine_duplicate_rollouts(_slot_home(_dst), _tid)
+                    if _moved:
+                        _deduped_repair.append(_tid)
                     _okr, _changed, _errr = _slot_repair_flat_meta_id(
                         _slot_home(_dst), _tid)
                     if _changed:
@@ -4002,6 +4178,8 @@ def cmd_slot(args):
                     print(f"  已拼平修复 fork 链 {len(_flattened_repair)} 条 …", flush=True)
                 if _meta_repaired:
                     print(f"  已修复 fork 头元数据 {len(_meta_repaired)} 条 …", flush=True)
+                if _deduped_repair:
+                    print(f"  已清理重复 base rollout {len(_deduped_repair)} 条 …", flush=True)
         finally:
             if _was_active:
                 _ok_act, _det_act = slot_activate(_dst, cfg, None, migrate_sessions=[])
@@ -4010,6 +4188,7 @@ def cmd_slot(args):
         print(json.dumps({"slot": _dst, "synced": len(_done), "skipped": _skipped,
                           "flattened_repair": len(_flattened_repair),
                           "meta_repaired": len(_meta_repaired),
+                          "deduped_repair": len(_deduped_repair),
                           "failed": _failed}, ensure_ascii=False, indent=1))
         return 0 if not _failed else 1
     if cmd == "activate":
