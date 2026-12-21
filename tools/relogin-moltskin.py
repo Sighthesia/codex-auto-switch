@@ -47,6 +47,7 @@ import subprocess
 import sys
 import threading
 import time
+import http.cookiejar
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -1083,6 +1084,7 @@ def drive_browser_login(mk, pid, url, email, expected_ws, plan_type, timeout=90,
     phone_tel_seen = ""
     phone_tel_since = 0.0
     totp_cache = {}
+    _zaoci = _ZaociSmsFlow()
     _chrome_errs = 0
     while time.time() < deadline:
         u, text = _page_state(mk, pid, tid)
@@ -1175,6 +1177,19 @@ def drive_browser_login(mk, pid, url, email, expected_ws, plan_type, timeout=90,
                 _vals = {}
             _tel = str(_vals.get("tel") or "").strip()
             _code = str(_vals.get("code") or "").strip()
+            if _zaoci.enabled:
+                try:
+                    if step == "add-phone":
+                        _zaoci.handle_add_phone(mk, pid, tid, _tel, text)
+                    else:
+                        _zaoci.handle_phone_otp(mk, pid, tid, _code, text)
+                    if _zaoci.consume_extension():
+                        manual_deadline = max(manual_deadline or 0, time.time() + manual_timeout)
+                        deadline = max(deadline, manual_deadline)
+                        phone_clicked_val = ""
+                        phone_tel_seen = ""
+                except Exception as e:
+                    log(f"  WARN zaoci 自动接码失败（本轮回退人工等待）: {e}")
             if step == "add-phone":
                 _junk = _digits_only(email)
                 if _tel and _junk and _tel == _junk:
@@ -1531,6 +1546,300 @@ def _autofill_email_otp(mk, pid, tid, email_profile_id):
                 pass
 
 
+class ZaociError(Exception):
+    pass
+
+
+def _zaoci_config():
+    """smszaoci 接码配置 ~/.config/codex-auto-switch/smszaoci.json（0600）:
+    {email, password, base_url?, price_fen?, country_id?, service_id?}。
+    平台 API(bearer) 只返回号码/收码状态、不返回验证码且订单需网页逐笔确认，
+    故自动收码必须走网页登录会话（email+password）。"""
+    path = os.environ.get("SMS_ZAOCI_CONFIG") or os.path.expanduser(
+        "~/.config/codex-auto-switch/smszaoci.json")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            cfg = json.load(fh)
+    except Exception:
+        return None
+    if not isinstance(cfg, dict) or not cfg.get("email") or not cfg.get("password"):
+        return None
+    return cfg
+
+
+class ZaociSmsClient:
+    """smszaoci 网页会话接口：下单 /api/orders、poll、next-code、cancel、done。"""
+
+    def __init__(self, cfg):
+        self.base = str(cfg.get("base_url") or "https://sms.gpt-zaoci.top").rstrip("/")
+        self.email = str(cfg.get("email") or "")
+        self.password = str(cfg.get("password") or "")
+        self.price_fen = int(cfg.get("price_fen") or 109)
+        self.country_id = str(cfg.get("country_id") or "187")  # 美国
+        self.service_id = str(cfg.get("service_id") or "dr")  # OpenAI (ChatGPT)
+        self._jar = http.cookiejar.CookieJar()
+        self._opener = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(self._jar))
+
+    def _req(self, method, path, body=None, timeout=30):
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(self.base + path, data=data, method=method, headers={
+            "Content-Type": "application/json", "Origin": self.base,
+            "Referer": self.base + "/",
+            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131 Safari/537.36"})
+        try:
+            with self._opener.open(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode() or "{}")
+        except urllib.error.HTTPError as e:
+            raw = e.read().decode(errors="replace")
+            try:
+                msg = (json.loads(raw or "{}") or {}).get("message")
+            except Exception:
+                msg = raw.strip()[:120] or None
+            err = ZaociError(f"{path} HTTP {e.code}: {msg or 'request failed'}")
+            err.status = e.code
+            try:
+                err.retry_after = float(e.headers.get("Retry-After") or 0)
+            except Exception:
+                err.retry_after = 0.0
+            raise err from e
+
+    def ensure_login(self):
+        sess = self._req("GET", "/api/session")
+        if not sess.get("signedIn"):
+            self._req("POST", "/api/account/login",
+                      {"email": self.email, "password": self.password})
+        return True
+
+    def best_route(self):
+        data = self._req("GET", f"/api/live/catalog?service={self.service_id}"
+                                f"&country={self.country_id}", timeout=45)
+        routes = [r for r in (data.get("routes") or [])
+                  if int(r.get("price") or -1) == self.price_fen and int(r.get("stock") or 0) > 0]
+        if not routes:
+            raise ZaociError(f"无 {self.price_fen} 分报价的可用 OpenAI 路由（country={self.country_id}）")
+        route = max(routes, key=lambda r: int(r.get("stock") or 0))
+        return ([str(route["service"]), str(route["country"]), str(route["provider"])],
+                (data.get("meta") or {}).get("version"))
+
+    def poll(self, oid):
+        out = self._req("POST", f"/api/orders/{oid}", {"action": "poll"})
+        return out.get("order") or out
+
+    def acquire_number(self, timeout=120):
+        self.ensure_login()
+        route, version = self.best_route()
+        body = {"route": route, "expectedPrice": self.price_fen,
+                "requestId": str(uuid.uuid4()), "confirmLive": True,
+                "waitForNumber": True}
+        if version:
+            body["version"] = version
+        out = self._req("POST", "/api/orders", body, timeout=45)
+        order = out.get("order") or {}
+        oid = order.get("id")
+        if not oid:
+            raise ZaociError(f"下单无订单编号: {str(out)[:200]}")
+        deadline = time.time() + timeout
+        warned = False
+        while time.time() < deadline:
+            try:
+                order = self.poll(oid)
+            except ZaociError as e:
+                if getattr(e, "status", None) == 429 and not warned:
+                    log(f"  WARN zaoci 取号轮询限流（429），退避重试: {e}")
+                    warned = True
+                time.sleep(max(5.0, float(getattr(e, "retry_after", 0) or 0)))
+                continue
+            address = str(order.get("address") or "").strip()
+            if address:
+                digits = _digits_only(address)
+                dial, national = "1", digits
+                if len(digits) == 11 and digits.startswith("1"):
+                    national = digits[1:]
+                return order, national, dial
+            if str(order.get("status") or "") in ("cancelled", "rejected", "failed"):
+                raise ZaociError(f"取号失败 status={order.get('status')} note={order.get('note') or ''}")
+            time.sleep(5)
+        raise ZaociError("等待分配号码超时")
+
+    @staticmethod
+    def codes_of(order):
+        codes = order.get("codes") if isinstance(order.get("codes"), list) else None
+        if codes:
+            return [str(c).strip() for c in codes if str(c).strip()]
+        code = str(order.get("code") or "").strip()
+        return [code] if code else []
+
+    def cancel(self, order):
+        oid = (order or {}).get("id")
+        if not oid:
+            return None
+        if order.get("canCancelLocal"):
+            action = "cancel-unissued"
+        elif order.get("canCancel"):
+            action = "cancel"
+        elif order.get("canRequestCancel"):
+            action = "request-cancel"
+        else:
+            action = "cancel"
+        out = self._req("POST", f"/api/orders/{oid}", {"action": action})
+        return out.get("order") or out
+
+    def done(self, oid):
+        try:
+            self._req("POST", f"/api/orders/{oid}", {"action": "done"})
+        except Exception:
+            pass
+
+
+_BAD_NUMBER_HINTS = ("invalid phone", "not a valid phone", "could not send",
+                     "unable to send", "try a different phone",
+                     "use a different phone", "suspended", "号码无效", "无法发送")
+
+
+class _ZaociSmsFlow:
+    """Phone-step automation: rent a zaoci number -> fill -> poll code ->
+    30s 无码点 Resend -> 再 30s 无码/号码报错则取消订单换号重试。"""
+
+    MAX_NUMBERS = 3
+
+    def __init__(self):
+        cfg = _zaoci_config()
+        self.client = ZaociSmsClient(cfg) if cfg else None
+        self.order = None
+        self.national = ""
+        self.dial = "1"
+        self.acquired_at = 0.0
+        self.window_start = 0.0  # first successful no-code poll of current 30s window
+        self.resend_done = False
+        self.next_poll_at = 0.0
+        self.poll_failures = 0
+        self.numbers = 0
+        self.just_acquired = False
+
+    @property
+    def enabled(self):
+        return self.client is not None
+
+    def _acquire(self):
+        if self.numbers >= self.MAX_NUMBERS:
+            raise ZaociError(f"已换号 {self.numbers} 次仍失败，停止自动接码")
+        order, national, dial = self.client.acquire_number()
+        self.order, self.national, self.dial = order, national, dial
+        self.numbers += 1
+        self.acquired_at = time.time()
+        self.window_start = 0.0
+        self.resend_done = False
+        self.next_poll_at = 0.0
+        self.poll_failures = 0
+        self.just_acquired = True
+        log(f"  ✓ zaoci 已取号 ***{national[-4:]}（第{self.numbers}个，¥{self.client.price_fen / 100:.2f}）")
+
+    def _rotate(self, why):
+        if self.order:
+            try:
+                cancelled = self.client.cancel(self.order)
+                log(f"  zaoci 取消订单（{why}）: status={(cancelled or {}).get('status') or '?'}")
+            except Exception as e:
+                log(f"  WARN zaoci 取消订单失败（{why}）: {e}")
+        self.order = None
+        self.national = ""
+        self._acquire()
+
+    def handle_add_phone(self, mk, pid, tid, tel, text):
+        low = text.lower()
+        if (self.order and self.national and _digits_only(tel) == _digits_only(self.national)
+                and any(h in low for h in _BAD_NUMBER_HINTS)
+                and time.time() - self.acquired_at > 4):
+            log("  ⚠ 页面报错/号码不可用，取消订单换号")
+            self._rotate("号码报错不可用")
+            _fill_input(mk, pid, tid, "input[type=tel]", self.national)
+            return "rotated+filled"
+        if self.order is None:
+            self._acquire()
+            _fill_input(mk, pid, tid, "input[type=tel]", self.national)
+            return "acquired+filled"
+        if _digits_only(tel) != _digits_only(self.national):
+            _fill_input(mk, pid, tid, "input[type=tel]", self.national)
+            return "filled"
+        return "waiting-submit"
+
+    def handle_phone_otp(self, mk, pid, tid, code_val, text):
+        if self.order is None:
+            return "no-order"  # 号码是之前绑定的本机号，非本轮租号 -> 回退人工
+        now = time.time()
+        low = text.lower()
+        if any(h in low for h in ("suspended", "account disabled", "try a different phone",
+                                   "use a different phone")):
+            log("  ⚠ OpenAI 报告号码/账号异常，取消订单换号")
+            self._rotate("页面报告 suspended/不可用")
+            self._try_back_to_add_phone(mk, pid, tid)
+            return "rotated"
+        # Poll at the web UI's own cadence (6.5s); on 429 back off and do NOT
+        # count blind time toward the 30s no-code windows (window_start only
+        # advances on a successful poll that confirms no code yet).
+        if now >= self.next_poll_at:
+            try:
+                self.order = self.client.poll(self.order["id"]) or self.order
+                codes = self.client.codes_of(self.order)
+                if not codes and self.order.get("awaitingNextCode"):
+                    try:
+                        out = self.client._req("POST", f"/api/orders/{self.order['id']}",
+                                               {"action": "next-code", "sequence": 0})
+                        self.order = out.get("order") or self.order
+                        codes = self.client.codes_of(self.order)
+                    except Exception:
+                        pass
+                self.poll_failures = 0
+                self.next_poll_at = now + 7
+                if codes:
+                    code = codes[-1]
+                    if str(code_val or "").strip() != code:
+                        _fill_input(mk, pid, tid, CODE_INPUT_SEL, code)
+                        log("  ✓ zaoci 已收到短信验证码，已填入")
+                        self.client.done(self.order["id"])
+                        return "filled-code"
+                    return "code-present"
+                if self.window_start == 0.0:
+                    self.window_start = now
+            except ZaociError as e:
+                self.poll_failures += 1
+                if getattr(e, "status", None) == 429:
+                    delay = max(float(getattr(e, "retry_after", 0) or 0),
+                                min(45.0, 15.0 * 2 ** min(3, self.poll_failures - 1)))
+                else:
+                    delay = 10.0
+                self.next_poll_at = now + delay
+                if self.poll_failures <= 2 or self.poll_failures % 5 == 0:
+                    log(f"  WARN zaoci 轮询失败退避 {delay:.0f}s（第{self.poll_failures}次）: {e}")
+        if self.window_start and now - self.window_start >= 30 and not self.resend_done:
+            clicked = _click_continue(mk, pid, tid, "resend|重新发送|send again|再次发送")
+            self.resend_done = True
+            self.window_start = 0.0
+            log(f"  zaoci 确认 30s 无码，点 Resend: {clicked!r}，再等 30s")
+            return "resent"
+        if self.resend_done and self.window_start and now - self.window_start >= 30:
+            log("  zaoci Resend 后确认再等 30s 仍无码，取消订单换号")
+            self._rotate("Resend 后仍无码")
+            self._try_back_to_add_phone(mk, pid, tid)
+            return "rotated"
+        return "waiting"
+
+    def _try_back_to_add_phone(self, mk, pid, tid):
+        try:
+            clicked = _click_continue(mk, pid, tid,
+                                      "^Back$|different phone|use another|重新输入|返回上一步")
+            if clicked != "none":
+                log(f"  已尝试回到换号页面: {clicked!r}（新号将自动填入）")
+        except Exception:
+            pass
+
+    def consume_extension(self):
+        ext = self.just_acquired
+        self.just_acquired = False
+        return ext
+
+
 def login_chatgpt_web(mk, pid, email, password, totp_secret, manual_timeout=600, email_profile_id=None,
                       totp_code_fn=None, expected_workspace=""):
     """Drive chatgpt.com email -> password -> TOTP login. Phone number,
@@ -1598,6 +1907,7 @@ def login_chatgpt_web(mk, pid, email, password, totp_secret, manual_timeout=600,
     last_submitted_code = ""
     last_submit_ts = 0.0
     totp_cache = {}
+    _zaoci = _ZaociSmsFlow()
 
     # TOTP source: plaintext secret (--add flow) or a provider returning the
     # profile's current code (re-login flow, where Moltskin only exposes
@@ -1769,16 +2079,41 @@ def login_chatgpt_web(mk, pid, email, password, totp_secret, manual_timeout=600,
                     "完成后重新运行同一命令即可继续。")
             if mkey.startswith("add-phone"):
                 _tel = str(st.get("tel_val") or "").strip()
+                if _zaoci.enabled:
+                    try:
+                        _zaoci.handle_add_phone(mk, pid, tid, _tel, text)
+                        if _zaoci.consume_extension():
+                            manual_deadline = time.time() + manual_timeout
+                            deadline = max(deadline, manual_deadline)
+                    except Exception as e:
+                        log(f"  WARN zaoci 自动接码失败（本轮回退人工等待）: {e}")
                 _junk = _digits_only(email)
-                if _tel and _junk and _tel == _junk:
+                if _tel and _junk and _tel == _junk and _digits_only(_tel) != _digits_only(_zaoci.national):
                     log("  WARN 检测到手机号输入框被自动写入邮箱数字（Moltskin 自动填充），"
                         "已清空，请手动填写手机号")
                     try:
                         _fill_input(mk, pid, tid, "input[type=tel]", "")
                     except Exception:
                         pass
+                elif (_zaoci.order and _digits_only(_tel) == _digits_only(_zaoci.national)
+                        and _tel != last_manual_clicked):
+                    last_manual_clicked = _tel
+                    try:
+                        _clicked = _click_continue(mk, pid, tid)
+                        log(f"  zaoci 号码已填，自动点击继续: {_clicked!r}")
+                    except Exception as e:
+                        log(f"  WARN 自动点击继续失败（下一轮重试）: {e}")
+                        last_manual_clicked = ""
             elif mkey.startswith("phone-otp"):
                 _cv = str(st.get("code_val") or "").strip()
+                if _zaoci.enabled:
+                    try:
+                        _zaoci.handle_phone_otp(mk, pid, tid, _cv, text)
+                        if _zaoci.consume_extension():
+                            manual_deadline = time.time() + manual_timeout
+                            deadline = max(deadline, manual_deadline)
+                    except Exception as e:
+                        log(f"  WARN zaoci 自动接码失败（本轮回退人工等待）: {e}")
                 if len(_cv) >= 6 and _is_totp_like(mk, pid, totp_secret, _cv, totp_cache):
                     log("  WARN 检测到短信验证码框被自动填入 2FA 动态码（Moltskin 自动填充），"
                         "已清空，请手动输入短信验证码")
