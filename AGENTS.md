@@ -31,13 +31,15 @@ usage limit, restart the Codex app-server daemon, and resume Herdr panes.
   its configurable params are published via `--describe` and rendered/passed
   generically by the TUI.
 - `tools/degrade-check.py` — standalone degrade detector (installed as
-  `codex-auto-switch-degrade`): all probe/verdict/evidence logic (latency,
-  fingerprint, capability, persistent layers, luna control, model selection
+  `codex-auto-switch-degrade`): all probe/verdict/evidence logic (audio,
+  latency, fingerprint, capability layers, luna control, model selection
   from `degrade_check_models` (empty = auto newest flagship + luna control)).
-  The persistent layer probes astra >= 6.3 with both `reasoning.effort=disabled`
-  (GPT-6.3 Astra's persistent effort) and `high`; `unsupported_value` on
-  `disabled` proves routing to the luna pool, and capacity overload at either
-  effort proves the account is flagged -> degraded. `server_is_overloaded`
+  Capability probes astra >= 6.3 at `reasoning.effort=disabled` (GPT-6.3
+  Astra's persistent effort; the luna control stays at `medium`): a
+  `unsupported_value` rejection or capacity overload on that effort proves
+  the account was routed to the luna pool / flagged -> degraded. (The
+  standalone persistent layer was removed; its strength now lives in the
+  capability layer.) `server_is_overloaded`
   ("Selected model is at capacity") also means the account is flagged:
   the detector marks it degraded, and the watcher reacts to capacity events
   in rollout `task_complete` errors / pane markers (including the explicit
@@ -275,7 +277,7 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
 - Daemon handling: never unlink live app-server/updater sockets (protect symlink targets + /proc/net/unix paths), verify every restart with `daemon version` (a non-zero `daemon restart` is failure even if an older server still answers `version`; fall back to stop/start and, for an "unmanaged" server, terminate only the `app-server --managed-daemon` process owning the control socket before starting fresh), and keep the systemd unit `KillMode=process` so watcher lifecycle never kills the Codex daemon. If the current account appears in `flagged_accounts` (e.g. written by a manual CLI/TUI check), the watcher cycle switches away from it and preserves its annotated `disabled_reason`.
 - Degrade result panel (`v` / after manual check): record list with pinned
   aligned header (时间/结论/账号/决定性依据/触发) and decisive basis per row
-  (`_decisive_check_summary`: degraded audio/capacity/persistent, suspect
+  (`_decisive_check_summary`: degraded audio/capacity/persistent-effort, suspect
   latency, healthy all-passed); expanded detail comes from
   `format_check_evidence_rich(ev, lang, width, masked)` — width-wrapped
   display text (no clipping), collapsed pass reasons, aligned layer tables

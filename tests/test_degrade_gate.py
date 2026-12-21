@@ -78,7 +78,7 @@ child_env.pop("CODEX_AUTO_SWITCH_DEGRADE_LOCKED", None)
 gate, skip = cas._degrade_gate_acquire(cas.load_config(), "parent")
 assert gate is not None
 r = subprocess.run([sys.executable, str(ROOT / "tools" / "degrade-check.py"),
-                    "--level", "persistent", "--config", str(cas.CONFIG_FILE)],
+                    "--level", "capability", "--config", str(cas.CONFIG_FILE)],
                    capture_output=True, text=True, env=child_env, timeout=20)
 assert r.returncode == 3, (r.returncode, r.stdout, r.stderr)
 assert "正在进行" in r.stderr, r.stderr
@@ -88,7 +88,7 @@ write_cfg({"degrade_check_min_interval_sec": 900, "degrade_check_request_interva
 reset_last()
 cas.DEGRADE_LAST_FILE.write_text(json.dumps({"started_at": time.time() - 10}), encoding="utf-8")
 r = subprocess.run([sys.executable, str(ROOT / "tools" / "degrade-check.py"),
-                    "--level", "persistent", "--trigger", "after-switch",
+                    "--level", "capability", "--trigger", "after-switch",
                     "--config", str(cas.CONFIG_FILE)],
                    capture_output=True, text=True, env=child_env, timeout=20)
 assert r.returncode == 3, (r.returncode, r.stdout, r.stderr)

@@ -26,19 +26,19 @@ deg = _load("deg_layers", ROOT / "tools" / "degrade-check.py")
 cas = _load("cas_layers", ROOT / "codex-auto-switch")
 cas.log = lambda *a, **k: None
 
-# ---- 1. describe schema + TUI rows: five layer checkboxes, audio first ----
+# ---- 1. describe schema + TUI rows: four layer checkboxes, audio first ----
 schema = deg.describe()
 lp = next(p for p in schema["params"] if p["key"] == "degrade_check_layers")
 assert lp["type"] == "multi"
-assert lp["options"] == ["audio", "latency", "fingerprint", "capability", "persistent"]
+assert lp["options"] == ["audio", "latency", "fingerprint", "capability"]
 assert lp["default"] == lp["options"]
 assert lp["labels"]["audio"]["zh"] == "音频输入"
-assert lp["labels"]["persistent"]["zh"] == "持久化模式"
+assert "persistent" not in lp["labels"]
 
 rows = cas._schema_rows(schema, {"degrade_check_layers": list(deg.DEGRADE_LAYERS)},
                         "zh", catalog_fn=lambda: ["gpt-6.3-astra"])
 layer_rows = [r for r in rows if r.get("param_key") == "degrade_check_layers"]
-assert len(layer_rows) == 5, layer_rows
+assert len(layer_rows) == 4, layer_rows
 assert [r["model"] for r in layer_rows] == lp["options"]
 assert "音频输入" in layer_rows[0]["label"], layer_rows[0]
 assert all("gpt-6.3-astra" not in r["label"] for r in layer_rows), layer_rows
@@ -63,6 +63,11 @@ cfg_path.write_text(json.dumps({
     "degrade_check_layers": ["capability", "latency"],
 }), encoding="utf-8")
 assert deg._load_config(str(cfg_path))["degrade_check_layers"] == ["latency", "capability"]
+cfg_path.write_text(json.dumps({
+    "degrade_check_level": "audio",
+    "degrade_check_layers": ["audio", "persistent"],
+}), encoding="utf-8")
+assert deg._load_config(str(cfg_path))["degrade_check_layers"] == ["audio"]
 cfg_path.write_text(json.dumps({"degrade_check_layers": ["bogus"]}), encoding="utf-8")
 assert deg._load_config(str(cfg_path))["degrade_check_layers"] == list(deg.DEGRADE_LAYERS)
 cfg_path.write_text("{}", encoding="utf-8")
@@ -76,7 +81,7 @@ cas.CONFIG_FILE.write_text(json.dumps({
     "degrade_check_level": "latency",
     "degrade_check_layers": ["persistent", "audio"],
 }), encoding="utf-8")
-assert cas.load_config()["degrade_check_layers"] == ["audio", "persistent"]
+assert cas.load_config()["degrade_check_layers"] == ["audio"]
 cas.CONFIG_FILE.write_text(json.dumps({"degrade_check_layers": []}), encoding="utf-8")
 assert cas.load_config()["degrade_check_layers"] == list(cas.DEGRADE_LAYERS)
 assert cas._degrade_kind_for_layers(["latency", "audio"]) == "audio+latency"
@@ -122,11 +127,87 @@ assert [p["type"] for p in parts] == ["input_text", "input_audio"], parts
 assert parts[1]["audio_url"] == deg._audio_data_url()
 assert deg._audio_outcome(probe_row) == "ok"
 
+# ---- 5b. capability layer probes Astra >= 6.3 at the persistent effort ----
+assert deg.CAPABILITY_EFFORT == "disabled"
+assert deg._supports_persistent_effort("gpt-6.3-astra") is True
+assert deg._supports_persistent_effort("gpt-6.2-astra") is False
+assert deg._capability_effort("gpt-6.3-astra") == "disabled"
+assert deg._capability_effort("gpt-5.6-luna") == "medium"
+assert deg._capability_outcome({"status": 200}) == "ok"
+assert deg._capability_outcome({
+    "status": 400,
+    "error_body": '{"error":{"type":"invalid_request_error","code":"unsupported_value",'
+                  '"message":"Unsupported value: \'disabled\' is not supported with this model."}}',
+}) == "unsupported"
+assert deg._capability_outcome({"status": 400, "error_body": "server_is_overloaded"}) == "capacity"
+assert deg._capability_outcome({"status": 401, "error_body": "token_revoked"}) == "inconclusive"
+
+_orig_questions = deg.CAPABILITY_QUESTIONS
+_cap_seen = []
+
+
+class _CapResp:
+    def __init__(self, status=200):
+        self.status = status
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def __iter__(self):
+        if self.status == 200:
+            yield b'data: {"type":"response.output_text.delta","delta":"100283"}\n'
+            yield b'data: {"type":"response.completed","response":{"model":"gpt-6.3-astra","usage":{}}}\n'
+
+
+class _CapOpener:
+    def __init__(self, status=200, body="", fail_on=None):
+        self.status, self.body, self.fail_on = status, body, fail_on
+        self.n = 0
+
+    def open(self, req, timeout=0):
+        self.n += 1
+        data = json.loads(req.data.decode())
+        _cap_seen.append((data["model"], data["reasoning"]["effort"]))
+        if self.fail_on is not None and self.n == self.fail_on:
+            raise urllib.error.HTTPError(req.full_url, self.status, "err", {},
+                                         io.BytesIO(self.body.encode()))
+        return _CapResp(self.status if self.fail_on is None else 200)
+
+
+import io
+import urllib.error
+try:
+    _cap_seen.clear()
+    cap_out = deg._check_capability(_CapOpener(), "tok", "acct", "pi",
+                                    ["gpt-6.3-astra", "gpt-5.6-luna"])
+    assert [e for m, e in _cap_seen if m == "gpt-6.3-astra"] == ["disabled"] * 6, _cap_seen
+    assert [e for m, e in _cap_seen if m == "gpt-5.6-luna"] == ["medium"] * 6, _cap_seen
+    assert cap_out["gpt-6.3-astra"]["outcome"] == "ok"
+    assert cap_out["gpt-6.3-astra"]["effort"] == "disabled"
+    assert cap_out["gpt-5.6-luna"]["effort"] == "medium"
+
+    # rejected persistent effort -> immediate stop, single probe, degraded
+    _cap_seen.clear()
+    body = json.dumps({"error": {"type": "invalid_request_error", "code": "unsupported_value",
+                                 "param": "reasoning.effort",
+                                 "message": "Unsupported value: 'disabled' is not supported with this model."}})
+    cap_bad = deg._check_capability(_CapOpener(status=400, body=body, fail_on=1), "tok",
+                                    "acct", "pi", ["gpt-6.3-astra"])
+    assert cap_bad["gpt-6.3-astra"]["outcome"] == "unsupported", cap_bad
+    assert len(_cap_seen) == 1, _cap_seen
+    matched, cbad, notes = deg._capability_match(cap_bad, "gpt-5.6-luna")
+    assert not matched and cbad == {"gpt-6.3-astra"}, (matched, cbad)
+    assert any("persistent 强度" in n and "判降智" in n for n in notes), notes
+finally:
+    deg.CAPABILITY_QUESTIONS = _orig_questions
+
 # ---- 6. orchestration over arbitrary layer subsets ----
 _mock_names = ("_check_credentials", "_check_opener", "_check_models", "_check_account_email",
                "_check_audio", "_check_latency", "_check_fingerprint", "_check_capability",
-               "_check_persistent", "_persistent_verdict", "_fingerprint_verdict",
-               "_capability_match")
+               "_fingerprint_verdict", "_capability_match")
 _orig = {k: getattr(deg, k) for k in _mock_names}
 _calls = []
 
@@ -149,10 +230,8 @@ def install(audio_rows, *, fp_verdict=None, cap_match=None):
                                             "model_resp": "gpt-6.3-astra"}])
     deg._check_fingerprint = _mark("fingerprint", {})
     deg._check_capability = _mark("capability", {})
-    deg._check_persistent = _mark("persistent", [])
     deg._fingerprint_verdict = lambda *a, **k: fp_verdict or (set(), [], None)
-    deg._capability_match = lambda *a, **k: cap_match or (set(), [])
-    deg._persistent_verdict = lambda *a, **k: (set(), [])
+    deg._capability_match = lambda *a, **k: cap_match or (set(), set(), [])
     _calls.clear()
 
 
@@ -180,19 +259,19 @@ try:
 
     # 6c. fingerprint + capability only: canonical order, mutual corroboration
     install([], fp_verdict=({"gpt-6.3-astra"}, ["指纹 gpt-6.3-astra: prediction=gpt-5.6-luna"], True),
-            cap_match=({"gpt-6.3-astra"}, ["能力层: 与 luna 同题同错"]))
+            cap_match=({"gpt-6.3-astra"}, set(), ["能力层: 与 luna 同题同错"]))
     ev, _ = deg.run_degrade_check("full", cfg=_cfg, save=False,
                                   layers=["capability", "fingerprint"])
     assert ev["kind"] == "fingerprint+capability", ev["kind"]
     assert _calls.count("fingerprint") == 2 and _calls.count("capability") == 1, _calls
     assert _calls.index("fingerprint") < _calls.index("capability"), _calls
-    assert "audio" not in _calls and "latency" not in _calls and "persistent" not in _calls
+    assert "audio" not in _calls and "latency" not in _calls
     assert set(ev["layers"]) == {"fingerprint", "capability"}, ev["layers"]
     assert ev["verdict"] == "degraded", ev
     assert any("互相印证" in r for r in ev["reasons"]), ev["reasons"]
 
     # 6d. capability alone never escalates to degraded (at most suspicious)
-    install([], cap_match=({"gpt-6.3-astra"}, ["能力层: 与 luna 同题同错"]))
+    install([], cap_match=({"gpt-6.3-astra"}, set(), ["能力层: 与 luna 同题同错"]))
     ev, _ = deg.run_degrade_check("full", cfg=_cfg, save=False, layers=["capability"])
     assert _calls == ["capability"], _calls
     assert set(ev["layers"]) == {"capability"}, ev["layers"]
@@ -215,12 +294,19 @@ try:
     assert set(ev["layers"]) == {"latency"}, ev["layers"]
     assert any("跳过音频输入检测" in r for r in ev["reasons"]), ev["reasons"]
 
-    # 6g. persistent can run alone and reports its own layer
-    install([])
-    ev, _ = deg.run_degrade_check("persistent", cfg=_cfg, save=False)
-    assert _calls == ["persistent"], _calls
-    assert set(ev["layers"]) == {"persistent"}, ev["layers"]
-    assert ev["kind"] == "persistent"
+    # 6g. capability layer rejection of the persistent effort is decisive
+    install([], cap_match=(set(), {"gpt-6.3-astra"},
+                           ["能力层 gpt-6.3-astra: reasoning.effort=disabled 被拒绝"]))
+    ev, _ = deg.run_degrade_check("full", cfg=_cfg, save=False, layers=["capability"])
+    assert _calls == ["capability"], _calls
+    assert set(ev["layers"]) == {"capability"}, ev["layers"]
+    assert ev["kind"] == "capability"
+    assert ev["verdict"] == "degraded", ev
+    assert any("persistent 强度" in r for r in ev["reasons"]), ev["reasons"]
+
+    # 6h. retired persistent layer is no longer a layer expression
+    assert deg._canonical_layers("persistent") is None
+    assert deg._resolve_layers("persistent") == deg.DEGRADE_LAYERS
 finally:
     for k, fn in _orig.items():
         setattr(deg, k, fn)
@@ -230,6 +316,7 @@ r = subprocess.run([sys.executable, str(ROOT / "tools" / "degrade-check.py"), "-
                    capture_output=True, text=True, timeout=20)
 assert r.returncode == 0, (r.stdout, r.stderr)
 assert "--layers" in r.stdout and "audio" in r.stdout
+assert "persistent|full" not in r.stdout and "capability,persistent" not in r.stdout
 r = subprocess.run([sys.executable, str(ROOT / "tools" / "degrade-check.py"),
                     "--layers", "bogus", "--config", str(cfg_path)],
                    capture_output=True, text=True, timeout=20)

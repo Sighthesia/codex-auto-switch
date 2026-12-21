@@ -62,18 +62,17 @@ assert deg._audio_outcome({"status": 401, "error_body":
 # ---- 4. level registration across main script / helper / describe schema ----
 assert "audio" in cas.DEGRADE_LEVELS
 assert cas._kind_label("audio", True) == "音频层"
-assert "五层全量" == cas._kind_label("full", True)
+assert "四层全量" == cas._kind_label("full", True)
 level_param = next(p for p in deg.describe()["params"]
                    if p["key"] == "degrade_check_level")
 assert "audio" in level_param["options"]
 assert level_param["labels"]["audio"]["zh"] == "音频层"
-assert level_param["labels"]["full"]["zh"] == "全量（五层）"
+assert level_param["labels"]["full"]["zh"] == "全量（四层）"
 
 # ---- 5. orchestration: early stop / continue / standalone ----
 names = ("_check_credentials", "_check_opener", "_check_models", "_check_account_email",
          "_check_audio", "_check_latency", "_check_fingerprint", "_check_capability",
-         "_check_persistent", "_persistent_verdict", "_fingerprint_verdict",
-         "_capability_match")
+         "_fingerprint_verdict", "_capability_match")
 orig = {k: getattr(deg, k) for k in names}
 calls = []
 
@@ -96,10 +95,8 @@ def install(audio_rows):
                                             "model_resp": "gpt-6.3-astra"}])
     deg._check_fingerprint = _mark("fingerprint", {})
     deg._check_capability = _mark("capability", {})
-    deg._check_persistent = _mark("persistent", [])
     deg._fingerprint_verdict = lambda *a, **k: (set(), [], None)
-    deg._capability_match = lambda *a, **k: (set(), [])
-    deg._persistent_verdict = lambda *a, **k: (set(), [])
+    deg._capability_match = lambda *a, **k: (set(), set(), [])
     calls.clear()
 
 
@@ -120,7 +117,7 @@ try:
     ev, _ = deg.run_degrade_check("full", cfg=cfg, save=False)
     assert ev["verdict"] == "healthy", ev
     assert calls[:2] == ["audio", "latency"] and calls.count("fingerprint") == 2 \
-        and calls[-2:] == ["capability", "persistent"], calls
+        and calls[-1] == "capability", calls
     assert "skipped_after_audio" not in ev
     assert "audio" in ev["layers"] and "latency" in ev["layers"]
 

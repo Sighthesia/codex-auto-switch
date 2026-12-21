@@ -73,8 +73,6 @@ def ev_suspicious():
             "指纹 gpt-6.3-astra: prediction=gpt-6.3-astra 通过 (decision=partial)",
             "能力层: gpt-5.6-luna 得分 5/6, 错题 ['tank']",
             "能力层: gpt-6.3-astra 得分 6/6, 错题 无（旗舰全对而 luna 失手，差分正常）",
-            "持久化模式 gpt-6.3-astra: 接受 reasoning.effort=disabled（persistent 可用）",
-            "持久化模式 gpt-6.3-astra: 接受 reasoning.effort=high（该强度可用）",
         ],
         "layers": {
             "audio": {"rows": [{"model": "gpt-6.3-astra", "status": 200, "ms": 4494,
@@ -113,22 +111,18 @@ def ev_suspicious():
             "capability": {
                 "luna": "gpt-5.6-luna",
                 "per_model": {
-                    "gpt-5.6-luna": {"score": 5, "questions": {
+                    "gpt-5.6-luna": {"score": 5, "effort": "medium", "outcome": "ok",
+                        "questions": {
                         "tank": {"pass": False, "answer": "20"},
                         "logic": {"pass": True, "answer": "B"},
                     }},
-                    "gpt-6.3-astra": {"score": 6, "questions": {
+                    "gpt-6.3-astra": {"score": 6, "effort": "disabled", "outcome": "ok",
+                        "questions": {
                         "tank": {"pass": True, "answer": "12"},
                         "logic": {"pass": True, "answer": "B"},
                     }},
                 },
             },
-            "persistent": {"capacity_effort": "high", "rows": [
-                {"model": "gpt-6.3-astra", "effort": "disabled", "status": 200,
-                 "ms": 3653, "outcome": "ok"},
-                {"model": "gpt-6.3-astra", "effort": "high", "status": 200,
-                 "ms": 3611, "outcome": "ok"},
-            ]},
         },
     }
 
@@ -146,8 +140,6 @@ def ev_healthy():
         "指纹 gpt-6.3-astra: prediction=gpt-6.3-astra 通过 (decision=partial)",
         "能力层: gpt-5.6-luna 得分 6/6, 错题 无",
         "能力层: gpt-6.3-astra 得分 6/6, 错题 无",
-        "持久化模式 gpt-6.3-astra: 接受 reasoning.effort=disabled（persistent 可用）",
-        "持久化模式 gpt-6.3-astra: 接受 reasoning.effort=high（该强度可用）",
     ]
     return ev
 
@@ -163,10 +155,21 @@ cap["layers"] = {"audio": {"rows": [{"model": "gpt-6.3-astra", "outcome": "capac
 cap["reasons"] = ["音频层 gpt-6.3-astra: Selected model is at capacity（过载）"]
 assert cas._decisive_check_summary(cap, True) == "at capacity（过载）"
 pers = ev_title("degraded")
-pers["layers"] = {"persistent": {"rows": [{"model": "gpt-6.3-astra", "effort": "disabled",
-                                          "outcome": "unsupported", "status": 400}]}}
-pers["reasons"] = ["持久化模式 gpt-6.3-astra: persistent 不可用（判降智）"]
+pers["layers"] = {"capability": {"luna": "gpt-5.6-luna", "effort": "disabled",
+                                  "per_model": {
+    "gpt-6.3-astra": {"score": 0, "effort": "disabled", "outcome": "unsupported",
+        "error_body": '{"error":{"code":"unsupported_value",'
+                      '"message":"Unsupported value: disabled is not supported with this model."}}',
+        "questions": {"arith_347x289": {"pass": False, "status": 400}}},
+    "gpt-5.6-luna": {"score": 0, "effort": "medium", "outcome": "ok", "questions": {}},
+}}}
+pers["reasons"] = ["能力层 gpt-6.3-astra: reasoning.effort=disabled（persistent 强度）被拒绝"
+                   "（该强度不可用）—— 已降级到不支持该强度的模型, 判降智"]
 assert cas._decisive_check_summary(pers, True) == "persistent 不可用"
+prows = cas.format_check_evidence_rich(pers, "zh", width=96)
+ptext = "\n".join(t for t, _ in prows)
+assert "能力层" in ptext and "persistent 强度被拒 → 判降智" in ptext, ptext
+assert "unsupported_value" in ptext, ptext
 fp = ev_title("degraded")
 fp["layers"] = {}
 fp["reasons"] = ["指纹 gpt-6.3-astra: 判为 luna", "综合: 指纹判 luna 且能力同题同错，互相印证判降智"]
@@ -197,12 +200,12 @@ srows = cas.format_check_evidence_rich(ev_suspicious(), "zh", width=96)
 stext = "\n".join(t for t, _ in srows)
 assert "延迟偏高 4.7s" in stext
 assert "4673ms > 4000ms" in stext
-assert "其余 7 项通过" in stext, stext
+assert "其余 5 项通过" in stext, stext
 assert "连接层" in stext and "指纹层" in stext and "能力层" in stext
 hrows = cas.format_check_evidence_rich(ev_healthy(), "zh", width=96)
 htext = "\n".join(t for t, _ in hrows)
 assert "全部通过" in htext
-assert "各检测项通过 (8)" in htext, htext
+assert "各检测项通过 (6)" in htext, htext
 assert "判降智" not in htext.replace("判降智", "", 0) or True
 assert "不支持音频输入" not in htext
 

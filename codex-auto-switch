@@ -106,7 +106,7 @@ DEFAULT_CONFIG = {
     "auto_switch_on_degraded": False,  # degraded verdict: mark+disable only; switch only when true
     "pause_on_non_official": True,  # current provider not official (e.g. third-party relay): pause watcher
     "degrade_check_level": "full",  # legacy preset: latency | audio | fingerprint | full
-    "degrade_check_layers": ["audio", "latency", "fingerprint", "capability", "persistent"],
+    "degrade_check_layers": ["audio", "latency", "fingerprint", "capability"],
     "degrade_check_models": [],  # ticked target models; [] = auto newest flagship + luna control
     "degrade_check_model": None,  # legacy single-model key (migrated into degrade_check_models)
     "degrade_check_runs": 2,  # fingerprint samples 1-3 (3 needed for confidence)
@@ -143,7 +143,7 @@ BOOL_KEYS = ("auto_switch", "auto_continue", "restart_daemon", "exit_when_idle",
 DEGRADE_LEVELS = ("latency", "audio", "fingerprint", "full")  # legacy single-choice presets
 # Canonical execution order: audio is the primary (fast, early-stopping)
 # judgment layer, followed by the slower corroborating layers.
-DEGRADE_LAYERS = ("audio", "latency", "fingerprint", "capability", "persistent")
+DEGRADE_LAYERS = ("audio", "latency", "fingerprint", "capability")
 DEGRADE_LEVEL_LAYERS = {
     "latency": ("latency",),
     "audio": ("audio",),
@@ -546,14 +546,24 @@ def load_config():
     for key, value in raw.items():
         if key not in DEFAULT_CONFIG:
             continue
+        if key == "degrade_check_layers":
+            # Legacy configs may still include the retired "persistent" layer.
+            if isinstance(value, list):
+                value = [x for x in value if isinstance(x, str) and x in DEGRADE_LAYERS]
+            if not value:
+                continue
         if _valid_value(key, value):
             cfg[key] = value
         elif key not in _WARNED_CONFIG:
             _WARNED_CONFIG.add(key)
             log(f"WARN config key {key} invalid value {value!r}; using default")
     # Explicit layer multi-select wins; otherwise migrate the legacy
-    # single-choice preset (absent = all five layers, audio first).
+    # single-choice preset (absent = all layers, audio first).
     raw_layers = raw.get("degrade_check_layers")
+    if isinstance(raw_layers, list):
+        raw_layers = [x for x in raw_layers if isinstance(x, str) and x in DEGRADE_LAYERS]
+        if len(set(raw_layers)) != len(raw_layers):
+            raw_layers = None
     if _valid_value("degrade_check_layers", raw_layers):
         picked = set(raw_layers)
         cfg["degrade_check_layers"] = [l for l in DEGRADE_LAYERS if l in picked]
@@ -8457,7 +8467,7 @@ def _trigger_label(trigger, zh=True):
 
 def _kind_label(kind, zh=True):
     labels = {
-        "full": ("五层全量", "full"),
+        "full": ("四层全量", "full"),
         "latency": ("连接层", "latency"),
         "audio": ("音频层", "audio"),
         "fingerprint": ("指纹层", "fingerprint"),
@@ -8808,18 +8818,20 @@ def _decisive_check_summary(ev, zh=True):
     audio_out = {str(r.get("outcome")) for r in audio_rows if isinstance(r, dict)}
     pers_rows = (layers.get("persistent") or {}).get("rows") or []
     pers_out = {str(r.get("outcome")) for r in pers_rows if isinstance(r, dict)}
+    cap_rows = ((layers.get("capability") or {}).get("per_model") or {}).values()
+    cap_out = {str(e.get("outcome")) for e in cap_rows if isinstance(e, dict)}
     if v == "degraded":
         if ("unsupported" in audio_out or "不支持音频" in joined
                 or "input_audio 被拒绝" in joined
                 or "input_audio rejected" in low
-                or "not supported by this model" in low):
+                or "audio input is not supported" in low):
             return "不支持音频输入" if zh else "audio input rejected"
-        if ("capacity" in audio_out or "capacity" in pers_out
+        if ("capacity" in audio_out or "capacity" in pers_out or "capacity" in cap_out
                 or "at capacity" in low or "过载体" in joined or "过载" in joined):
             return "at capacity（过载）" if zh else "at capacity"
-        if ("persistent" in low
-                and ("不可用" in joined or "unsupported" in pers_out
-                     or "rejected" in low)):
+        if ("unsupported" in cap_out or "unsupported" in pers_out
+                or ("persistent" in low
+                    and ("不可用" in joined or "被拒绝" in joined or "rejected" in low))):
             return "persistent 不可用" if zh else "persistent rejected"
         if "指纹" in joined and "luna" in low and ("同错" in joined or "印证" in joined):
             return "指纹判 luna + 能力同错" if zh else "fingerprint=luna + same errors"
@@ -8843,8 +8855,7 @@ def _decisive_check_summary(ev, zh=True):
                        "", first).strip()
         return trunc_disp(first, 24 if zh else 30) if first else ("可疑" if zh else "suspect")
     if v == "healthy":
-        layer_keys = [k for k in ("audio", "latency", "fingerprint", "capability",
-                                  "persistent") if k in layers]
+        layer_keys = [k for k in DEGRADE_LAYERS if k in layers]
         if layer_keys == ["audio"] and "ok" in audio_out:
             return "音频输入可用" if zh else "audio OK"
         return "全部通过" if zh else "all passed"
@@ -8894,11 +8905,10 @@ def format_check_evidence_rich(ev, lang="zh", width=96, masked=False):
         _trigger_label(ev.get("trigger"), zh),
         _kind_label(ev.get("kind"), zh),
     ]
-    executed = [k for k in ("audio", "latency", "fingerprint", "capability", "persistent")
-                if k in layers]
+    executed = [k for k in DEGRADE_LAYERS if k in layers]
     if ev.get("skipped_after_audio"):
         meta_bits.append(t("实际仅音频层（命中早停）", "stopped after audio"))
-    elif ev.get("kind") == "full" and executed and len(executed) < 5:
+    elif ev.get("kind") == "full" and executed and len(executed) < len(DEGRADE_LAYERS):
         meta_bits.append(t("实际: ", "ran: ")
                          + "+".join(_kind_label(k, zh) for k in executed))
     meta_row(t("时间", "Time"), " · ".join(b for b in meta_bits if b), "muted")
@@ -9138,7 +9148,8 @@ def format_check_evidence_rich(ev, lang="zh", width=96, masked=False):
     if cap:
         per = cap.get("per_model") or {}
         luna_m = cap.get("luna")
-        section(f"{t('能力层', 'Capability')} · {t('对照', 'control')} {luna_m or '—'}")
+        eff_note = f" · {t('强度', 'effort')} {cap.get('effort') or 'disabled'}"
+        section(f"{t('能力层', 'Capability')} · {t('对照', 'control')} {luna_m or '—'}{eff_note}")
         luna_qs = (per.get(luna_m) or {}).get("questions") or {}
         luna_wrong = {qid for qid, v in luna_qs.items()
                       if not isinstance(v, dict) or not v.get("pass")}
@@ -9150,7 +9161,15 @@ def format_check_evidence_rich(ev, lang="zh", width=96, masked=False):
             wrong = {qid for qid, v in qs.items()
                      if not isinstance(v, dict) or not v.get("pass")}
             is_ctrl = (m == luna_m)
-            if is_ctrl:
+            oc = e.get("outcome")
+            eff = str(e.get("effort") or "—")
+            ex = []
+            if oc == "capacity":
+                res, rs = t("at capacity → 判降智", "at capacity → degraded"), "err_bold"
+            elif oc == "unsupported":
+                res, rs = t("persistent 强度被拒 → 判降智",
+                            "persistent effort rejected → degraded"), "err_bold"
+            elif is_ctrl:
                 res, rs = t("对照基线", "control baseline"), "accent"
             elif not wrong and qs:
                 res, rs = t("全对", "all correct"), "ok"
@@ -9159,11 +9178,17 @@ def format_check_evidence_rich(ev, lang="zh", width=96, masked=False):
                             "same wrong as luna"), "err_bold"
             elif wrong:
                 res, rs = t(f"错 {len(wrong)} 题", f"{len(wrong)} wrong"), "warn"
-            else:
+            elif e.get("score") is None:
                 res, rs = t("未完成", "incomplete"), "warn"
+            else:
+                res, rs = t("全部答错", "all wrong"), "warn"
+            if oc in ("capacity", "unsupported") and e.get("error_body"):
+                err = _parse_error_payload(e.get("error_body"))
+                if err:
+                    ex.append((t("报错", "error"), _error_inline(err), "err"))
             sc = e.get("score")
             score = f"{sc}/6" if sc is not None else "—"
-            crows.append({"cells": [m, score, res], "style": rs})
+            crows.append({"cells": [m, eff, score, res], "style": rs, "extra": ex})
             order = [q for q in CAPABILITY_QUESTION_ORDER if q in qs]
             order += [q for q in qs if q not in CAPABILITY_QUESTION_ORDER]
             wlines = []
@@ -9186,54 +9211,14 @@ def format_check_evidence_rich(ev, lang="zh", width=96, masked=False):
             cinfo.append((m, rs, wlines))
         if crows:
             rows.extend(_format_check_table(
-                [t("模型", "Model"), t("得分", "Score"), t("判定", "Verdict")],
-                crows, width, indent="  ", aligns=["l", "r", "l"]))
+                [t("模型", "Model"), t("强度", "Effort"), t("得分", "Score"),
+                 t("判定", "Verdict")],
+                crows, width, indent="  ", aligns=["l", "l", "r", "l"]))
         for m, rs, wlines in cinfo:
             for ln in wlines:
                 rows.extend(_wrap_check_rows(
                     f"{t('错题', 'wrong')} {m}: {ln}", width, prefix="      ",
                     cont_prefix="        ", style="err" if rs == "err_bold" else rs))
-
-    # ---- persistent layer ----
-    pers = layers.get("persistent")
-    if pers:
-        section(f"{t('持久化模式', 'Persistent mode')} · disabled / "
-                f"{t('容量探测', 'capacity probe')}={pers.get('capacity_effort') or 'high'}")
-        trows = []
-        for r in pers.get("rows") or []:
-            if not isinstance(r, dict):
-                continue
-            m = str(r.get("model") or r.get("model_req") or "?")
-            eff = str(r.get("effort") or "disabled")
-            oc = r.get("outcome")
-            st = r.get("status")
-            ms = f"{r.get('ms')}ms" if r.get("ms") is not None else "—"
-            if oc == "ok":
-                res, rs = ((t("persistent 可用", "persistent OK") if eff == "disabled"
-                            else t("高思考强度可用", "high effort OK")), "ok")
-            elif oc == "capacity":
-                res, rs = t("at capacity → 判降智", "at capacity → degraded"), "err_bold"
-            elif oc == "unsupported":
-                res, rs = ((t("persistent 不可用 → 判降智", "persistent rejected → degraded")
-                            if eff == "disabled"
-                            else t("该强度不可用 → 判降智", "effort rejected → degraded")),
-                           "err_bold")
-            else:
-                res, rs = t("无法确认（网络/异常）", "inconclusive (network/error)"), "warn"
-            ex = []
-            if oc != "ok":
-                err = _parse_error_payload(r.get("error_body") or r.get("sse_error")
-                                           or r.get("error"))
-                if err:
-                    ex.append((t("报错", "error"), _error_inline(err),
-                               "err" if oc in ("unsupported", "capacity") else "warn"))
-            trows.append({"cells": [m, eff, str(st if st is not None else "—"), ms, res],
-                          "style": rs, "extra": ex})
-        if trows:
-            rows.extend(_format_check_table(
-                [t("模型", "Model"), t("强度", "Effort"), t("状态", "Status"),
-                 t("耗时", "Time"), t("结果", "Outcome")],
-                trows, width, indent="  ", aligns=["l", "l", "r", "r", "l"]))
 
     rows.extend(_wrap_check_rows(
         t("边界：单次快照，测不出间歇性/概率性替换；指纹样本 <3 为 partial 判定，无置信分。",
@@ -9529,13 +9514,14 @@ def _degrade_reason_short(reasons):
     rs = [str(r) for r in (reasons or []) if str(r).strip()]
     txt = " ".join(rs)
     low = txt.lower()
-    if "input_audio" in txt or "音频" in txt:
+    if any(k in txt for k in ("input_audio 被拒绝", "不支持音频输入",
+                              "音频输入被拒绝", "音频层命中")):
         if "无法确认" in txt or "不计入" in txt:
             return "音频探测失败，无法确认"
         return "音频输入被拒绝（路由到 luna 池）"
     if "at capacity" in low or "过载" in txt:
         return "at capacity / 过载"
-    if "persistent" in txt and ("不可用" in txt or "降智" in txt):
+    if "persistent" in txt and ("不可用" in txt or "被拒绝" in txt or "降智" in txt):
         return "persistent 模式不可用"
     if "指纹" in txt and "luna" in low:
         return "指纹判 luna" + ("（能力同错印证）" if "互相印证" in txt else "")

@@ -30,14 +30,14 @@
 - **无可用账号时等待** — 所有账号额度耗尽时只通知一次，并每 2 分钟复查；
   任一账号恢复额度后自动切换并续跑。
 - **降智检测** — `codex-auto-switch check`（转发给独立脚本
-  `codex-auto-switch-degrade`）按五层判据查当前账号是否降智/坏号：
+  `codex-auto-switch-degrade`）按四层判据查当前账号是否降智/坏号：
   连接层（逐模型延迟与过载体）、音频层（向 GPT-6.3 Astra 发送 1 秒 WAV
   `input_audio`；400「不支持音频输入」说明请求被路由到不支持音频的 luna 池，
   直接判降智并跳过后续层）、指纹层（Dubias 数值采样 + 官方 `lmfpd` 判定，
-  含 luna 对照组）、能力层（luna 与旗舰同题差分）、持久化模式层（向 GPT-6.3
-  Astra 分别发送 `reasoning.effort=disabled`（persistent 线上取值）与 `high`；
-  被降智路由到 luna 池的账号会被 `unsupported_value` 拒绝，被标记的账号会在
-  其中一个或两个强度上返回 `server_is_overloaded`，均判降智）。
+  含 luna 对照组）、能力层（luna 与旗舰同题差分；Astra ≥ 6.3 以 persistent
+  思考强度 `reasoning.effort=disabled` 探测，被路由到 luna 池会返回
+  `unsupported_value`、被标记账号返回 `server_is_overloaded`，均判降智；
+  luna 对照组保持 `medium`）。
   出现 "Selected model is at capacity"（Codex 对 `server_is_overloaded` 的措辞）
   说明账号已被标记：检测层判降智；看门狗在 rollout/pane 检测到该错误（或切号后
   检测判降智）时会把当前账号记为已标记（6 小时内不参与自动选择），并在配置中
@@ -54,7 +54,7 @@
   间隔限制，仍占用同账号单飞锁与并发许可并刷新时间戳），不同槽位可同时检测，
   全局并发上限 `degrade_check_max_concurrent`（默认 2），进行中或超限时直接跳过且不发
   任何请求。`check --all-slots` 会并发检测所有启用且持有令牌的槽位并汇总输出。每次成功切号后按配置方案（`auto` 为最新 astra/sol 旗舰，`manual`
-  为勾选的一个或多个模型）与 luna 对照组做检测（默认 full 五层全量），只通知 +
+  为勾选的一个或多个模型）与 luna 对照组做检测（默认 full 四层全量），只通知 +
   存证（`~/.local/state/codex-auto-switch/checks/`）；判降智时看门狗会把该账号
   记为已标记并切走（见上）。探针令牌只读：
   默认当前 Codex 账号，`--source pi` 走 pi 的 openai-codex 令牌。探针与判定逻辑
@@ -190,7 +190,7 @@ powershell -ExecutionPolicy Bypass -File packaging\windows\install.ps1
 codex-auto-switch status            # 全部官方账号：5h/7d 剩余 + 重置时间
 codex-auto-switch status --watch    # 每 30 秒原地刷新
 codex-auto-switch status --json     # 机读输出
-codex-auto-switch check             # 降智检测全量五层（串行，手动）
+codex-auto-switch check             # 降智检测全量四层（串行，手动）
 codex-auto-switch-degrade --plan --level full --json   # 直接调用检测脚本（机读输出）
 codex-auto-switch-degrade full gpt-6.2-sol gpt-6.3-astra  # 显式指定模型，不按配置方案
 codex-auto-switch check audio [模型...]       # 只测音频输入层（astra ≥ 6.3，主判据）
@@ -201,8 +201,7 @@ codex-auto-switch check audio+latency         # 自定义层组合（音频层�
 codex-auto-switch check --layers audio,capability  # 等价写法，逗号分隔
 codex-auto-switch check latency [模型...]     # 只测连接层（延迟/过载）
 codex-auto-switch check fingerprint <模型>    # 数值指纹 + Dubias 官方判定
-codex-auto-switch check capability [模型...]  # 能力差分题（luna 对照）
-codex-auto-switch check persistent [模型...]  # 持久化思考强度层（astra ≥ 6.3）
+codex-auto-switch check capability [模型...]  # 能力差分题（luna 对照，astra ≥ 6.3 用 persistent 强度）
 codex-auto-switch pool              # 账号池：启用/优先级/门槛
 codex-auto-switch pool disable <账号>   # 排除出自动切换候选
 codex-auto-switch pool enable <账号>
@@ -316,8 +315,8 @@ Codex 给每个新会话打上创建者账号标签，原生续聊列表只显�
 | `exit_when_idle` | 代码默认 `false`，已安装配置默认 `true` | 无 Codex 客户端时退出看门狗循环（与 timer 配合实现按需启动）。 |
 | `idle_grace_sec` | `300` | 最后一个 Codex 客户端消失后继续存活的宽限期。 |
 | `degrade_check_on_switch` | `true` | 每次成功切号后自动做一次降智检测（后台串行执行，不阻塞切号/续跑；检测进行中再次切号则跳过）。 |
-| `degrade_check_layers` | `["audio","latency","fingerprint","capability","persistent"]` | 自动检测与 TUI 检测动作的层级多选。音频层最先执行且为主判据：以 `input_audio` 附件上传音频，若返回「不支持音频输入」直接判降智并跳过后续所有层。可选 `audio`、`latency`、`fingerprint`、`capability`、`persistent` 的任意非空子集（TUI 复选或 `config set degrade_check_layers audio,latency`）；显式层列表优先于 `degrade_check_level`。 |
-| `degrade_check_level` | `"full"` | 旧版单选档位：`latency`/`audio`/`fingerprint`/`full`（full = 五层全量，音频优先）。仅当未配置 `degrade_check_layers` 时生效；设置该键会清除显式层选择。 |
+| `degrade_check_layers` | `["audio","latency","fingerprint","capability"]` | 自动检测与 TUI 检测动作的层级多选。音频层最先执行且为主判据：以 `input_audio` 附件上传音频，若返回「不支持音频输入」直接判降智并跳过后续所有层。可选 `audio`、`latency`、`fingerprint`、`capability` 的任意非空子集（TUI 复选或 `config set degrade_check_layers audio,latency`）；显式层列表优先于 `degrade_check_level`；旧配置里的 `persistent` 自动忽略。 |
+| `degrade_check_level` | `"full"` | 旧版单选档位：`latency`/`audio`/`fingerprint`/`full`（full = 四层全量，音频优先）。仅当未配置 `degrade_check_layers` 时生效；设置该键会清除显式层选择。 |
 | `degrade_check_models` | `[]` | 要检测的模型列表（TUI 可多选，均与 luna 对照比较）。空列表 = 检测脚本自动选最新 astra/sol 旗舰；`degrade_check_model` 保留为旧单模型键，加载时自动迁移。 |
 | `degrade_check_runs` | `2` | 指纹采样条数 1–3（3 才有置信分，2 为 partial 判定）。 |
 | `degrade_check_min_interval_sec` | `900` | 自动检测单账号启动最小间隔（同一账号跳过，不影响其他账号；手动 `check`/TUI/`--all-slots` 不受限制；`0` 关闭）。跳过时不发任何请求。 |
@@ -368,14 +367,14 @@ Codex 给每个新会话打上创建者账号标签，原生续聊列表只显�
 | `←`/`→` 或 `h`/`l` | 调整优先级（账号）· 循环策略 · 步进门槛（含"关"档） |
 | `S` | 打开跨账号会话列表（回车在此终端续聊；`/` 按标题/账号/ID 实时过滤，Esc 先清空过滤再退出） |
 | `i` | 打开选中账号详情面板（标记原因/时间、标记与切换次数、额度重置时间、检测历史） |
-| `d` | 立即对当前账号做降智检测（旗舰 + luna 对照五层，后台串行；完成后自动打开结果面板） |
+| `d` | 立即对当前账号做降智检测（旗舰 + luna 对照四层，后台串行；完成后自动打开结果面板） |
 | `v` | 打开最近一次降智检测结果详情面板：对齐记录列表 + 固定表头（时间/结论/账号/决定性依据/触发），←→/Enter 折叠展开，`y` 复制当前记录，`m` 打码（邮箱/尾号/令牌/家目录路径），`o` 打开记录所在文件夹，↑↓/PgUp/PgDn/Home/End/滚轮滚动，Esc 返回 |
 | `L` | 打开事件回看浮层（最近 30 条切号/续跑/降智/告警日志，可折叠手风琴，Esc 返回） |
 | `q` | 退出 |
 
 账号行模仿 CC Switch 布局分三行紧凑显示：首字母头像 + 邮箱、订阅名称 · 登录日期、
 供应商数量（附状态/优先级）；右侧对应 5 小时/每周剩余进度条、剩余百分比、5 小时/每周重置倒计时和
-相对更新时间（如“3 分钟前”）。账号区下方按 **操作**（检查更新、服务启停、账号维护、降智检测）、**信息**（版本、自启动方案）、**设置**（策略开关与参数，含降智检测设置：切号后自动检测、自动检测层级、指纹采样数、检测模型（空则自动选最新旗舰）、检测代理；参数由检测脚本的 `--describe` 渲染）分区。操作区的「降智检测」（或快捷键 `d`）对当前账号跑配置选出的模型（未勾选时为最新旗舰）+ luna 对照的五层检测（串行，底部消息行实时显示阶段），完成后自动弹出可滚动的结果详情面板（结论、原因、音频层 input_audio 结果、连接层逐模型耗时、指纹层 prediction/top3/luna 排名/样本统计、能力层逐题对错与错答、持久化模式层 disabled/high 双探测结果），随时可用 `v` 或「检测结果」动作行重看最近一次；与切号后自动检测共享单飞标志，不会重叠运行。结果列表为手风琴式：固定表头列出时间、结论、账号、决定性依据（如降智时直接显示“不支持音频输入 / at capacity / persistent 不可用”，可疑显示“延迟偏高 4.7s”，正常显示“全部通过”）与触发方式；展开后为分色、按终端宽度换行的详情——结论与决定性依据、账号/时间/模型、精简判定依据（只列非通过原因，通过的折叠为“其余 N 项通过”；音频被拒时在音频层表下显示并换行完整报错内容），以及各层带表头、列对齐的明细表（音频层、连接层、指纹层含逐模型 top3/排名/样本表、能力层含错题、持久化模式），所有长文本按显示宽度换行，不再被截断；`y` 复制当前记录（含证据文件路径，遵循打码状态），`m` 切换打码（邮箱、账号尾号、Bearer/JWT/API key、家目录路径），`o` 用系统文件管理器打开记录所在文件夹。额度异步加载，
+相对更新时间（如“3 分钟前”）。账号区下方按 **操作**（检查更新、服务启停、账号维护、降智检测）、**信息**（版本、自启动方案）、**设置**（策略开关与参数，含降智检测设置：切号后自动检测、自动检测层级、指纹采样数、检测模型（空则自动选最新旗舰）、检测代理；参数由检测脚本的 `--describe` 渲染）分区。操作区的「降智检测」（或快捷键 `d`）对当前账号跑配置选出的模型（未勾选时为最新旗舰）+ luna 对照的四层检测（串行，底部消息行实时显示阶段），完成后自动弹出可滚动的结果详情面板（结论、原因、音频层 input_audio 结果、连接层逐模型耗时、指纹层 prediction/top3/luna 排名/样本统计、能力层逐题对错与错答及其 persistent 强度探测结果），随时可用 `v` 或「检测结果」动作行重看最近一次；与切号后自动检测共享单飞标志，不会重叠运行。结果列表为手风琴式：固定表头列出时间、结论、账号、决定性依据（如降智时直接显示“不支持音频输入 / at capacity / persistent 不可用”，可疑显示“延迟偏高 4.7s”，正常显示“全部通过”）与触发方式；展开后为分色、按终端宽度换行的详情——结论与决定性依据、账号/时间/模型、精简判定依据（只列非通过原因，通过的折叠为“其余 N 项通过”；音频被拒时在音频层表下显示并换行完整报错内容），以及各层带表头、列对齐的明细表（音频层、连接层、指纹层含逐模型 top3/排名/样本表、能力层含强度列与错题），所有长文本按显示宽度换行，不再被截断；`y` 复制当前记录（含证据文件路径，遵循打码状态），`m` 切换打码（邮箱、账号尾号、Bearer/JWT/API key、家目录路径），`o` 用系统文件管理器打开记录所在文件夹。额度异步加载，
 查询中的账号行显示旋转加载图标，`r` 只查询选中账号，`R` 查询全部账号，都不冻结输入。
 所有修改即时写入配置文件（看门狗热加载）；TUI 内的手动切换走 `cc-switch provider switch`
 加配置的 daemon 重启；切换失败时底部消息显示 `cc-switch` 的真实原因（如

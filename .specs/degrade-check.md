@@ -2,17 +2,17 @@
 
 按 `skills/codex-account-check/SKILL.md` 三层判据做工具：连接层（延迟/过载）、
 指纹层（Dubias 数值指纹，官方 `lmfpd` CLI 判定，不自造统计口径）、能力层
-（luna 与旗舰同题差分），并新增音频输入层与持久化模式层。音频层向
+（luna 与旗舰同题差分），并新增音频输入层。音频层向
 `gpt-6.3-astra`（Astra ≥ 6.3）发送 1 秒 WAV `input_audio`；HTTP 400
 `Audio input is not supported by this model.`（或 `audio_input_unavailable`）
 说明请求被路由到不支持音频的 `gpt-5.6-luna` 池，直接判降智并跳过后续所有层。
-持久化模式层：对 astra ≥ 6.3（默认
-`gpt-6.3-astra`）分别发送 `reasoning.effort=disabled`（GPT-6.3 Astra 新增
-persistent 思考强度的线上取值）与 `high`；被降智账号会被路由到不支持 disabled 的
-luna 池并返回 `unsupported_value`，persistent 无法使用即判降智；被标记的账号
-则在其中一个或两个强度上返回 `server_is_overloaded` / Selected model is at
-capacity，直接判降智（高思考强度探针可捕获 disabled 探测恢复时的瞬时标记）。
-手动可查；自动在每次成功切号后按 `degrade_check_layers`（默认全量五层，音频最先、
+能力层对 astra ≥ 6.3 使用 persistent 思考强度（线上取值
+`reasoning.effort=disabled`），luna 对照组保持 `medium`；被降智账号会被路由到
+不支持 disabled 的 luna 池并返回 `unsupported_value`，persistent 强度不可用即判
+降智；被标记的账号返回 `server_is_overloaded` / Selected model is at capacity，
+直接判降智。原独立的持久化模式层已撤掉（其固定 `disabled` + `high` 探针无法可靠
+区分正常号），强度并入能力层。
+手动可查；自动在每次成功切号后按 `degrade_check_layers`（默认全量四层，音频最先、
 命中即停）检测一次。
 
 ## 硬约束
@@ -54,7 +54,7 @@ capacity，直接判降智（高思考强度探针可捕获 disabled 探测恢�
 | 键 | 默认 | 说明 |
 |---|---|---|
 | `degrade_check_on_switch` | `true` | 每次成功切号后自动检测一次 |
-| `degrade_check_layers` | 全部五层 | 检测层多选（`audio`/`latency`/`fingerprint`/`capability`/`persistent` 任意非空子集）。固定执行顺序音频→延迟→指纹→能力→持久化；音频层为主判据，命中即判降智并早停。显式列表优先，TUI 复选/`config set degrade_check_layers audio,latency`/`--layers a,b` 均可。 |
+| `degrade_check_layers` | 全部四层 | 检测层多选（`audio`/`latency`/`fingerprint`/`capability` 任意非空子集；旧配置里的 `persistent` 会被自动忽略）。固定执行顺序音频→延迟→指纹→能力；音频层为主判据，命中即判降智并早停。显式列表优先，TUI 复选/`config set degrade_check_layers audio,latency`/`--layers a,b` 均可。 |
 | `degrade_check_level` | `"latency"` | 旧版单选档位：`latency`/`audio`/`fingerprint`/`full`（仅无显式 `degrade_check_layers` 时生效，设置时清除显式层列表） |
 | `degrade_check_models` | `[]` | 检测模型列表（可多选，均配 luna 对照；空=自动最新旗舰） |
 | `degrade_check_model` | `null` | 旧单模型键（仍兼容，加载时迁移进 models） |
@@ -79,13 +79,12 @@ capacity，直接判降智（高思考强度探针可捕获 disabled 探测恢�
 ## 手动命令
 
 ```bash
-codex-auto-switch check                 # 按配置的检测层（默认全量五层，音频优先）
+codex-auto-switch check                 # 按配置的检测层（默认全量四层，音频优先）
 codex-auto-switch check audio           # 仅音频输入层（astra ≥ 6.3，上传 input_audio 附件）
 codex-auto-switch check audio+latency   # 自定义层组合（位置参数 / --layers audio,latency 均可）
 codex-auto-switch check latency [模型...]
 codex-auto-switch check fingerprint <模型...> [--runs N] [--no-control]
-codex-auto-switch check capability [模型...]
-codex-auto-switch check persistent      # 仅持久化模式层（astra ≥ 6.3, effort=disabled + high）
+codex-auto-switch check capability [模型...]   # 能力差分题（astra ≥ 6.3 以 persistent 强度探测）
 codex-auto-switch check full [模型...] [--runs N]
 codex-auto-switch check --all-slots [层/参数...]   # 并发检测全部启用且有令牌的槽位并汇总
 codex-auto-switch-degrade --plan --level full --trigger tui-manual --json
@@ -134,14 +133,16 @@ codex-auto-switch-degrade --plan --layers audio,fingerprint --json
       简化经用户反馈撤回（revert commit）。保留的优化：操作区空闲时不显示按键
       说明文字（“按 Enter …”类冗余提示清空），仅保留运行/服务状态；pty 冒烟
       验证各操作行只剩标签与状态。
-- [x] AC-12 持久化模式层：对 astra ≥ 6.3 依次发送 `reasoning.effort=disabled`
-      与 `high`；正常号返回 200 且给出回复 → 强度可用（记 ✓ 依据）；被路由到
-      luna 池的降智号返回 400 `unsupported_value` → disabled 不可用，直接判降智；
-      任一强度返回 `server_is_overloaded` / Selected model is at capacity →
-      账号已被标记，判降智；其他过载/网络异常记为无法确认、不改变结论。
-      仅对支持该强度的 astra ≥ 6.3 模型执行，避免旧模型误报；`full` 默认包含，
-      `persistent` 可单独跑；CLI 报告与 TUI 证据面板按 effort 分行展示
-      （✓ 可用 / ✕ 不可用或已标记判降智 / ▲ 无法确认）。
+- [x] AC-12 持久化强度并入能力层（独立持久化模式层已撤掉）：能力层对
+      astra ≥ 6.3 以 `reasoning.effort=disabled` 探测，luna 对照组保持
+      `medium`；被路由到 luna 池的降智号首个请求即返回 400
+      `unsupported_value` → 该模型直接判降智并停止后续题；出现
+      `server_is_overloaded` / Selected model is at capacity → 账号已被标记，
+      判降智；其他过载/网络异常记为无法确认、不改变结论。`degrade_check_layers`
+      仅含四层，旧配置中的 `persistent` 自动忽略；能力层证据记录每个模型的
+      effort 与 outcome，CLI 报告与 TUI 证据面板展示强度列与拒绝原因。
+      `tests/test_degrade_layers.py` 覆盖 effort 选择、错误分类、单探针早停、
+      verdict 与旧配置兼容。
 - [x] AC-13 "Selected model is at capacity" = 账号已被标记：
       检测脚本将其（server_is_overloaded）判为 `capacity` → degraded（连接层同样
       记为过载体判降智）；看门狗在 rollout `task_complete` 错误、pane 文案、
@@ -169,19 +170,19 @@ codex-auto-switch-degrade --plan --layers audio,fingerprint --json
       capacity → 账号已被标记，判降智；401/403、`token_revoked`、其他 400 与网络
       错误只记 inconclusive，绝不判成不支持音频。`full` 默认先跑音频层，命中即
       写入 `layers.audio` + `verdict=degraded` + `skipped_after_audio=true` 并立即
-      返回，不再发连接/指纹/能力/持久化探针；`audio` 可单独跑，无适用模型时前置
+      返回，不再发连接/指纹/能力探针；`audio` 可单独跑，无适用模型时前置
       失败（退出码 2）。CLI 报告与 TUI 证据面板分行展示（✓ 可用 / ✕ 拒绝或已标记
       判降智 / ▲ 无法确认），早停时提示后续层级未执行。单测覆盖 WAV 解析、Astra
       门槛、错误分类、早停/继续/独立层与报告冒烟；`py_compile` 与全量 tests 通过。
 - [x] AC-16 多档/可选层：`degrade_check_layers` 支持 `audio`/`latency`/`fingerprint`/
-      `capability`/`persistent` 任意非空子集，TUI 复选（音频输入优先标签、至少保留
+      `capability` 任意非空子集，TUI 复选（音频输入优先标签、至少保留
       一层）、CLI `--layers`/位置组合（如 `audio+latency`）与主脚本 `--layers` 传递；
-      固定顺序音频→延迟→指纹→能力→持久化，未选层零请求；音频作为主判据用
+      固定顺序音频→延迟→指纹→能力，未选层零请求；音频作为主判据用
       `input_audio` 附件上传并命中即判降智早停；旧 `degrade_check_level` 自动迁移为
-      对应层列表，显式层列表优先；子集判定规则（能力单独不升 degraded、单连接层
-      全失败为 error、单持久化为自身结论）。`tests/test_degrade_layers.py` 覆盖
-      schema/TUI 行、配置迁移、`input_audio` 请求体、层组合与早停/跳过、CLI 校验；
-      py_compile 与全量 tests 通过。
+      对应层列表，显式列表优先（旧配置里的 `persistent` 忽略）；子集判定规则（能力
+      persistent 强度被拒/过载直接 degraded，单独能力全通过为 healthy，单连接层
+      全失败为 error）。`tests/test_degrade_layers.py` 覆盖 schema/TUI 行、配置迁移、
+      `input_audio` 请求体、层组合与早停/跳过、CLI 校验；py_compile 与全量 tests 通过。
 - [x] AC-17 不切换直接检测指定账号（slot 后端）：`codex-auto-switch check <层> --slot <slot-id>`
       读取目标槽位自己的 `auth.json` 与代理策略发起探针，不调用 `slot_activate`，
       不改当前活跃槽位、宿主 auth/socket 链接；判降智时只标注并停用被检测槽位。
@@ -195,4 +196,4 @@ codex-auto-switch-degrade --plan --layers audio,fingerprint --json
 
 - [x] AC-19 检测标记覆盖正常结果：所有已完成检测（含 healthy）都从证据生成按账号的最近检测标记（slot/email/suffix 匹配，带时间），同一账号并发/多账号各自显示最新标记；TUI 账号卡片、`pool` 标记列、`status`（文本与 JSON `last_check`）和账号详情（`last_check`/当前标记）均展示，正常检测不改变启用状态或禁用标记。`tests/test_check_marks.py` 覆盖标记提取/缓存刷新/时间格式/详情/pool/status 与不影响启用状态；全量 tests 通过。
 
-- [x] AC-20 结果详情页优化：记录列表固定对齐表头（时间/结论/账号/决定性依据/触发），逐条显示决定性判断（降智音频拒绝显示“不支持音频输入”、at capacity、persistent 不可用；可疑显示延迟偏高；正常显示全部通过）；展开详情由 `format_check_evidence_rich(ev, lang, width, masked)` 按显示宽度换行（含中英文分词与标点避头），折叠通过项为“其余 N 项通过”，各层结果改为带表头、列对齐的表格（音频/连接/指纹/能力/持久化），音频被拒在表下完整换行显示 `Audio input is not supported by this model.` 及错误码字段，指纹样本单独成表，能力层仅列错题；`y` 复制当前记录（系统剪贴板或 OSC52 回退，遵循打码）、`m` 打码（邮箱/尾号/令牌/家目录路径，标题显示 [打码]）、`o` 打开记录所在文件夹；终端 resize 时按新宽度重排。`tests/test_degrade_detail_ui.py` 覆盖决定性摘要、换行不超宽、表格表头对齐与末列换行、打码与幂等、错误解析、剪贴板/OSC52/打开文件夹、列宽收缩；全量 tests 与 pty 冒烟（v/m/y/o/Esc 退出、无 Traceback）通过。
+- [x] AC-20 结果详情页优化：记录列表固定对齐表头（时间/结论/账号/决定性依据/触发），逐条显示决定性判断（降智音频拒绝显示“不支持音频输入”、at capacity、persistent 不可用；可疑显示延迟偏高；正常显示全部通过；能力层拒绝 persistent 强度同样归为 persistent 不可用）；展开详情由 `format_check_evidence_rich(ev, lang, width, masked)` 按显示宽度换行（含中英文分词与标点避头），折叠通过项为“其余 N 项通过”，各层结果改为带表头、列对齐的表格（音频/连接/指纹/能力），音频被拒在表下完整换行显示 `Audio input is not supported by this model.` 及错误码字段，指纹样本单独成表，能力层仅列错题；`y` 复制当前记录（系统剪贴板或 OSC52 回退，遵循打码）、`m` 打码（邮箱/尾号/令牌/家目录路径，标题显示 [打码]）、`o` 打开记录所在文件夹；终端 resize 时按新宽度重排。`tests/test_degrade_detail_ui.py` 覆盖决定性摘要、换行不超宽、表格表头对齐与末列换行、打码与幂等、错误解析、剪贴板/OSC52/打开文件夹、列宽收缩；全量 tests 与 pty 冒烟（v/m/y/o/Esc 退出、无 Traceback）通过。

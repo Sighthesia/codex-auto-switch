@@ -115,7 +115,7 @@ try:
 
     reset()
     with contextlib.redirect_stderr(io.StringIO()):
-        assert cas.cmd_check(["--source", "pi", "--level", "persistent"]) == 1
+        assert cas.cmd_check(["--source", "pi", "--level", "capability"]) == 1
     assert not read_raw().get("accounts")
     assert not cas._flagged_active(cas.load_state())
 

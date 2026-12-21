@@ -43,17 +43,17 @@ supporting feature so you can see why a switch happened (and to whom).
   account's quota frees up it switches and resumes automatically.
 - **Degrade check** — `codex-auto-switch check` (a thin wrapper around the
   standalone `codex-auto-switch-degrade` detector) probes the current account
-  for model degradation in five layers: connectivity (per-model latency and
+  for model degradation in four layers: connectivity (per-model latency and
   overload errors), audio (a 1-second WAV `input_audio` sent to GPT-6.3 Astra; a
   "not supported by this model" 400 means the request was routed to the non-audio
   luna pool -> degraded, and the later layers are skipped), fingerprint (Dubias
   number sampling judged by the official
-  `lmfpd` CLI, with a luna control), capability (luna vs flagship on the
-  same questions), and persistent (GPT-6.3 Astra is asked for both
-  `reasoning.effort=disabled` — the wire value of its new persistent effort —
-  and `high`; a degraded account routed to the luna pool rejects `disabled`
-  with `unsupported_value`, while a capacity-flagged account returns
-  `server_is_overloaded` at one or both efforts). "Selected model is at
+  `lmfpd` CLI, with a luna control), and capability (luna vs flagship on the
+  same questions; Astra >= 6.3 is probed at `reasoning.effort=disabled` — the
+  wire value of GPT-6.3 Astra's persistent effort — while the luna control
+  stays at `medium`; a degraded account routed to the luna pool rejects
+  `disabled` with `unsupported_value`, and a flagged account returns
+  `server_is_overloaded`). "Selected model is at
   capacity" (Codex's wording for `server_is_overloaded`) means the account has
   been flagged: the detector marks it degraded, and the watcher
   detects that error in rollouts/panes (or a degraded after-switch check),
@@ -252,7 +252,7 @@ the detached watcher only while Codex is running).
 codex-auto-switch status            # all official accounts: 5h/7d remaining + reset times
 codex-auto-switch status --watch    # refresh every 30s in place
 codex-auto-switch status --json     # machine-readable
-codex-auto-switch check             # degrade check, all five layers (serial, manual)
+codex-auto-switch check             # degrade check, all four layers (serial, manual)
 codex-auto-switch-degrade --plan --level full --json   # detector directly (machine-readable)
 codex-auto-switch-degrade full gpt-6.2-sol gpt-6.3-astra  # explicit models instead of the plan
 codex-auto-switch check audio [model...]      # audio-input layer only (Astra >= 6.3, primary)
@@ -263,8 +263,7 @@ codex-auto-switch check audio+latency         # custom layer combo (audio always
 codex-auto-switch check --layers audio,capability  # same, explicit comma list
 codex-auto-switch check latency [model...]    # connectivity layer only
 codex-auto-switch check fingerprint <model>   # number fingerprint + official Dubias verdict
-codex-auto-switch check capability [model...] # capability differential (luna control)
-codex-auto-switch check persistent [model...] # persistent reasoning-effort layer (Astra >= 6.3)
+codex-auto-switch check capability [model...] # capability differential (luna control; Astra >= 6.3 at persistent effort)
 codex-auto-switch pool              # account pool: enabled/priority/thresholds
 codex-auto-switch pool disable <account>   # exclude from auto-switch candidates
 codex-auto-switch pool enable <account>
@@ -396,8 +395,8 @@ prefix), account email, or provider name.
 | `exit_when_idle` | `false` in code, `true` in the installed default config | Exit the watch loop when no Codex client is present (paired with the timer for on-demand startup). |
 | `idle_grace_sec` | `300` | How long to stay alive after the last Codex client disappears. |
 | `degrade_check_on_switch` | `true` | Auto-run a degrade check after every successful switch (background, serial, never blocks the switch; skipped while one is running). |
-| `degrade_check_layers` | `["audio","latency","fingerprint","capability","persistent"]` | Layer multi-select for auto checks and the TUI check action. Audio runs first and is the primary verdict: an `input_audio` attachment rejected with "Audio input is not supported by this model." directly marks the account degraded and skips all later layers. Any non-empty subset of `audio`, `latency`, `fingerprint`, `capability`, `persistent` is allowed (TUI checkboxes or `config set degrade_check_layers audio,latency`); explicit layers win over `degrade_check_level`. |
-| `degrade_check_level` | `"full"` | Legacy single-choice preset: `latency` / `audio` / `fingerprint` / `full` (full = all five layers, audio first). Used only when `degrade_check_layers` is absent; setting it clears the explicit layer selection. |
+| `degrade_check_layers` | `["audio","latency","fingerprint","capability"]` | Layer multi-select for auto checks and the TUI check action. Audio runs first and is the primary verdict: an `input_audio` attachment rejected with "Audio input is not supported by this model." directly marks the account degraded and skips all later layers. Any non-empty subset of `audio`, `latency`, `fingerprint`, `capability` is allowed (TUI checkboxes or `config set degrade_check_layers audio,latency`); explicit layers win over `degrade_check_level`, and a legacy `persistent` entry is ignored. |
+| `degrade_check_level` | `"full"` | Legacy single-choice preset: `latency` / `audio` / `fingerprint` / `full` (full = all four layers, audio first). Used only when `degrade_check_layers` is absent; setting it clears the explicit layer selection. |
 | `degrade_check_models` | `[]` | Target models to check (multi-select in the TUI, all compared against luna). Empty = the script picks the newest astra/sol flagship automatically. `degrade_check_model` remains as the legacy single-model key and is migrated on load. |
 | `degrade_check_runs` | `2` | Fingerprint samples 1–3 (3 for confidence scores; 2 is a partial verdict). |
 | `degrade_check_min_interval_sec` | `900` | Per-account minimum interval between automatic check starts (same slot is skipped; other accounts are unaffected; manual `check`/TUI/`--all-slots` bypass it; `0` disables). Skipped checks send no requests. |
@@ -460,7 +459,7 @@ option only requires editing the script. Keys:
 | `←`/`→` or `h`/`l` | adjust priority (account) · cycle strategy · step quota floor (includes `off`) |
 | `S` | open cross-account sessions list (Enter resumes there; `/` filters live by title/account/ID; Esc clears filter, then exits) |
 | `i` | open the selected account's detail panel (mark reason/times, mark & switch counts, quota resets, check history) |
-| `d` | run a degrade check now on the current account (flagship + luna control, five layers, background serial; opens the result panel on completion) |
+| `d` | run a degrade check now on the current account (flagship + luna control, four layers, background serial; opens the result panel on completion) |
 | `v` | open the latest degrade-check result panel: aligned record list with a pinned header (time/verdict/account/decisive basis/trigger), ←→/Enter collapse-expand, `y` copy current record, `m` mask emails/suffix/tokens/paths, `o` open containing folder, ↑↓/PgUp/PgDn/Home/End/wheel scroll, Esc back |
 | `L` | open the event log panel (latest 30 switch/resume/degrade/alert entries, collapsible accordion, Esc back) |
 | `q` | quit |
@@ -472,12 +471,12 @@ remaining percentages, 5-hour/weekly reset countdowns and relative last-update t
 Sections separate **Actions** (check updates, service toggle, re-login, add account,
 degrade check), **Info** (version, autostart) and **Settings** (policy, including
 degrade-check settings: auto check after switch, auto-check level, fingerprint
-samples, auto-check model, check proxy). Enter on the **Degrade check** action (or the `d` shortcut) runs a five-layer
+samples, auto-check model, check proxy). Enter on the **Degrade check** action (or the `d` shortcut) runs a four-layer
 check on the current account for the newest flagship + luna control (serial, live
 stage in the message line); on completion a scrollable result panel opens with the
 verdict, reasons, per-model audio-input/latency results, fingerprint
 prediction/top3/luna rank/sample stats, per-question capability passes (wrong
-answers shown), and persistent-mode disabled/high probes. The result list
+answers shown), and per-model capability probe effort/outcome. The result list
 is an accordion: each record has a verdict badge (● green healthy, ▲ amber
 suspicious, ✕ red degraded/dead, ? muted inconclusive) and expands into a
 colour-coded, icon-prefixed detail view — verdict/account header, numbered

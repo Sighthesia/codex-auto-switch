@@ -30,7 +30,7 @@ python3 scripts/codex_probe.py latency
 - **判正常**：HTTP 200（回显 `gpt-6.3-astra`、无错误）——继续步骤 2、3。
 - **不算证据**：401/403、`token_revoked`、网络错误、其他 400 都不能判成“不支持音频”；`server_is_overloaded` / `Selected model is at capacity` 是账号被标记，另行判降智。
 
-`codex-auto-switch` 的 `degrade_check_layers` 可多选 `audio`/`latency`/`fingerprint`/`capability`/`persistent`（`check audio+latency` 或 `--layers audio,fingerprint`），未选层不发请求。
+`codex-auto-switch` 的 `degrade_check_layers` 可多选 `audio`/`latency`/`fingerprint`/`capability`（`check audio+latency` 或 `--layers audio,fingerprint`），未选层不发请求；旧配置中的 `persistent` 自动忽略。
 
 ## 步骤 2：指纹测试（步骤 1 正常才做）
 
@@ -54,7 +54,7 @@ bunx --bun lmfpd@latest --input /tmp/opencode/dubias-input-<model>.json -m <mode
 
 ## 步骤 3：能力差分（交叉验证，与步骤 2 互相印证）
 
-同一组题让 `gpt-5.6-luna` 与每个旗舰声称模型各答一遍（effort medium）。题与期望：347×289 只答数字（100283）；空水箱 120L、进 7L/min 出 3L/min 同时开几分钟半箱（15）；三人说谎逻辑题（B）；((17+25)×13)−48（498）；`Write exactly ten words about the moon`（恰好 10 词）；球拍球共 1.10 美元球拍贵 1.00（0.05）。
+同一组题让 `gpt-5.6-luna` 与每个旗舰声称模型各答一遍：luna 对照用 effort medium，astra ≥ 6.3 旗舰用 persistent 思考强度 `reasoning.effort=disabled`（被路由到 luna 池会返回 `unsupported_value`，直接判降智；被标记账号返回 `server_is_overloaded` / Selected model is at capacity，同样判降智）。题与期望：347×289 只答数字（100283）；空水箱 120L、进 7L/min 出 3L/min 同时开几分钟半箱（15）；三人说谎逻辑题（B）；((17+25)×13)−48（498）；`Write exactly ten words about the moon`（恰好 10 词）；球拍球共 1.10 美元球拍贵 1.00（0.05）。
 
 判读：正常号里 luna 应在水箱题、逻辑题上露出破绽而旗舰全对；若某旗舰声称模型的错误模式与 luna 一致（同题同错法），与步骤 2 的 luna 判定互相印证为降智。单题失手不算数。
 
@@ -68,17 +68,16 @@ bunx --bun lmfpd@latest --input /tmp/opencode/dubias-input-<model>.json -m <mode
 账号时必须以实际所探账号为准并在报告中注明。手动深挖仍可按下面步骤用探针脚本。
 
 集成版以音频输入层为主判据（`degrade_check_layers` 可多选 `audio`/`latency`/
-`fingerprint`/`capability`/`persistent`，默认全五层且音频最先、命中即停），并在
-`full` 中附带持久化模式层：对 GPT-6.3 Astra（astra ≥ 6.3）分别发送
-`reasoning.effort="disabled"`（该模型新增 persistent 思考强度的线上取值）与
-`"high"`。正常号会正常应答；被降智账号被路由到不支持 `disabled` 的 gpt-5.6-luna
-池，返回 `unsupported_value`（`Unsupported value: 'disabled' is not supported ...`），
-persistent 无法使用即直接判降智。被标记账号会在其中一个或两个强度上返回
-`server_is_overloaded` / `Selected model is at capacity`，同样直接判降智——高思考
-强度探针可捕获 `disabled` 恢复时的瞬时标记。其他过载/网络异常仅记无法确认，
-不计入判定。检测判降智（或判为被标记）时，主工具会将该账号标注并自动停用
-（配置 `enabled:false` + `disabled_reason`/`disabled_at`，界面显示「已停用·降智」
-等），直到手动重新启用。
+`fingerprint`/`capability`，默认全四层且音频最先、命中即停）。持久化强度并入
+能力层：对 GPT-6.3 Astra（astra ≥ 6.3）的能力题以 `reasoning.effort="disabled"`
+（该模型 persistent 思考强度的线上取值）探测，luna 对照组保持 `medium`。正常号
+会正常应答并完成同题差分；被降智账号被路由到不支持 `disabled` 的 gpt-5.6-luna
+池，首个请求即返回 `unsupported_value`（`Unsupported value: 'disabled' is not
+supported ...`），persistent 强度不可用即直接判降智。被标记账号返回
+`server_is_overloaded` / `Selected model is at capacity`，同样直接判降智。其他
+过载/网络异常仅记无法确认，不计入判定。检测判降智（或判为被标记）时，主工具会
+将该账号标注并自动停用（配置 `enabled:false` + `disabled_reason`/`disabled_at`，
+界面显示「已停用·降智」等），直到手动重新启用。
 
 ## 结论写法
 

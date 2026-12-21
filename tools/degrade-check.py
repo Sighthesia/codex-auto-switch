@@ -9,7 +9,7 @@ The tool is stdlib-only. Tokens are read-only and never printed; probes run
 strictly serially. Evidence JSON is written under STATE_DIR/checks/.
 
 Usage:
-  codex-auto-switch-degrade [audio|latency|fingerprint|capability|persistent|full] [models...]
+  codex-auto-switch-degrade [audio|latency|fingerprint|capability|full] [models...]
   codex-auto-switch-degrade audio+latency [models...]     # custom layer combo
   codex-auto-switch-degrade --layers audio,fingerprint [models...]
   codex-auto-switch-degrade --plan --level full --trigger tui-manual \
@@ -88,7 +88,7 @@ DEGRADE_DEFAULTS = {
 }
 # Canonical execution order: audio is the primary (fast, early-stopping)
 # judgment layer, followed by the slower corroborating layers.
-DEGRADE_LAYERS = ("audio", "latency", "fingerprint", "capability", "persistent")
+DEGRADE_LAYERS = ("audio", "latency", "fingerprint", "capability")
 DEGRADE_LEVELS = ("latency", "audio", "fingerprint", "full")
 _LEGACY_LEVEL_LAYERS = {
     "latency": ("latency",),
@@ -101,7 +101,6 @@ LAYER_LABELS = {
     "latency": {"zh": "延迟/连接", "en": "Latency"},
     "fingerprint": {"zh": "指纹", "en": "Fingerprint"},
     "capability": {"zh": "能力", "en": "Capability"},
-    "persistent": {"zh": "持久化模式", "en": "Persistent"},
 }
 _AUDIO_DATA_URL = None
 DEGRADE_LOCK_FILE = STATE_DIR / "degrade-check.lock"
@@ -159,7 +158,7 @@ def describe():
              "labels": {"latency": {"zh": "连接层", "en": "Connectivity"},
                         "audio": {"zh": "音频层", "en": "Audio"},
                         "fingerprint": {"zh": "指纹层", "en": "Fingerprint"},
-                        "full": {"zh": "全量（五层）", "en": "Full (5 layers)"}},
+                        "full": {"zh": "全量（四层）", "en": "Full (4 layers)"}},
              "label": {"zh": "检测档位（旧预设）", "en": "Check preset (legacy)"}},
             {"key": "degrade_check_runs", "type": "int", "min": 1, "max": 3, "step": 1,
              "default": 2, "label": {"zh": "指纹采样数", "en": "Fingerprint samples"}},
@@ -247,7 +246,7 @@ def _load_config(path=None):
         cfg["degrade_check_models"] = [legacy_val]
 
     # Explicit layer multi-select wins; otherwise derive from the legacy
-    # single-choice preset (absent = all five layers, audio first).
+    # single-choice preset (absent = all layers, audio first).
     explicit_layers = _canonical_layers(raw.get("degrade_check_layers"))
     if explicit_layers:
         cfg["degrade_check_layers"] = explicit_layers
@@ -911,32 +910,48 @@ def _capability_pass(kind, param, text):
 def _check_capability(opener, token, account, originator, models, progress=None):
     out = {}
     for m in models:  # serial: one model/question at a time
+        effort = _capability_effort(m)
         if progress:
-            progress(f"能力层: {m}")
+            progress(f"能力层: {m} (effort={effort})")
         per = {}
+        outcome = "ok"
+        err_body = None
         for qid, prompt, kind, param in CAPABILITY_QUESTIONS:
             r = _codex_probe(opener, token, account, originator, m, prompt,
-                             effort="medium", max_out=1024, timeout=240)
+                             effort=effort, max_out=1024, timeout=240)
+            oc = _capability_outcome(r)
             per[qid] = {"pass": _capability_pass(kind, param, r.get("text") or ""),
                         "status": r.get("status"), "ms": r.get("ms"),
                         "answer": (r.get("text") or "")[:120]}
-        out[m] = {"score": sum(1 for v in per.values() if v["pass"]), "questions": per}
+            if oc in ("capacity", "unsupported"):
+                outcome = oc
+                per[qid]["pass"] = False
+                err_body = (r.get("error_body") or r.get("sse_error")
+                            or r.get("error") or "")
+                per[qid]["error"] = str(err_body)[:200]
+                break  # effort rejected / account flagged: further probes are pointless
+            if oc == "inconclusive" and outcome == "ok":
+                outcome = "inconclusive"
+        entry = {"score": sum(1 for v in per.values() if v["pass"]),
+                 "questions": per, "effort": effort, "outcome": outcome}
+        if err_body:
+            entry["error_body"] = str(err_body)[:600]
+        out[m] = entry
     return out
 
 
 # GPT-6.3 Astra adds the "persistent" reasoning effort, sent on the wire as
-# reasoning.effort="disabled". A degraded account is routed to a gpt-5.6-luna
-# pool that does not accept "disabled", so the API rejects the request with
-# unsupported_value instead of answering -> persistent unavailable = degraded.
-PERSISTENT_EFFORT = "disabled"
-# A flagged account still accepts `disabled`; Codex surfaces the capacity
-# marker ("Selected model is at capacity") only once the reasoning effort is
-# high enough. Probe `high` alongside `disabled` so the persistent layer can
-# detect an account that has been routed to the capacity-limited pool.
-CAPACITY_EFFORT = "high"
+# reasoning.effort="disabled". There is no standalone persistent layer: the
+# capability layer probes Astra >= 6.3 at this strength. A degraded account is
+# routed to a gpt-5.6-luna pool that does not accept "disabled", so the API
+# rejects the request with unsupported_value instead of answering -> degraded.
+CAPABILITY_EFFORT = "disabled"
+# The luna control (and non-Astra targets) keep the normal medium effort.
+CAPABILITY_CONTROL_EFFORT = "medium"
 
 
-def _supports_persistent(model):
+def _supports_persistent_effort(model):
+    """Astra >= 6.3 accepts the persistent reasoning effort (wire: disabled)."""
     v = _model_version_tier(model)
     if not v:
         return False
@@ -944,7 +959,11 @@ def _supports_persistent(model):
     return tier == "astra" and (major, minor) >= (6, 3)
 
 
-def _persistent_outcome(row):
+def _capability_effort(model):
+    return CAPABILITY_EFFORT if _supports_persistent_effort(model) else CAPABILITY_CONTROL_EFFORT
+
+
+def _capability_outcome(row):
     # "Selected model is at capacity" / server_is_overloaded means the account
     # is flagged (Codex shows the capacity wording for server_is_overloaded).
     if _is_overloaded(row):
@@ -958,49 +977,6 @@ def _persistent_outcome(row):
     if status == 200 and not row.get("sse_error") and not row.get("error"):
         return "ok"
     return "inconclusive"
-
-
-def _check_persistent(opener, token, account, originator, models, progress=None):
-    rows = []
-    for i, m in enumerate(models):  # serial
-        for effort in (PERSISTENT_EFFORT, CAPACITY_EFFORT):
-            if progress:
-                progress(f"持久化模式 {i + 1}/{len(models)}: {m} (effort={effort})")
-            r = _codex_probe(opener, token, account, originator, m, "只回答ok",
-                             effort=effort, max_out=16, timeout=90)
-            r["model"] = m
-            r["effort"] = effort
-            r["outcome"] = _persistent_outcome(r)
-            r.pop("text", None)
-            rows.append(r)
-    return rows
-
-
-def _persistent_verdict(rows):
-    """Returns (models rejecting persistent, notes)."""
-    bad, notes = set(), []
-    for r in rows:
-        m = r.get("model") or r.get("model_req")
-        effort = r.get("effort") or PERSISTENT_EFFORT
-        oc = r.get("outcome")
-        if oc == "capacity":
-            bad.add(m)
-            notes.append(f"持久化模式 {m} (effort={effort}): 出现 Selected model is at capacity"
-                         f"（server_is_overloaded）—— 账号已被标记, 判降智")
-        elif oc == "unsupported":
-            bad.add(m)
-            err = re.sub(r"\s+", " ", str(r.get("error_body") or r.get("sse_error") or ""))[:160]
-            notes.append(f"持久化模式 {m}: reasoning.effort={effort} 被拒绝"
-                         f"（该强度不可用）—— 已降级到不支持该强度的模型, 判降智 [{err}]")
-        elif oc == "ok":
-            tag = "persistent 可用" if effort == PERSISTENT_EFFORT else "该强度可用"
-            notes.append(f"持久化模式 {m}: 接受 reasoning.effort={effort}（{tag}）")
-        else:
-            notes.append(f"持久化模式 {m} (effort={effort}): 无法确认"
-                         f"（status={r.get('status')} 过载/网络），不计入判定")
-    if not rows:
-        notes.append("持久化模式: 无适用模型")
-    return bad, notes
 
 
 def _audio_data_url():
@@ -1146,23 +1122,46 @@ def _fingerprint_verdict(entries, luna):
 
 
 def _capability_match(cap, luna):
-    matched, notes = set(), []
-    if luna not in cap:
-        return matched, [f"能力层: 无 {luna} 对照, 无法差分"]
-    luna_wrong = {q for q, v in cap[luna]["questions"].items() if not v["pass"]}
-    notes.append(f"能力层: {luna} 得分 {cap[luna]['score']}/6, 错题 {sorted(luna_wrong) or '无'}")
-    for m, e in cap.items():
-        if m == luna:
+    """Returns (models matching luna's wrong set, models rejecting the
+    persistent effort / at capacity, notes)."""
+    matched, bad, notes = set(), set(), []
+    for m, e in (cap or {}).items():
+        if m == luna or not isinstance(e, dict):
             continue
-        wrong = {q for q, v in e["questions"].items() if not v["pass"]}
+        oc = e.get("outcome")
+        eff = e.get("effort") or CAPABILITY_EFFORT
+        if oc == "capacity":
+            bad.add(m)
+            notes.append(f"能力层 {m} (effort={eff}): 出现 Selected model is at capacity"
+                         f"（server_is_overloaded）—— 账号已被标记, 判降智")
+        elif oc == "unsupported":
+            bad.add(m)
+            err = re.sub(r"\s+", " ", str(e.get("error_body") or ""))[:160]
+            notes.append(f"能力层 {m}: reasoning.effort={eff}（persistent 强度）被拒绝"
+                         f"（该强度不可用）—— 已降级到不支持该强度的模型, 判降智 [{err}]")
+    if luna not in (cap or {}) or not isinstance(cap[luna], dict):
+        notes.append(f"能力层: 无 {luna} 对照, 无法差分")
+        return matched, bad, notes
+    luna_qs = cap[luna].get("questions") or {}
+    luna_wrong = {q for q, v in luna_qs.items() if not v.get("pass")}
+    luna_score = cap[luna].get("score")
+    notes.append(f"能力层: {luna} 得分 {luna_score}/6, 错题 {sorted(luna_wrong) or '无'}")
+    for m, e in (cap or {}).items():
+        if m == luna or not isinstance(e, dict):
+            continue
+        if e.get("outcome") in ("capacity", "unsupported"):
+            continue
+        qs = e.get("questions") or {}
+        wrong = {q for q, v in qs.items() if not v.get("pass")}
         if wrong and wrong == luna_wrong:
             matched.add(m)
             notes.append(f"能力层: {m} 与 luna 同题同错 {sorted(wrong)} —— 与指纹互相印证")
         else:
-            notes.append(f"能力层: {m} 得分 {e['score']}/6, 错题 {sorted(wrong) or '无'}"
+            notes.append(f"能力层: {m} 得分 {e.get('score')}/6, 错题 {sorted(wrong) or '无'}"
                          + ("（旗舰全对而 luna 失手，差分正常）"
-                            if e["score"] == 6 and cap[luna]["score"] < 6 else ""))
-    return matched, notes
+                            if e.get("score") == 6 and isinstance(luna_score, (int, float))
+                            and luna_score < 6 else ""))
+    return matched, bad, notes
 
 
 def _save_check_evidence(ev, out_path=None):
@@ -1180,7 +1179,7 @@ def run_degrade_check(kind="full", models=None, source="codex", runs=2, count=25
     """Run the requested layers serially; returns (evidence, saved_path|None).
 
     `layers` (subset of DEGRADE_LAYERS) selects layers directly and overrides
-    the legacy single-choice `kind` preset ('full' = all five, audio first).
+    the legacy single-choice `kind` preset ('full' = all layers, audio first).
     """
     global _PROBE_MIN_INTERVAL
     requested = _resolve_layers(kind, layers)
@@ -1221,7 +1220,7 @@ def run_degrade_check(kind="full", models=None, source="codex", runs=2, count=25
     if slot_id:
         ev["slot_id"] = slot_id
     reasons = []
-    lat_models = fp_models = cap_models = persist_models = audio_models = None
+    lat_models = fp_models = cap_models = audio_models = None
     luna = None
     flagship = None
     if single_model:
@@ -1237,8 +1236,6 @@ def run_degrade_check(kind="full", models=None, source="codex", runs=2, count=25
             fp_models = [flagship]
         if "capability" in requested:
             cap_models = [flagship]
-        if "persistent" in requested and _supports_persistent(flagship):
-            persist_models = [flagship]
         if "audio" in requested and _supports_audio(flagship):
             audio_models = [flagship]
         luna = _pick_luna(catalog()) if not models else _pick_luna(models)
@@ -1250,7 +1247,6 @@ def run_degrade_check(kind="full", models=None, source="codex", runs=2, count=25
         fp_models = _dedup([m for m in base if m != luna]
                            or ([flagship] if flagship else []))
         cap_models = _dedup([luna] + fp_models)
-        persist_models = [m for m in fp_models if _supports_persistent(m)]
         audio_models = [m for m in fp_models if _supports_audio(m)]
     else:
         base = list(models or [])
@@ -1286,9 +1282,6 @@ def run_degrade_check(kind="full", models=None, source="codex", runs=2, count=25
             else:
                 f = _pick_flagship(catalog())
                 cap_models = _dedup([_l] + ([f] if f else []))
-        if "persistent" in requested:
-            cand = base or [m for m in catalog() if _supports_persistent(m)]
-            persist_models = _dedup([m for m in cand if _supports_persistent(m)])
     if luna is None:
         luna = LUNA_MODEL
     if "audio" in requested and not audio_models:
@@ -1304,11 +1297,6 @@ def run_degrade_check(kind="full", models=None, source="codex", runs=2, count=25
         if requested == ("capability",):
             raise _CheckUnavailable("能力层: 无可用的目标模型")
         reasons.append("能力层: 无可用的目标模型，跳过该层")
-    if "persistent" in requested and not persist_models:
-        if requested == ("persistent",):
-            raise _CheckUnavailable(
-                "persistent 模式仅适用于 astra ≥ 6.3 模型（如 gpt-6.3-astra）")
-        reasons.append("持久化模式: 无 astra ≥ 6.3 目标，跳过该层")
     if "audio" in requested and audio_models:
         arows = _check_audio(opener, token, account, originator, audio_models, progress)
         ev["layers"]["audio"] = {"rows": arows, "models": audio_models,
@@ -1349,28 +1337,21 @@ def run_degrade_check(kind="full", models=None, source="codex", runs=2, count=25
                                        "runs": runs, "count": count}
         flagged, fr, control_ok = _fingerprint_verdict(entries, luna)
         reasons += fr
+    cap = {}
+    cbad = set()
     if "capability" in requested and cap_models:
         cap = _check_capability(opener, token, account, originator, cap_models, progress)
-        ev["layers"]["capability"] = {"per_model": cap, "luna": luna}
-        matched, cr = _capability_match(cap, luna)
+        ev["layers"]["capability"] = {"per_model": cap, "luna": luna,
+                                      "effort": CAPABILITY_EFFORT,
+                                      "control_effort": CAPABILITY_CONTROL_EFFORT}
+        matched, cbad, cr = _capability_match(cap, luna)
         reasons += cr
-    pbad, pers_ok = set(), False
-    if "persistent" in requested and persist_models:
-        prows = _check_persistent(opener, token, account, originator, persist_models, progress)
-        ev["layers"]["persistent"] = {"rows": prows, "models": persist_models,
-                                      "effort": PERSISTENT_EFFORT,
-                                      "capacity_effort": CAPACITY_EFFORT}
-        pbad, pr = _persistent_verdict(prows)
-        pers_ok = any(r.get("outcome") == "ok" for r in prows)
-        reasons += pr
     effective_flagged = flagged if control_ok is not False else set()
     if control_ok is False and flagged:
         reasons.append("综合: 指纹对照组未判自身, 指纹证据作废")
-    if pbad:
+    if cbad:
         verdict = "degraded"
-        reasons.append("综合: persistent 模式不可用, 判降智")
-    elif requested == ("persistent",):
-        verdict = "healthy" if pers_ok else "inconclusive"
+        reasons.append(f"综合: 能力层 persistent 强度（effort={CAPABILITY_EFFORT}）不可用, 判降智")
     elif lat_v == "degraded" and any("过载体" in r for r in reasons):
         verdict = "degraded"
     elif effective_flagged & matched:
@@ -1384,6 +1365,11 @@ def run_degrade_check(kind="full", models=None, source="codex", runs=2, count=25
         verdict = "error"
     elif lat_v == "error":
         verdict = "inconclusive"
+    elif requested == ("capability",):
+        verdict = ("healthy" if cap_models
+                   and all((cap.get(m) or {}).get("outcome") == "ok"
+                           for m in cap_models)
+                   else "inconclusive")
     else:
         verdict = "healthy"
     ev["verdict"] = verdict
@@ -1518,15 +1504,25 @@ def _print_check_report(ev, path):
                 print(c("32" if sm_ok else "31", sline) if color else sline)
     cap = layers.get("capability")
     if cap:
-        print(f"── 能力层（对照={cap.get('luna')}）──")
         per = cap.get("per_model") or {}
+        effs = sorted({str((e or {}).get("effort") or CAPABILITY_EFFORT)
+                       for e in per.values() if isinstance(e, dict)}) or [CAPABILITY_EFFORT]
+        print(f"── 能力层（对照={cap.get('luna')}，强度={'/'.join(effs)}）──")
         luna_m = cap.get("luna")
         luna_wrong = {q for q, v in ((per.get(luna_m) or {}).get("questions") or {}).items()
                       if not v.get("pass")}
         for m, e in per.items():
+            if not isinstance(e, dict):
+                continue
             score = e.get("score")
+            oc = e.get("outcome")
+            eff = e.get("effort") or "?"
             wrong = {q for q, v in (e.get("questions") or {}).items() if not v.get("pass")}
-            if m == luna_m:
+            if oc == "capacity":
+                mi, mc = "✕", "1;31"
+            elif oc == "unsupported":
+                mi, mc = "✕", "1;31"
+            elif m == luna_m:
                 mi, mc = "•", "36"
             elif not wrong:
                 mi, mc = "✓", "32"
@@ -1534,8 +1530,14 @@ def _print_check_report(ev, path):
                 mi, mc = "✕", "1;31"
             else:
                 mi, mc = "▲", "33"
-            print(f"  {c(mc, mi)} {m}: {score}/6"
-                  + ("（与 luna 同题同错）" if mi == "✕" else ""))
+            print(f"  {c(mc, mi)} {m} (effort={eff}): {score}/6"
+                  + ("（at capacity，判降智）" if oc == "capacity"
+                     else "（persistent 强度被拒绝，判降智）" if oc == "unsupported"
+                     else "（与 luna 同题同错）" if mi == "✕" else ""))
+            if oc in ("unsupported", "capacity"):
+                err = re.sub(r"\s+", " ", str(e.get("error_body") or ""))[:160]
+                if err:
+                    print("      " + err)
             qs = e.get("questions") or {}
             for qid, qv in qs.items():
                 lab = _QUESTION_LABELS.get(qid, (qid, qid))[0]
@@ -1545,29 +1547,6 @@ def _print_check_report(ev, path):
                     ans = re.sub(r"\s+", " ", str(qv["answer"])).strip()[:80]
                     line += f"  (答: {ans!r})"
                 print(c("32" if qv.get("pass") else "31", line) if color else line)
-    pers = layers.get("persistent")
-    if pers:
-        print(f"── 持久化模式（reasoning.effort={pers.get('effort') or PERSISTENT_EFFORT}"
-              f" / 容量探测={pers.get('capacity_effort') or CAPACITY_EFFORT}）──")
-        for r in pers.get("rows") or []:
-            oc = r.get("outcome")
-            eff = r.get("effort") or PERSISTENT_EFFORT
-            if oc == "ok":
-                pi, pc, ptag = "✓", "32", ("persistent 可用" if eff == PERSISTENT_EFFORT
-                                           else "高思考强度可用")
-            elif oc == "capacity":
-                pi, pc, ptag = "✕", "1;31", "Selected model is at capacity（账号已被标记，判降智）"
-            elif oc == "unsupported":
-                pi, pc, ptag = "✕", "1;31", "该思考强度不可用（判降智）"
-            else:
-                pi, pc, ptag = "▲", "33", "无法确认（网络/异常）"
-            line = (f"{c(pc, pi)} {r.get('model'):16s} effort={eff:<8} "
-                    f"status={r.get('status')} ms={r.get('ms')} → {ptag}")
-            if oc == "unsupported":
-                err = re.sub(r"\s+", " ", str(r.get("error_body") or ""))[:120]
-                if err:
-                    line += f"  [{err}]"
-            print("  " + line)
     if path:
         print(f"证据: {path}")
     print(c("2", "边界: 单次快照, 测不出间歇性/概率性替换; 指纹样本 <3 为 partial, 无置信分。"))
@@ -1611,18 +1590,18 @@ def _extract_kind(argv):
 
 
 def main(argv=None):
-    kinds = ("latency", "audio", "fingerprint", "capability", "persistent", "full")
+    kinds = ("latency", "audio", "fingerprint", "capability", "full")
     kind, rest = _extract_kind(sys.argv[1:] if argv is None else argv)
     ap = argparse.ArgumentParser(
         prog="codex-auto-switch-degrade",
-        description="Codex 降智检测（音频输入优先；可选延迟/指纹/能力/持久化模式层，串行探针，令牌只读不打印）")
+        description="Codex 降智检测（音频输入优先；可选延迟/指纹/能力层，能力层对 Astra ≥ 6.3 使用 persistent 思考强度，串行探针，令牌只读不打印）")
     ap.add_argument("models", nargs="*", help="模型名（缺省按子命令选默认集）")
     ap.add_argument("--level", choices=kinds, default=None,
-                    help="单层或全部: latency|audio|fingerprint|capability|persistent|full"
+                    help="单层或全部: latency|audio|fingerprint|capability|full"
                          "（也可用位置参数或组合如 audio+latency）")
     ap.add_argument("--layers", action="append", default=None, metavar="L1,L2",
                     help="自定义检测层组合（逗号/加号分隔，任取 audio,latency,fingerprint,"
-                         "capability,persistent；音频优先且命中即停止）")
+                         "capability；音频优先且命中即停止）")
     ap.add_argument("--plan", action="store_true",
                     help="按配置的检测模型（空=自动旗舰）选择模型，而不是命令行模型")
     ap.add_argument("--describe", action="store_true",
@@ -1652,7 +1631,7 @@ def main(argv=None):
     if a.layers:
         layers_explicit = _canonical_layers(",".join(a.layers))
         if not layers_explicit:
-            ap.error("--layers 需要 audio/latency/fingerprint/capability/persistent 的任意非空组合")
+            ap.error("--layers 需要 audio/latency/fingerprint/capability 的任意非空组合")
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     cfg = _load_config(a.config)
     slot_auth = slot_proxy = slot_email = None
