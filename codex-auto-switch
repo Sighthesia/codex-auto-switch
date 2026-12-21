@@ -6558,16 +6558,21 @@ def handle_flagged(st, affected, cfg, reason="capacity"):
     _flag_warn_key = f"last_flagged_warn:{cur_id or '?'}"
     _canon = _canonical_flag_reason(reason)
     _why = ("降智检测判降智" if _canon == "degraded"
-            else "Selected model is at capacity" if _canon == "capacity"
+            else "命中 at capacity" if _canon == "capacity"
             else "账号已被标记")
+    _flag_title = ("Codex 账号判降智并停用" if _canon == "degraded"
+                   else "Codex 账号容量受限并停用" if _canon == "capacity"
+                   else "Codex 账号已被标记")
+    _who_short = trunc_disp(previous_email or cur_id or "?", 16)
     _sw_key, _sw_allowed, _sw_default = _flag_switch_policy(cfg, reason)
     if not _sw_allowed:
         log(f"{_sw_key}=false: flagged account; not switching reason={_canon}")
+        # Reason first: notify clips each body line to 45 display cols, so
+        # "当前账号 <long email> 已被标记（降智…）" used to hide the cause.
         if _notify_exhausted(st,
-                              f"当前账号 {trunc_disp(previous_email or cur_id or '?', 22)} 已被标记"
-                              f"（{_why}）\n自动切号已关闭，请手动切换到其他账号",
+                              f"{_why}：{_who_short}\n自动切号已关闭，请手动切换到其他账号",
                               key=_flag_warn_key, throttle_sec=1800,
-                              title="Codex 账号已被标记"):
+                              title=_flag_title):
             save_state(st)
         return False
     if not cfg.get("auto_switch", True):
@@ -6591,10 +6596,9 @@ def handle_flagged(st, affected, cfg, reason="capacity"):
         who = previous_email or cur_id or "?"
         log(f"WARN flagged account {who}: no unflagged usable candidate")
         if _notify_exhausted(st,
-                              f"当前账号 {trunc_disp(who, 20)} 已被标记"
-                              f"（{_why}）\n暂无其他未标记可用账号，稍后会继续检测",
+                              f"{_why}：{trunc_disp(who, 16)}\n暂无其他未标记可用账号，稍后会继续检测",
                               key=_flag_warn_key, throttle_sec=1800,
-                              title="Codex 账号已被标记，暂无可用账号"):
+                              title=_flag_title + "，暂无可用账号"):
             save_state(st)
         return False
     pane_sessions = {pane: sid for pane, sid in affected.items()
@@ -8754,6 +8758,28 @@ _CHECK_STATE = {"running": False}
 _FLAGGED_SIGNAL = {}
 
 
+def _degrade_reason_short(reasons):
+    """One-line cause that fits the 45-col notification limit so the key
+    reason is never clipped behind a long account email."""
+    rs = [str(r) for r in (reasons or []) if str(r).strip()]
+    txt = " ".join(rs)
+    low = txt.lower()
+    if "input_audio" in txt or "音频" in txt:
+        if "无法确认" in txt or "不计入" in txt:
+            return "音频探测失败，无法确认"
+        return "音频输入被拒绝（路由到 luna 池）"
+    if "at capacity" in low or "过载" in txt:
+        return "at capacity / 过载"
+    if "persistent" in txt and ("不可用" in txt or "降智" in txt):
+        return "persistent 模式不可用"
+    if "指纹" in txt and "luna" in low:
+        return "指纹判 luna" + ("（能力同错印证）" if "互相印证" in txt else "")
+    if "连接层" in txt:
+        return "连接层异常"
+    first = rs[0].split("——")[0].strip() if rs else ""
+    return trunc_disp(first or "详见检测证据", 18)
+
+
 def _auto_degrade_check(cfg, trigger="after-switch", apply_direct=False):
     """After-switch check via the standalone script: notify + evidence; a
     degraded verdict is handed to the watcher cycle to flag and switch away
@@ -8778,9 +8804,10 @@ def _auto_degrade_check(cfg, trigger="after-switch", apply_direct=False):
     if v in ("degraded", "suspicious"):
         who = ev.get("account_email") or f"账号尾{ev.get('account_suffix')}"
         verdict_txt = "判降智" if v == "degraded" else "可疑"
-        reasons = "；".join((ev.get("reasons") or [])[:2])
-        body = (f"{trunc_disp(who, 20)} {_mtxt} vs {luna} {verdict_txt}\n"
-                + (f"原因：{reasons}" if reasons else "请查看检测结果详情"))
+        _rshort = (_degrade_reason_short(ev.get("reasons"))
+                   if ev.get("reasons") else "请查看检测结果详情")
+        body = (f"{verdict_txt}：{_rshort}\n"
+                f"{trunc_disp(who, 18)} · {_mtxt} vs {luna}")
         notify(f"Codex 切号后降智检测：{verdict_txt}", body,
                "critical" if v == "degraded" else "normal", category="degrade")
     if v == "degraded":

@@ -117,4 +117,37 @@ saved = json.loads(cas.QUOTA_CACHE_FILE.read_text(encoding="utf-8"))
 saved_row = saved["results"][0]
 assert saved_row["snap_state"] == "st_disabled_mark", saved_row
 
+# ---- 5. notification reason is visible before the 45-col clipping ----
+notified.clear()
+CUR["pid"] = "acct-2"
+st2 = {}
+cas_official = cas.official_providers
+cas.official_providers = lambda: list(PROVIDERS)
+_cfg_deg = {"auto_switch": True, "auto_switch_on_degraded": False, "language": "zh"}
+assert cas.handle_flagged(st2, {}, dict(_cfg_deg), reason="degraded") is False
+assert len(notified) == 1, notified
+title, body = notified[0]
+compact = cas._notify_compact_body(body)
+assert title == "Codex 账号判降智并停用", title
+assert compact.splitlines()[0].startswith("降智检测判降智："), compact
+assert "降智" in compact.splitlines()[0], compact
+assert "已被标记（降" not in compact, compact
+
+notified.clear()
+st3 = {}
+assert cas.handle_flagged(st3, {}, dict(_cfg_deg, auto_switch_on_degraded=True),
+                          reason="degraded") is False
+assert len(notified) == 1
+assert notified[0][0] == "Codex 账号判降智并停用，暂无可用账号", notified[0][0]
+assert cas._notify_compact_body(notified[0][1]).startswith("降智检测判降智：")
+
+assert cas._degrade_reason_short(
+    ["音频层 gpt-6.3-astra: input_audio 被拒绝（不支持音频输入）—— 该模型实际被路由到 "
+     "不支持音频的 luna 池, 判降智 [{...}]"]) == "音频输入被拒绝（路由到 luna 池）"
+assert cas._degrade_reason_short(
+    ["Selected model is at capacity / 过载"]) == "at capacity / 过载"
+assert cas._degrade_reason_short(
+    ["指纹 gpt-6.3-astra: prediction=gpt-5.6-luna —— 降智证据",
+     "能力层: 与 luna 同题同错 —— 与指纹互相印证"]) == "指纹判 luna（能力同错印证）"
+
 print("ALL FLAGGED NOTIFY TESTS PASSED")
