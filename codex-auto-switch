@@ -676,6 +676,8 @@ _STR = {
         "row_degrade_result": "检测结果",
         "degrade_result_hint": "Enter 或 v 查看最近一次详情",
         "degrade_result_none": "暂无检测结果",
+        "row_degrade_concurrency": "并发状态",
+        "degrade_conc_running": "检测中",
         "detail_title": "账号详情",
         "detail_title_short": "详情",
         "degrade_running": "正在降智检测…",
@@ -860,6 +862,8 @@ _STR = {
         "row_degrade_result": "Check results",
         "degrade_result_hint": "Enter or v: latest result details",
         "degrade_result_none": "No check result yet",
+        "row_degrade_concurrency": "Concurrency",
+        "degrade_conc_running": "checking",
         "detail_title": "Account detail",
         "detail_title_short": "Detail",
         "degrade_running": "Running degrade check…",
@@ -7280,7 +7284,9 @@ def print_status(cfg, json_only=False, force=False):
                           "snapshot_saved_at": _SNAP_META.get("saved_at", 0),
                           "snapshot_queried_at_max": _SNAP_META.get("queried_at_max", 0),
                           "snapshot_valid_until": _SNAP_META.get("valid_until", 0),
-                          "candidates": [c["id"] for c in cands]}, indent=1, ensure_ascii=False))
+                          "candidates": [c["id"] for c in cands],
+                          "degrade_concurrency": _degrade_concurrency_status(cfg)},
+                         indent=1, ensure_ascii=False))
         return
     print(f"{s('status_title', cfg)} · v{VERSION} · {time.strftime('%m-%d %H:%M:%S')}")
     _scfg = _SNAP_META.get("cfg_snapshot") if (from_cache and _SNAP_META.get("cfg_snapshot")) else None
@@ -7294,6 +7300,9 @@ def print_status(cfg, json_only=False, force=False):
         _fmt_ts = lambda ts: time.strftime("%m-%d %H:%M:%S", time.localtime(ts)) if ts else "--:--:--"
         print(s("snap_info", cfg).format(queried=_fmt_ts(_SNAP_META.get("queried_at_max")),
                                           valid=_fmt_ts(_SNAP_META.get("valid_until"))))
+    _sw_zh = ui_lang(cfg) != "en"
+    print(("降智并发: " if _sw_zh else "Degrade concurrency: ")
+          + _degrade_concurrency_text(_degrade_concurrency_status(cfg), cfg, zh=_sw_zh))
     W_ACCT, W_BAR, W_RST = 38, 15, 20
     print(" ".join([
         pad_disp("", 3),
@@ -7667,7 +7676,10 @@ def cmd_switch(args):
 CHECKS_DIR = STATE_DIR / "checks"
 DEGRADE_LOCK_FILE = STATE_DIR / "degrade-check.lock"
 DEGRADE_LAST_FILE = STATE_DIR / "degrade-check-last.json"
+DEGRADE_PEAK_FILE = STATE_DIR / "degrade-check-peak.json"
+DEGRADE_PEAK_LOCK_FILE = STATE_DIR / ".degrade-check-peak.lock"
 DEGRADE_ENV_LOCKED = "CODEX_AUTO_SWITCH_DEGRADE_LOCKED"
+_DEGRADE_PERMIT_RE = re.compile(r"^degrade-check-permit-(\d+)\.lock$")
 
 CAPABILITY_QUESTION_ORDER = [
     "arith_347x289", "tank", "logic", "arith_expr", "ten_words", "bat_ball",
@@ -7794,12 +7806,204 @@ def _degrade_last_started_at(key=None):
         return 0.0
 
 
+def _degrade_active_path(idx):
+    return STATE_DIR / f"degrade-check-active-{idx}.json"
+
+
+def _degrade_permit_files():
+    try:
+        files = list(STATE_DIR.glob("degrade-check-permit-*.lock"))
+    except OSError:
+        return []
+    out = []
+    for p in files:
+        m = _DEGRADE_PERMIT_RE.match(p.name)
+        if m:
+            out.append((int(m.group(1)), p))
+    out.sort(key=lambda x: x[0])
+    return out
+
+
+def _degrade_file_is_locked(path):
+    """Probe a permit lock without disturbing its owner."""
+    try:
+        fh = open(path, "a+")
+    except OSError:
+        return False
+    try:
+        return not acquire_singleton_lock(fh)
+    finally:
+        try:
+            fh.close()
+        except OSError:
+            pass
+
+
+def _degrade_write_active(idx, key, trigger, started_at):
+    p = _degrade_active_path(idx)
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_name(f"{p.name}.tmp.{os.getpid()}.{time.time_ns()}")
+        tmp.write_text(json.dumps({
+            "pid": os.getpid(), "key": str(key or ""),
+            "trigger": str(trigger or ""),
+            "started_at": float(started_at or time.time()),
+            "permit": int(idx),
+        }, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, p)
+    except Exception:
+        pass
+
+
+def _degrade_clear_active(idx):
+    try:
+        _degrade_active_path(idx).unlink()
+    except OSError:
+        pass
+
+
+def _degrade_update_peak(maxc, key, trigger):
+    """Persist the observed active concurrency (this check included)."""
+    active_keys = []
+    active_count = 0
+    for i, p in _degrade_permit_files():
+        if not _degrade_file_is_locked(p):
+            continue
+        active_count += 1
+        try:
+            meta = json.loads(_degrade_active_path(i).read_text(encoding="utf-8"))
+        except Exception:
+            meta = {}
+        k = str(meta.get("key") or "")
+        if k and k not in active_keys:
+            active_keys.append(k)
+    if key and str(key) not in active_keys:
+        active_keys.append(str(key))
+    lf = None
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        lf = open(DEGRADE_PEAK_LOCK_FILE, "a+")
+        deadline = time.time() + 2.0
+        while not acquire_singleton_lock(lf):
+            if time.time() >= deadline:
+                break
+            time.sleep(0.02)
+        old_peak = 0
+        try:
+            old = json.loads(DEGRADE_PEAK_FILE.read_text(encoding="utf-8"))
+            old_peak = int(old.get("peak") or 0)
+        except Exception:
+            old_peak = 0
+        if active_count > old_peak:
+            data = {
+                "peak": active_count, "at": time.time(), "limit": int(maxc),
+                "keys": active_keys, "trigger": str(trigger or ""),
+            }
+            tmp = DEGRADE_PEAK_FILE.with_name(
+                f"{DEGRADE_PEAK_FILE.name}.tmp.{os.getpid()}.{time.time_ns()}")
+            tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, DEGRADE_PEAK_FILE)
+    except Exception:
+        pass
+    finally:
+        if lf is not None:
+            try:
+                lf.close()
+            except OSError:
+                pass
+
+
+def _degrade_concurrency_status(cfg):
+    """Current running degrade checks + limit + persisted historical peak."""
+    maxc = _degrade_max_concurrent(cfg)
+    active = []
+    for i, p in _degrade_permit_files():
+        if not _degrade_file_is_locked(p):
+            continue
+        try:
+            meta = json.loads(_degrade_active_path(i).read_text(encoding="utf-8"))
+        except Exception:
+            meta = {}
+        active.append({
+            "permit": i,
+            "key": str(meta.get("key") or ""),
+            "trigger": str(meta.get("trigger") or ""),
+            "started_at": float(meta.get("started_at") or 0),
+            "pid": int(meta.get("pid") or 0),
+        })
+    active.sort(key=lambda a: a["permit"])
+    peak, peak_at, peak_keys, peak_limit = 0, 0.0, [], maxc
+    try:
+        d = json.loads(DEGRADE_PEAK_FILE.read_text(encoding="utf-8"))
+        peak = int(d.get("peak") or 0)
+        peak_at = float(d.get("at") or 0)
+        peak_keys = [str(x) for x in (d.get("keys") or [])]
+        peak_limit = int(d.get("limit") or maxc)
+    except Exception:
+        pass
+    return {"limit": maxc, "current": len(active), "active": active,
+            "peak": peak, "peak_at": peak_at, "peak_keys": peak_keys,
+            "peak_limit": peak_limit}
+
+
+def _degrade_elapsed_short(sec):
+    sec = max(0, int(sec or 0))
+    if sec < 60:
+        return f"{sec}s"
+    if sec < 3600:
+        return f"{sec // 60}m{sec % 60:02d}s"
+    return f"{sec // 3600}h{(sec % 3600) // 60:02d}m"
+
+
+def _degrade_concurrency_text(st, cfg=None, zh=None, compact=False):
+    """Human-readable current concurrency + historical peak."""
+    if zh is None:
+        zh = ui_lang(cfg) != "en"
+    cur = int(st.get("current") or 0)
+    limit = int(st.get("limit") or 1)
+    peak = int(st.get("peak") or 0)
+    at = float(st.get("peak_at") or 0)
+    when = time.strftime("%m-%d %H:%M", time.localtime(at)) if at else ""
+    if zh:
+        txt = f"当前 {cur}/{limit} · 历史最高 {peak}"
+    else:
+        txt = f"current {cur}/{limit} · peak {peak}"
+    if when:
+        txt += f"（{when}）" if zh else f" ({when})"
+    if compact:
+        keys = []
+        for a in st.get("active") or []:
+            k = str(a.get("key") or "?")
+            if k == "default":
+                k = "当前账号" if zh else "current"
+            if k not in keys:
+                keys.append(k)
+        if keys:
+            txt += (" · 运行: " if zh else " · running: ") + ", ".join(keys)
+        return txt
+    parts = []
+    for a in st.get("active") or []:
+        k = str(a.get("key") or "?")
+        if k == "default":
+            k = "当前账号" if zh else "current"
+        trig = _trigger_label(a.get("trigger"), zh)
+        el = ""
+        if a.get("started_at"):
+            el = " " + _degrade_elapsed_short(time.time() - float(a["started_at"]))
+        parts.append(f"{k}·{trig}{el}")
+    if parts:
+        txt += (" · 运行中: " if zh else " · running: ") + ", ".join(parts)
+    return txt
+
+
 class _DegradeGate:
     """Per-account lock plus a global concurrency permit."""
 
-    def __init__(self, files, key):
+    def __init__(self, files, key, permit_index=None):
         self.files = list(files)
         self.key = key
+        self.permit_index = permit_index
+        self._closed = False
 
     def fds(self):
         if os.name != "posix":
@@ -7813,6 +8017,11 @@ class _DegradeGate:
         return tuple(out)
 
     def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        if self.permit_index is not None:
+            _degrade_clear_active(self.permit_index)
         for f in reversed(self.files):
             try:
                 f.close()
@@ -7860,6 +8069,7 @@ def _degrade_gate_acquire(cfg, trigger, key=None):
                       f"（该账号最小间隔 {interval}s），已跳过本次请求")
     maxc = _degrade_max_concurrent(cfg)
     permit_fh = None
+    permit_i = None
     for i in range(maxc):
         try:
             fh = open(STATE_DIR / f"degrade-check-permit-{i}.lock", "a+")
@@ -7867,6 +8077,7 @@ def _degrade_gate_acquire(cfg, trigger, key=None):
             continue
         if acquire_singleton_lock(fh):
             permit_fh = fh
+            permit_i = i
             break
         fh.close()
     if permit_fh is None:
@@ -7879,7 +8090,13 @@ def _degrade_gate_acquire(cfg, trigger, key=None):
         os.replace(tmp, last_file)
     except Exception as e:
         log(f"WARN degrade-check gate timestamp: {type(e).__name__}: {e}")
-    return _DegradeGate([slot_fh, permit_fh], k), None
+    gate = _DegradeGate([slot_fh, permit_fh], k, permit_index=permit_i)
+    try:
+        _degrade_write_active(permit_i, k, trigger, now)
+        _degrade_update_peak(maxc, k, trigger)
+    except Exception:
+        pass
+    return gate, None
 
 
 def _degrade_gate_release(gate):
@@ -9529,6 +9746,9 @@ def _cmd_check_all_slots(args, cfg, script):
         todo.append((sid, email))
     maxc = _degrade_max_concurrent(cfg)
     env = _degrade_child_env(locked=False)
+    _conc0 = _degrade_concurrency_status(cfg)
+    _run_now = {"n": 0, "max": 0}
+    _run_lock = threading.Lock()
 
     def run_one(sid, email):
         argv = ([sys.executable, str(script), "--slot", sid] + base_args
@@ -9568,14 +9788,25 @@ def _cmd_check_all_slots(args, cfg, script):
         return {"sid": sid, "email": email, "status": "err",
                 "detail": lines[-1] if lines else f"rc={r.returncode}"}
 
+    def tracked_run_one(pair):
+        with _run_lock:
+            _run_now["n"] += 1
+            _run_now["max"] = max(_run_now["max"], _run_now["n"])
+        try:
+            return run_one(*pair)
+        finally:
+            with _run_lock:
+                _run_now["n"] -= 1
+
     if todo:
         from concurrent.futures import ThreadPoolExecutor
         workers = max(1, min(maxc, len(todo)))
         with ThreadPoolExecutor(max_workers=workers) as ex:
-            for row in ex.map(lambda p: run_one(*p), todo):
+            for row in ex.map(tracked_run_one, todo):
                 rows.append(row)
     rows.sort(key=lambda r: r["sid"])
-    print(f"并发降智检测（并发上限 {maxc}，待检测 {len(todo)}/{len(slots)}）")
+    print(f"并发降智检测（并发上限 {maxc}，待检测 {len(todo)}/{len(slots)}，"
+          f"当前运行 {_conc0['current']}/{maxc}，历史最高并发 {_conc0['peak']}）")
     any_ok = False
     any_degraded = False
     for row in rows:
@@ -9594,6 +9825,12 @@ def _cmd_check_all_slots(args, cfg, script):
             print(f"{sid} {who}  跳过：{row['detail']}")
         else:
             print(f"{sid} {who}  失败：{row['detail']}")
+    if todo:
+        _conc1 = _degrade_concurrency_status(cfg)
+        _pat = float(_conc1.get("peak_at") or 0)
+        _pwhen = time.strftime("%m-%d %H:%M", time.localtime(_pat)) if _pat else ""
+        print(f"并发检测汇总：本次实际最高并发 {_run_now['max']}（并发上限 {maxc}），"
+              f"历史最高并发 {_conc1['peak']}" + (f"（{_pwhen}）" if _pwhen else ""))
     if any_degraded:
         return 1
     return 0 if any_ok else 2
@@ -9602,12 +9839,45 @@ def _cmd_check_all_slots(args, cfg, script):
 def cmd_check(args):
     """Manual degrade check: delegate to the standalone detector script.
     A degraded verdict also annotates and auto-disables the checked account."""
+    cfg = load_config()
+    if "--concurrency" in args:
+        st = _degrade_concurrency_status(cfg)
+        zh = _ui_lang_code(cfg) != "en"
+        if "--json" in args:
+            print(json.dumps(st, ensure_ascii=False, indent=1))
+            return 0
+        print(("降智检测并发: " if zh else "Degrade check concurrency: ")
+              + _degrade_concurrency_text(st, cfg, zh=zh))
+        act = st.get("active") or []
+        if act:
+            for a in act:
+                k = str(a.get("key") or "?")
+                if k == "default":
+                    k = "当前账号" if zh else "current"
+                trig = _trigger_label(a.get("trigger"), zh)
+                el = ""
+                if a.get("started_at"):
+                    el = _degrade_elapsed_short(time.time() - float(a["started_at"]))
+                print(("  运行中: " if zh else "  running: ")
+                      + f"{k}  {('触发=' if zh else 'trigger=')}{trig}"
+                      + (f"  {('已运行 ' if zh else 'elapsed ')}{el}" if el else "")
+                      + (f"  pid={a['pid']}" if a.get("pid") else ""))
+        else:
+            print("  当前没有运行中的检测" if zh else "  no running checks")
+        pk = st.get("peak") or 0
+        pat = float(st.get("peak_at") or 0)
+        if pk:
+            when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(pat)) if pat else ""
+            pkeys = ", ".join(st.get("peak_keys") or [])
+            print((f"  历史最高: {pk} 并发" if zh else f"  historical peak: {pk} concurrent")
+                  + (f"  {('时间=' if zh else 'at=')}{when}" if when else "")
+                  + (f"  {('账号=' if zh else 'accounts=')}{pkeys}" if pkeys else ""))
+        return 0
     script = _degrade_script_path()
     if script is None:
         print("未找到降智检测脚本 codex-auto-switch-degrade（请运行 install.sh 或设置 "
               "CODEX_AUTO_SWITCH_DEGRADE）", file=sys.stderr)
         return 2
-    cfg = load_config()
     if any(a == "--all-slots" for a in args):
         return _cmd_check_all_slots(args, cfg, script)
     checked_pid = current_provider_id()
@@ -11271,6 +11541,12 @@ def run_tui():
                 rows.append({"kind": "action", "key": "degrade_result", "label": s("row_degrade_result", cfg),
                              "value": chk_sum["text"] if chk_sum else "",
                              "value_attr": chk_sum["attr"] if chk_sum else theme.muted})
+                _conc = _degrade_concurrency_status(cfg)
+                rows.append({"kind": "info", "key": "degrade_concurrency",
+                             "label": s("row_degrade_concurrency", cfg),
+                             "value": _degrade_concurrency_text(
+                                 _conc, cfg, compact=True,
+                                 zh=ui_lang(cfg) != "en")})
                 _ops_val_txt = ""
                 if relogin_worker["thread"] is not None:
                     _ops_val_txt = s("relogin_running", cfg)
@@ -11470,6 +11746,11 @@ def run_tui():
 
             rpad = 2 if total_h > view_h else 0
             _chk_marks = latest_check_marks() if t_key == "accounts" else None
+            _deg_conc_keys = set()
+            if t_key == "accounts":
+                _conc_draw = _degrade_concurrency_status(cfg)
+                _deg_conc_keys = {str(a.get("key") or "")
+                                  for a in (_conc_draw.get("active") or [])}
             acct_meta = ""
             if t_key == "accounts" and results:
                 avail_cnt = sum(1 for qq in results if qq.get("ok") and usable(qq, cfg))
@@ -11544,6 +11825,12 @@ def run_tui():
                         if _cwhen:
                             _cbadge += f" · {_cwhen}"
                         meta3.append(("  " + _cbadge, _cattr))
+                    _checking_now = (
+                        q["id"] in _deg_conc_keys
+                        or ("default" in _deg_conc_keys and q.get("current")
+                            and not _is_slot_backend(cfg)))
+                    if _checking_now and not q.get("_pending"):
+                        meta3.append(("  ⏳ " + s("degrade_conc_running", cfg), theme.warn))
                     left3.append(("  ", theme.text))
                     left3.extend(meta3)
 

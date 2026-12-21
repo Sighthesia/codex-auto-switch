@@ -53,7 +53,10 @@
   默认 900s，同一账号进行中或过近时跳过，其他账号不受影响；手动 CLI/TUI/批量检测不受
   间隔限制，仍占用同账号单飞锁与并发许可并刷新时间戳），不同槽位可同时检测，
   全局并发上限 `degrade_check_max_concurrent`（默认 2），进行中或超限时直接跳过且不发
-  任何请求。`check --all-slots` 会并发检测所有启用且持有令牌的槽位并汇总输出。每次成功切号后按配置方案（`auto` 为最新 astra/sol 旗舰，`manual`
+  任何请求。`check --all-slots` 会并发检测所有启用且持有令牌的槽位并汇总输出。
+  TUI 操作区「并发状态」、`status`、`check --concurrency [--json]` 与批量输出
+  会显示当前运行数/上限、运行中账号与触发方式，以及持久化的历史最高并发
+  （含时间与当时账号）；正在检测的账号卡会显示「⏳ 检测中」。每次成功切号后按配置方案（`auto` 为最新 astra/sol 旗舰，`manual`
   为勾选的一个或多个模型）与 luna 对照组做检测（默认 full 四层全量），只通知 +
   存证（`~/.local/state/codex-auto-switch/checks/`）；判降智时看门狗会把该账号
   记为已标记并切走（见上）。探针令牌只读：
@@ -196,6 +199,7 @@ codex-auto-switch-degrade full gpt-6.2-sol gpt-6.3-astra  # 显式指定模型�
 codex-auto-switch check audio [模型...]       # 只测音频输入层（astra ≥ 6.3，主判据）
 codex-auto-switch check full --slot slot-01   # 直接检测指定槽位（不切换当前账号）
 codex-auto-switch check --all-slots           # 并发检测全部启用且有令牌的槽位
+codex-auto-switch check --concurrency         # 查看当前降智并发状态与历史最高并发（--json 可机读）
 codex-auto-switch check audio+latency --all-slots  # 批量检测并指定层组合
 codex-auto-switch check audio+latency         # 自定义层组合（音频层始终最先执行）
 codex-auto-switch check --layers audio,capability  # 等价写法，逗号分隔

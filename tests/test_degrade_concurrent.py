@@ -162,6 +162,9 @@ assert "slot-05" in out and "缺少登录令牌" in out, out
 assert "判降智" in out and "slot-02" in out, out
 # degraded slot does not abort others: summary includes all results
 assert "slot-01" in out and "正常" in out and "slot-03" in out, out
+# batch output reports configured limit, live/peak concurrency and this run's max
+assert "并发上限 2" in out and "历史最高并发" in out, out
+assert "本次实际最高并发 2" in out, out
 
 # --all-slots rejected in non-slot backend
 with contextlib.redirect_stderr(io.StringIO()):

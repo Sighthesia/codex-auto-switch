@@ -77,7 +77,11 @@ supporting feature so you can see why a switch happened (and to whom).
   permit pool). Probe starts are paced globally across processes by
   `degrade_check_request_interval_sec` (default 2 s); a skipped check sends
   no requests. `check --all-slots` checks every enabled slot with a stored
-  token concurrently and prints one summary. After each
+  token concurrently and prints one summary. TUI Actions (`Concurrency`),
+  `status`, `check --concurrency [--json]` and batch output show the
+  current running count/limit, running accounts with trigger, and the
+  persisted historical peak (with time and accounts); accounts being
+  checked show `⏳ checking` on their TUI card. After each
   successful switch the configured plan (`auto` = newest astra/sol flagship,
   `manual` = ticked models) is auto-checked against the luna control (full
   five-layer check by default) in the background — notify + evidence under
@@ -258,6 +262,7 @@ codex-auto-switch-degrade full gpt-6.2-sol gpt-6.3-astra  # explicit models inst
 codex-auto-switch check audio [model...]      # audio-input layer only (Astra >= 6.3, primary)
 codex-auto-switch check full --slot slot-01   # check one other slot directly (no account switch)
 codex-auto-switch check --all-slots           # check all enabled token-ready slots concurrently
+codex-auto-switch check --concurrency         # current degrade concurrency + historical peak (--json too)
 codex-auto-switch check audio+latency --all-slots  # batch with explicit layers
 codex-auto-switch check audio+latency         # custom layer combo (audio always runs first)
 codex-auto-switch check --layers audio,capability  # same, explicit comma list

@@ -105,9 +105,12 @@ LAYER_LABELS = {
 _AUDIO_DATA_URL = None
 DEGRADE_LOCK_FILE = STATE_DIR / "degrade-check.lock"
 DEGRADE_LAST_FILE = STATE_DIR / "degrade-check-last.json"
+DEGRADE_PEAK_FILE = STATE_DIR / "degrade-check-peak.json"
+DEGRADE_PEAK_LOCK_FILE = STATE_DIR / ".degrade-check-peak.lock"
 DEGRADE_ENV_LOCKED = "CODEX_AUTO_SWITCH_DEGRADE_LOCKED"
 _PROBE_PACE_FILE = STATE_DIR / "probe-pace.json"
 _PROBE_PACE_LOCK_FILE = STATE_DIR / ".probe-pace.lock"
+_DEGRADE_PERMIT_RE = re.compile(r"^degrade-check-permit-(\d+)\.lock$")
 
 
 def _canonical_layers(value):
@@ -299,12 +302,154 @@ def _max_concurrent_checks(cfg):
     return max(1, min(8, v))
 
 
+def _degrade_active_path(idx):
+    return STATE_DIR / f"degrade-check-active-{idx}.json"
+
+
+def _degrade_permit_files():
+    """[(permit_index, path)] for all existing permit lock files."""
+    try:
+        files = list(STATE_DIR.glob("degrade-check-permit-*.lock"))
+    except OSError:
+        return []
+    out = []
+    for p in files:
+        m = _DEGRADE_PERMIT_RE.match(p.name)
+        if m:
+            out.append((int(m.group(1)), p))
+    out.sort(key=lambda x: x[0])
+    return out
+
+
+def _degrade_file_is_locked(path):
+    """Probe a lock file held via flock/msvcrt without disturbing its owner."""
+    try:
+        fh = open(path, "a+")
+    except OSError:
+        return False
+    try:
+        return not _acquire_file_lock(fh)
+    finally:
+        try:
+            fh.close()
+        except OSError:
+            pass
+
+
+def _degrade_write_active(idx, key, trigger, started_at):
+    p = _degrade_active_path(idx)
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_name(f"{p.name}.tmp.{os.getpid()}.{time.time_ns()}")
+        tmp.write_text(json.dumps({
+            "pid": os.getpid(), "key": str(key or ""),
+            "trigger": str(trigger or ""), "started_at": float(started_at or time.time()),
+            "permit": int(idx),
+        }, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, p)
+    except Exception:
+        pass
+
+
+def _degrade_clear_active(idx):
+    try:
+        _degrade_active_path(idx).unlink()
+    except OSError:
+        pass
+
+
+def _degrade_update_peak(maxc, key, trigger):
+    """Persist the observed active concurrency (this check included)."""
+    active_keys = []
+    active_count = 0
+    for i, p in _degrade_permit_files():
+        if not _degrade_file_is_locked(p):
+            continue
+        active_count += 1
+        try:
+            meta = json.loads(_degrade_active_path(i).read_text(encoding="utf-8"))
+        except Exception:
+            meta = {}
+        k = str(meta.get("key") or "")
+        if k and k not in active_keys:
+            active_keys.append(k)
+    if key and str(key) not in active_keys:
+        active_keys.append(str(key))
+    lf = None
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        lf = open(DEGRADE_PEAK_LOCK_FILE, "a+")
+        deadline = time.time() + 2.0
+        while not _acquire_file_lock(lf):
+            if time.time() >= deadline:
+                break
+            time.sleep(0.02)
+        old_peak = 0
+        try:
+            old = json.loads(DEGRADE_PEAK_FILE.read_text(encoding="utf-8"))
+            old_peak = int(old.get("peak") or 0)
+        except Exception:
+            old_peak = 0
+        if active_count > old_peak:
+            data = {
+                "peak": active_count, "at": time.time(), "limit": int(maxc),
+                "keys": active_keys, "trigger": str(trigger or ""),
+            }
+            tmp = DEGRADE_PEAK_FILE.with_name(
+                f"{DEGRADE_PEAK_FILE.name}.tmp.{os.getpid()}.{time.time_ns()}")
+            tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, DEGRADE_PEAK_FILE)
+    except Exception:
+        pass
+    finally:
+        if lf is not None:
+            try:
+                lf.close()
+            except OSError:
+                pass
+
+
+def _degrade_concurrency_status(cfg):
+    """Current running checks + configured limit + historical peak."""
+    maxc = _max_concurrent_checks(cfg)
+    active = []
+    for i, p in _degrade_permit_files():
+        if not _degrade_file_is_locked(p):
+            continue
+        try:
+            meta = json.loads(_degrade_active_path(i).read_text(encoding="utf-8"))
+        except Exception:
+            meta = {}
+        active.append({
+            "permit": i,
+            "key": str(meta.get("key") or ""),
+            "trigger": str(meta.get("trigger") or ""),
+            "started_at": float(meta.get("started_at") or 0),
+            "pid": int(meta.get("pid") or 0),
+        })
+    active.sort(key=lambda a: a["permit"])
+    peak, peak_at, peak_keys, peak_limit = 0, 0.0, [], maxc
+    try:
+        d = json.loads(DEGRADE_PEAK_FILE.read_text(encoding="utf-8"))
+        peak = int(d.get("peak") or 0)
+        peak_at = float(d.get("at") or 0)
+        peak_keys = [str(x) for x in (d.get("keys") or [])]
+        peak_limit = int(d.get("limit") or maxc)
+    except Exception:
+        pass
+    return {"limit": maxc, "current": len(active), "active": active,
+            "peak": peak, "peak_at": peak_at, "peak_keys": peak_keys,
+            "peak_limit": peak_limit}
+
+
 class _CheckGate:
     """Holds the per-account lock plus a global concurrency permit."""
 
-    def __init__(self, files, key):
+    def __init__(self, files, key, permit_index=None):
         self.files = list(files)
         self.key = key
+        self.permit_index = permit_index
+        self._closed = False
 
     def fds(self):
         if os.name != "posix":
@@ -318,6 +463,11 @@ class _CheckGate:
         return tuple(out)
 
     def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        if self.permit_index is not None:
+            _degrade_clear_active(self.permit_index)
         for f in reversed(self.files):
             try:
                 f.close()
@@ -391,6 +541,7 @@ def _check_gate_acquire(cfg, trigger, key=None):
                       f"（该账号最小间隔 {min_interval}s），已跳过本次请求")
     maxc = _max_concurrent_checks(cfg)
     permit_fh = None
+    permit_i = None
     for i in range(maxc):
         try:
             fh = open(STATE_DIR / f"degrade-check-permit-{i}.lock", "a+")
@@ -398,13 +549,20 @@ def _check_gate_acquire(cfg, trigger, key=None):
             continue
         if _acquire_file_lock(fh):
             permit_fh = fh
+            permit_i = i
             break
         fh.close()
     if permit_fh is None:
         slot_fh.close()
         return None, f"同时进行的降智检测已达上限（{maxc}），已跳过本次请求"
     _write_check_started(trigger, last_file)
-    return _CheckGate([slot_fh, permit_fh], k), None
+    gate = _CheckGate([slot_fh, permit_fh], k, permit_index=permit_i)
+    try:
+        _degrade_write_active(permit_i, k, trigger, now)
+        _degrade_update_peak(maxc, k, trigger)
+    except Exception:
+        pass
+    return gate, None
 
 
 def _check_gate_release(gate):
