@@ -3872,7 +3872,16 @@ def main(argv=None):
         if not targets:
             raise ReloginError("额度快照中没有发现 token 失效账号")
     else:
-        aid, meta, _ = find_account(args.oauth_store, args.account)
+        try:
+            aid, meta, _ = find_account(args.oauth_store, args.account)
+        except ReloginError:
+            # Slot-isolated accounts live in their own auth.json, not in the
+            # CC Switch OAuth store. Resolve the selector to a slot and run
+            # the slot re-login flow (mirrors shelve_account_flow's fallback).
+            hit = _slot_for_selector(args.account)
+            if hit:
+                return 0 if slot_relogin_one(args, hit[0]) else 1
+            raise
         meta = dict(meta)
         meta["id"] = aid
         targets = [meta]

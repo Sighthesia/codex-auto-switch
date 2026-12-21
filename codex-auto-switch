@@ -11452,6 +11452,11 @@ def _run_streaming(holder, argv, input_text=None, timeout=1800, env=None, pass_f
 
 def _relogin_worker(holder, script, target_email=None, extra_args=None, slot_id=None):
     try:
+        # Defensive backstop: any caller that passes only an email while in
+        # slot backend must still route through --slot. The helper's --account
+        # lookup cannot see slot accounts and would fail with "找不到账号".
+        if not slot_id and target_email and _is_slot_backend():
+            slot_id = _slot_find_by_email(target_email)
         if slot_id:
             argv = [sys.executable, str(script), "--slot", str(slot_id), "--auto"]
         else:
@@ -13026,6 +13031,13 @@ def run_tui():
                 message = (s("relogin_running_one", cfg_now).format(email=_running_email)
                            if _running_email else s("relogin_running", cfg_now))
                 return False
+            # In slot backend the helper's --account path only searches the
+            # CC Switch OAuth store, which does not contain slot accounts and
+            # fails with "找不到账号". The account-ops action supplies only an
+            # email, so resolve it to the owning slot and pass --slot instead
+            # (same target the g/z shortcuts use via q["id"]).
+            if _is_slot_backend(cfg_now) and target_email and not target_pid:
+                target_pid = _slot_find_by_email(target_email)
             relogin_worker["result"] = None
             relogin_worker["email"] = (target_email or "").strip()
             relogin_worker["pid"] = target_pid or ""
