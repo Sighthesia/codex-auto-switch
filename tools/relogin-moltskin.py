@@ -1070,6 +1070,22 @@ CODE_INPUT_SEL = ("input[autocomplete='one-time-code'], input[name='code'], "
                   "input[maxlength='6'], input[placeholder='Code'], input[placeholder='验证码']")
 
 
+def _fatal_auth_error(text):
+    """Return a short reason when an OpenAI auth page reports a permanent
+    account-level failure (e.g. the /mfa-challenge page saying the account
+    was deleted/deactivated). Such pages have no input to fill, so the login
+    state machines would otherwise spin until their deadline and report a
+    misleading "manual verification" timeout.
+    """
+    low = str(text or "").lower()
+    if ("you do not have an account" in low
+            and ("deleted" in low or "deactivated" in low)):
+        return "账号已被删除或停用"
+    if "account has been deleted" in low or "account has been deactivated" in low:
+        return "账号已被删除或停用"
+    return ""
+
+
 def drive_browser_login(mk, pid, url, email, expected_ws, plan_type, timeout=90,
                         manual_timeout=600, totp_secret=""):
     tid = mk.new_page(pid, url)
@@ -1089,6 +1105,10 @@ def drive_browser_login(mk, pid, url, email, expected_ws, plan_type, timeout=90,
     while time.time() < deadline:
         u, text = _page_state(mk, pid, tid)
         low = text.lower()
+        _fatal = _fatal_auth_error(text)
+        if _fatal:
+            raise ReloginError(f"授权页登录失败（{email}）：{_fatal}；"
+                               "该账号无法自动重登录，请从账号池移除或换号")
         if u.startswith("chrome-error://"):
             _chrome_errs += 1
             if _chrome_errs > 3:
@@ -1966,6 +1986,10 @@ def login_chatgpt_web(mk, pid, email, password, totp_secret, manual_timeout=600,
     while time.time() < deadline:
         url, text, st = _wait_js_state(mk, pid, tid, timeout=15, exc_out=_exc)
         low = text.lower()
+        _fatal = _fatal_auth_error(text)
+        if _fatal:
+            raise ReloginError(f"ChatGPT 登录失败（{email}）：{_fatal}；"
+                               "该账号无法自动重登录，请从账号池移除或换号")
         if not url:
             _err = _exc.get("error") or ""
             if any(x in _err for x in ("409", "422", "404", "NOT_RUNNING")):
@@ -2005,15 +2029,24 @@ def login_chatgpt_web(mk, pid, email, password, totp_secret, manual_timeout=600,
         if "unsupported_country_region_territory" in low or ("not supported" in low and "region" in low):
             raise ReloginError("OpenAI 返回地区不支持（unsupported_country_region_territory）；请检查 Moltskin/Clash 代理。")
         path = str(st.get("path") or "")
+        # A stale chatgpt.com tab still shows the account menu / "New chat"
+        # while the body says the session expired. Those markers must not be
+        # treated as a valid web login: the OAuth page would then bounce to
+        # the login form and wait for a manual login.
+        _expired = any(x in low for x in (
+            "your session has expired", "we couldn", "please log in again to continue"))
         # Positive logged-in marker + stable double-check: the login SPA
         # briefly renders no inputs while navigating email -> password, which
         # previously looked like "already logged in" and abandoned login.
-        if (st.get("logged_in") and not st.get("email") and not st.get("password")
-                and not st.get("code_input") and time.time() - last_action > 1.0):
+        if (st.get("logged_in") and not _expired and not st.get("email")
+                and not st.get("password") and not st.get("code_input")
+                and time.time() - last_action > 1.0):
             time.sleep(1.0)
             _url2, _text2, st2 = _wait_js_state(mk, pid, tid, timeout=10, exc_out=_exc)
-            if (st2.get("logged_in") and not st2.get("email")
-                    and not st2.get("password") and not st2.get("code_input")):
+            if (st2.get("logged_in") and not any(x in _text2.lower() for x in (
+                    "your session has expired", "we couldn", "please log in again to continue"))
+                    and not st2.get("email") and not st2.get("password")
+                    and not st2.get("code_input")):
                 log(f"  ChatGPT 已登录: {email}")
                 return tid
             continue

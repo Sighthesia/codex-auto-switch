@@ -436,4 +436,63 @@ tid15 = mod.ensure_chatgpt_web_login(mk15, "pf1", "user@example.com", manual_tim
 assert tid15 == "t1"
 assert [v for k, v in mk15.filled.items() if "type=email" in k] == ["user@example.com"]
 
+# ---- 16. deleted/deactivated account: fail fast, not spin on MFA --------
+FATAL_TEXT = ("Authentication Error\nYou do not have an account because it has "
+              "been deleted or deactivated. If you believe this was an error, "
+              "please contact us through our help center at help.openai.com.")
+assert mod._fatal_auth_error(FATAL_TEXT) == "账号已被删除或停用"
+assert mod._fatal_auth_error("Enter the code from your authenticator app") == ""
+FATAL_STAGES = [
+    {"url": "https://auth.openai.com/log-in", "path": "/log-in",
+     "title": "Log in", "text": "Log in to ChatGPT", "login_btn": False,
+     "email": True, "password": False, "code_input": False,
+     "code_val": "", "tel_val": "", "logged_in": False},
+    {"url": "https://auth.openai.com/log-in/password", "path": "/log-in/password",
+     "title": "Log in", "text": "Enter your password", "login_btn": False,
+     "email": False, "password": True, "code_input": False,
+     "code_val": "", "tel_val": "", "logged_in": False},
+    {"url": "https://auth.openai.com/mfa-challenge/abc", "path": "/mfa-challenge/abc",
+     "title": "Authentication Error", "text": FATAL_TEXT, "login_btn": False,
+     "email": False, "password": False, "code_input": False,
+     "code_val": "", "tel_val": "", "logged_in": False},
+]
+mk_fatal = FakeMK(password="stored-pw", totp_code="654321", stages=FATAL_STAGES)
+try:
+    mod.login_chatgpt_web(mk_fatal, "pf1", "gone@example.com", "stored-pw",
+                          "JBSWY3DPEHPK3PXP", manual_timeout=5)
+    raise AssertionError("fatal account error must raise ReloginError")
+except mod.ReloginError as e:
+    assert "删除或停用" in str(e) and "gone@example.com" in str(e), str(e)
+
+# Same fatal page on the OAuth authorize tab must fail fast too.
+class FatalOAuthMK(FakeMK):
+    def js(self, pid, tid, expr):
+        if "title:document.title" in expr and "code_val" not in expr:
+            return json.dumps({"url": "https://auth.openai.com/mfa-challenge/abc",
+                               "title": "Authentication Error", "text": FATAL_TEXT})
+        return super().js(pid, tid, expr)
+
+try:
+    mod.drive_browser_login(FatalOAuthMK(), "pf1",
+                            "https://auth.openai.com/oauth/authorize",
+                            "gone@example.com", "", "")
+    raise AssertionError("fatal account error on OAuth page must raise ReloginError")
+except mod.ReloginError as e:
+    assert "删除或停用" in str(e), str(e)
+
+# ---- 17. expired chatgpt.com tab must not count as "already logged in" ---
+STALE_STAGE = {"url": "https://chatgpt.com/", "path": "/", "title": "ChatGPT",
+               "text": "QV Plus New chat We couldn’t load your account\n"
+                       "Your session has expired\nPlease log in again to continue\nLog in",
+               "login_btn": True, "email": False, "password": False,
+               "code_input": False, "code_val": "", "tel_val": "",
+               "logged_in": True}
+mk_stale = FakeMK(password="stored-pw", totp_code="654321",
+                  stages=[STALE_STAGE] + list(FakeMK.STAGES))
+tid_stale = mod.ensure_chatgpt_web_login(mk_stale, "pf1", "user@example.com",
+                                         manual_timeout=60)
+assert tid_stale == "t1", tid_stale
+assert [v for k, v in mk_stale.filled.items() if "type=email" in k] == ["user@example.com"], mk_stale.filled
+assert [v for k, v in mk_stale.filled.items() if "type=password" in k] == ["stored-pw"], mk_stale.filled
+
 print("ALL RELOGIN WEB LOGIN TESTS PASSED")
