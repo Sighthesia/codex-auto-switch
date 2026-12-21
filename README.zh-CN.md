@@ -315,7 +315,8 @@ Codex 给每个新会话打上创建者账号标签，原生续聊列表只显�
 | `min_weekly_remaining` | `null`（关） | 候选账号的 7 天剩余额度须 ≥ 此百分比（0–100）；`null` = 无下限。 |
 | `max_switches_per_hour` | `0` | 防抖守卫（`0` = 不开启，默认）。 |
 | `poll_sec` / `wait_poll_sec` / `trigger_cooldown_sec` / `quota_periodic_sec` | 15 / 120 / 600 / 300 | 检测循环、无账号复查、每 pane 触发冷却、周期额度警告。 |
-| `tui_live_refresh_sec` | `15` | TUI 后台实时刷新当前活跃/本地登录账号额度的间隔（秒；设置区「当前账号实时刷新」可改，`0` 关闭），本地用号后的额度变化自动显示，无需按 `r`/`R`。查询失败保留上次正常值、不闪错；切号与手动刷新仍会更新全部账号。 |
+| `tui_live_refresh_sec` | `15` | TUI 后台实时刷新当前活跃/本地登录账号额度的间隔（秒；设置区「当前账号实时刷新」可改，`0` 关闭），用号后的额度变化自动显示，无需按 `r`/`R`。刷新失败保留上次正常值、不闪错；切号与手动刷新仍会更新全部账号。 |
+| `tui_live_refresh_source` | `local` | 实时刷新来源（设置区「实时刷新来源」可切换）：`local` 读取本地 Codex 会话 rollout 里记录的 `rate_limits`（`event_msg/token_count`），不发起网络请求，已过重置时间的窗口自动归零；`live` 实时请求额度接口。本地记录比当前行更旧时不会覆盖较新的结果。手动 `r`/`R`、首次打开且快照过期、切号后的完整加载仍实时查询。 |
 | `exit_when_idle` | 代码默认 `false`，已安装配置默认 `true` | 无 Codex 客户端时退出看门狗循环（与 timer 配合实现按需启动）。 |
 | `idle_grace_sec` | `300` | 最后一个 Codex 客户端消失后继续存活的宽限期。 |
 | `degrade_check_on_switch` | `true` | 每次成功切号后自动做一次降智检测（后台串行执行，不阻塞切号/续跑；检测进行中再次切号则跳过）。 |

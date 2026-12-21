@@ -326,11 +326,17 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   mirror CC Switch (plan/login date/provider count + remaining bars/percent/
   reset/relative update).
 - TUI live quota: every `tui_live_refresh_sec` (default 15 s, `0` disables)
-  the background silently refreshes ONLY the active account via
-  `query_one_live` + `merge_live_quota_row` (no spinner/message; auto-mode
-  query failure keeps the last good row). Other rows refresh on account
-  switch (`_sync_active_from_backend` restarts the timer + full forced load)
-  or manual `R`/`r`. The interval is a TUI Settings int row.
+  the background silently refreshes ONLY the active account and merges it
+  via `merge_live_quota_row` (no spinner/message; auto-mode failure keeps
+  the last good row). `tui_live_refresh_source` (default `local`, TUI
+  Settings enum) picks the reader: `local` calls `local_quota_for` which
+  parses the newest usable `rate_limits` block from the account's Codex
+  rollout JSONL (`sessions/YYYY/MM/DD/*.jsonl`, event_msg token_count,
+  tail-scanned, rolled-over windows zeroed; no network request); `live`
+  calls `query_one_live`. A local record older than the row's `queried_at`
+  never replaces that row (e.g. fresh live values after a switch). Other
+  rows refresh on account switch (`_sync_active_from_backend` restarts the
+  timer + full forced live load) or manual `R`/`r`.
 - Runtime state/logs: `~/.local/state/codex-auto-switch/`; user config:
   `~/.config/codex-auto-switch/config.json` (hot-reloaded each cycle).
 
