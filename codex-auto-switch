@@ -715,6 +715,8 @@ _STR = {
         "ev_badge_switch": "↻ 切号", "ev_badge_resume": "▶ 续跑",
         "ev_badge_event": "· 事件",
         "target_add_account": "新增账号",
+        "add_slot_label": "新增账号", "add_slot_hint": "Enter 输入 邮箱---密码---2FA密钥",
+        "keys_addslot": [("Enter", "新增"), ("Tab/1-3", "切页"), ("q", "退出")],
         "add_hint": "按 Enter 粘贴凭据",
         "add_prompt": "新增账号（邮箱---密码---2FA密钥）: ",
         "add_running": "正在新增账号…（如遇人工验证请在浏览器窗口完成）",
@@ -793,12 +795,12 @@ _STR = {
         "banner_waiting": "⏳ {n} 个会话等待额度恢复 · 最早 {when}",
         "banner_waiting_simple": "⏳ {n} 个会话等待额度恢复",
         "banner_resuming": "↻ {n} 个会话正在自动续跑",
-        "keys_account": [("Tab/1-3", "切页"), ("Enter", "切换"), ("Space", "启停"), ("i", "详情"), ("u", "取消标记"), ("p", "置顶"), ("←→", "优先级"),
+        "keys_account": [("Tab/1-3", "切页"), ("Enter", "切换"), ("a", "新增"), ("g", "重登录"), ("Space", "启停"), ("i", "详情"), ("u", "取消标记"), ("p", "置顶"), ("←→", "优先级"),
                          ("r/R", "刷新"), ("z", "静置"), ("x", "删除"), ("d/v", "检测"), ("S", "会话"), ("L", "事件"), ("q", "退出")],
-        "keys_account_expired": [("Tab/1-3", "切页"), ("g", "重登录"), ("z", "静置"), ("Enter", "切换"), ("Space", "启停"), ("i", "详情"), ("u", "取消标记"),
+        "keys_account_expired": [("Tab/1-3", "切页"), ("g", "重登录"), ("a", "新增"), ("z", "静置"), ("Enter", "切换"), ("Space", "启停"), ("i", "详情"), ("u", "取消标记"),
                                  ("p", "置顶"), ("←→", "优先级"), ("r/R", "刷新"), ("x", "删除"), ("d/v", "检测"),
                                  ("S", "会话"), ("L", "事件"), ("q", "退出")],
-        "keys_account_shelved": [("Tab/1-3", "切页"), ("z/g", "取消静置"), ("Enter", "切换"), ("Space", "启停"), ("i", "详情"), ("u", "取消标记"),
+        "keys_account_shelved": [("Tab/1-3", "切页"), ("z/g", "取消静置"), ("a", "新增"), ("Enter", "切换"), ("Space", "启停"), ("i", "详情"), ("u", "取消标记"),
                                  ("p", "置顶"), ("←→", "优先级"), ("r/R", "刷新"), ("x", "删除"), ("d/v", "检测"),
                                  ("S", "会话"), ("L", "事件"), ("q", "退出")],
         "keys_pending": [("Tab/1-3", "切页"), ("Enter", "继续"), ("x", "删占位"), ("q", "退出")],
@@ -904,6 +906,8 @@ _STR = {
         "ev_badge_switch": "↻ switch", "ev_badge_resume": "▶ resume",
         "ev_badge_event": "· event",
         "target_add_account": "Add account",
+        "add_slot_label": "Add account", "add_slot_hint": "Enter for email---password---2FA",
+        "keys_addslot": [("Enter", "add"), ("Tab/1-3", "tabs"), ("q", "quit")],
         "add_hint": "Enter credential",
         "add_prompt": "Add account (email---password---2FA): ",
         "add_running": "Adding account… (finish any verification in the browser)",
@@ -982,12 +986,12 @@ _STR = {
         "banner_waiting": "⏳ {n} session(s) waiting for quota · earliest {when}",
         "banner_waiting_simple": "⏳ {n} session(s) waiting for quota",
         "banner_resuming": "↻ {n} session(s) auto-resuming",
-        "keys_account": [("Tab/1-3", "tabs"), ("Enter", "switch"), ("Space", "toggle"), ("i", "detail"), ("u", "unflag"), ("p", "pin"), ("←→", "priority"),
+        "keys_account": [("Tab/1-3", "tabs"), ("Enter", "switch"), ("a", "add"), ("g", "re-login"), ("Space", "toggle"), ("i", "detail"), ("u", "unflag"), ("p", "pin"), ("←→", "priority"),
                          ("r/R", "refresh"), ("z", "shelve"), ("x", "delete"), ("d/v", "check"), ("S", "sessions"), ("L", "events"), ("q", "quit")],
-        "keys_account_expired": [("Tab/1-3", "tabs"), ("g", "re-login"), ("z", "shelve"), ("Enter", "switch"), ("Space", "toggle"), ("i", "detail"),
+        "keys_account_expired": [("Tab/1-3", "tabs"), ("g", "re-login"), ("a", "add"), ("z", "shelve"), ("Enter", "switch"), ("Space", "toggle"), ("i", "detail"),
                                  ("u", "unflag"), ("p", "pin"), ("←→", "priority"), ("r/R", "refresh"), ("x", "delete"),
                                  ("d/v", "check"), ("S", "sessions"), ("L", "events"), ("q", "quit")],
-        "keys_account_shelved": [("Tab/1-3", "tabs"), ("z/g", "unshelve"), ("Enter", "switch"), ("Space", "toggle"), ("i", "detail"),
+        "keys_account_shelved": [("Tab/1-3", "tabs"), ("z/g", "unshelve"), ("a", "add"), ("Enter", "switch"), ("Space", "toggle"), ("i", "detail"),
                                  ("u", "unflag"), ("p", "pin"), ("←→", "priority"), ("r/R", "refresh"), ("x", "delete"),
                                  ("d/v", "check"), ("S", "sessions"), ("L", "events"), ("q", "quit")],
         "keys_pending": [("Tab/1-3", "tabs"), ("Enter", "resume"), ("x", "remove"), ("q", "quit")],
@@ -12333,6 +12337,9 @@ def run_tui():
                         _pending_add_remove(_k)
                     except Exception:
                         pass
+                # Permanent "add account" affordance at the very bottom of the
+                # list: Enter opens the inline email---password---2FA prompt.
+                rows.append({"kind": "addslot"})
                 return rows
             if t_key == "actions":
                 chk_sum = _latest_check_summary(cfg)
@@ -12472,6 +12479,8 @@ def run_tui():
             if not focused_row:
                 return s("keys_info", cfg_now)
             kind = focused_row["kind"]
+            if kind == "addslot":
+                return s("keys_addslot", cfg_now)
             if kind == "account":
                 if focused_row["q"].get("_pending"):
                     return s("keys_pending", cfg_now)
@@ -12782,6 +12791,21 @@ def run_tui():
                     y += 3
                     continue
 
+                if row["kind"] == "addslot":
+                    if body_top <= y < body_limit:
+                        row_hitboxes.append((y, y + 1, si))
+                    _add_lbl = s("add_slot_label", cfg)
+                    _add_hint = s("add_slot_hint", cfg)
+                    _add_attr = theme.sel_pill if is_sel else theme.accent
+                    if is_sel:
+                        _fill = " " * max(0, w - rpad)
+                        for _ry in (y, y + 1):
+                            cv.safe(_ry, 0, _fill, theme.sel_row)
+                    cv.segs(y, 0, [rail, ("＋ " + _add_lbl, _add_attr)], right_pad=rpad)
+                    cv.segs(y + 1, 0, [rail, ("  " + _add_hint, theme.muted)], right_pad=rpad)
+                    y += 2
+                    continue
+
                 if body_top <= y < body_limit:
                     row_hitboxes.append((y, y, si))
                 label_col = pad_disp(row["label"], 16)
@@ -13053,6 +13077,41 @@ def run_tui():
             t.start()
             message = (s("relogin_running_one", cfg_now).format(email=relogin_worker["email"])
                        if relogin_worker["email"] else s("relogin_running", cfg_now))
+            return True
+
+        def start_add_account():
+            """Open the inline credential prompt and start the add worker."""
+            nonlocal message, active_tab
+            cfg_now = load_config()
+            script = _relogin_script_path()
+            if script is None:
+                message = s("relogin_missing", cfg_now)
+                return False
+            if add_worker["thread"] is not None:
+                message = s("add_running", cfg_now)
+                return False
+            hh, ww = stdscr.getmaxyx()
+            cred = edit_text_line(hh - 2, s("add_prompt", cfg_now), "", mask="credential")
+            if cred is None or not cred.strip():
+                message = s("add_cancelled", cfg_now)
+                return False
+            import threading as _th
+            _otel = _script_config_args(_script_schema(script), cfg_now)
+            _em = (re.split(r"-{3,}", cred.strip(), maxsplit=1)[0].strip()
+                   or account_email("", ""))
+            add_worker["result"] = None
+            add_worker["lines"] = []
+            add_worker["stage"] = ""
+            add_worker["started_at"] = time.time()
+            add_worker["email"] = _em
+            _pending_add_put(_em, cred.strip(), status="running", stage="")
+            t = _th.Thread(target=_add_account_worker,
+                           args=(add_worker, script, cred.strip(), _otel), daemon=True)
+            add_worker["thread"] = t
+            t.start()
+            active_tab = 0
+            tab_sel[0] = len(results)  # jump to the pending placeholder row
+            message = s("add_running", cfg_now)
             return True
 
         def start_shelve(target_email, target_pid):
@@ -14418,10 +14477,24 @@ def run_tui():
             if ch == ord("L"):
                 open_event_panel()
                 continue
+            if ch == ord("a") and active_tab == 0:
+                # Global add-account shortcut on the Accounts tab. Jump the
+                # selection to the bottom addslot row and run its Enter action.
+                _add_idx = next((i for i, r in enumerate(selectable)
+                                 if r.get("kind") == "addslot"), None)
+                if _add_idx is not None:
+                    tab_sel[active_tab] = _add_idx
+                    dirty = True
+                start_add_account()
+                continue
             if not selectable:
                 continue
             row = selectable[sel]
             cfg = load_config()
+            if row["kind"] == "addslot":
+                if ch in (32, curses.KEY_ENTER, 10, 13):
+                    start_add_account()
+                continue
             if row["kind"] == "account":
                 q = row["q"]
                 acfg = account_cfg_for(q, cfg)
@@ -14471,12 +14544,13 @@ def run_tui():
                     _sync_local_view()
                     message = s("disabled_done" if acfg.get("enabled", True) else "enabled_done", cfg).format(
                         email=account_email(q['id'], q.get('name','')))
-                elif ch in (ord("g"), ord("G")):  # g: re-login an expired account
+                elif ch in (ord("g"), ord("G")):  # g: re-login the selected account
+                    # Direct shortcut: re-login is safe to trigger on any account.
+                    # Previously g was gated on the login-expired classification,
+                    # so a revoked token showing as HTTP 401 / nodata could not be
+                    # re-logged in with the shortcut.
                     _gemail = q.get("email") or account_email(q["id"], q.get("name", ""))
-                    if not _account_login_expired(q):
-                        message = s("relogin_not_expired", cfg).format(email=_gemail)
-                    else:
-                        start_relogin(_gemail, q["id"])
+                    start_relogin(_gemail, q["id"])
                 elif ch == ord("z"):  # z: shelve (sign out everywhere) / unshelve (re-login)
                     _zemail = q.get("email") or account_email(q["id"], q.get("name", ""))
                     if acfg.get("shelved"):
@@ -14639,30 +14713,7 @@ def run_tui():
                     if script is None:
                         message = s("relogin_missing", cfg)
                     elif _otgt == "__add__":
-                        _otel = _script_config_args(_script_schema(script), cfg)
-                        if add_worker["thread"] is not None:
-                            message = s("add_running", cfg)
-                        else:
-                            hh, ww = stdscr.getmaxyx()
-                            cred = edit_text_line(hh - 2, s("add_prompt", cfg), "", mask="credential")
-                            if cred is None or not cred.strip():
-                                message = s("add_cancelled", cfg)
-                            else:
-                                import threading as _th
-                                add_worker["result"] = None
-                                add_worker["lines"] = []
-                                add_worker["stage"] = ""
-                                add_worker["email"] = (re.split(r"-{3,}", cred.strip(), maxsplit=1)[0].strip()
-                                                       or account_email("", ""))
-                                _pending_add_put(add_worker["email"], cred.strip(),
-                                                 status="running", stage="")
-                                t = _th.Thread(target=_add_account_worker,
-                                               args=(add_worker, script, cred.strip(), _otel), daemon=True)
-                                add_worker["thread"] = t
-                                t.start()
-                                active_tab = 0
-                                tab_sel[0] = len(results)  # jump to the pending placeholder row on Accounts tab
-                                message = s("add_running", cfg)
+                        start_add_account()
                     else:
                         start_relogin(_otgt)
             elif row["kind"] == "action" and row.get("key") == "degrade_check":

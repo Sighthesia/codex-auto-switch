@@ -1,4 +1,4 @@
-"""Tests for the account-list re-login shortcut on login-expired accounts."""
+"""Tests for the account-list re-login shortcut (g re-logins the selected account)."""
 import importlib.machinery
 import importlib.util
 import json
@@ -208,13 +208,16 @@ finally:
 
 assert rc == 0, rc
 joined = "\n".join("\n".join(s) for s in snapshots)
-assert len(relogin_calls) == 1, relogin_calls
-argv = relogin_calls[0]
-assert "--auto" in argv and "--account" in argv and "expired@example.com" in argv, argv
+# g is now a direct re-login shortcut: both presses re-login the selected
+# account (no login-expired gate), so the second press on the now-healthy
+# account also re-logins instead of showing "登录未失效".
+assert len(relogin_calls) == 2, relogin_calls
+for argv in relogin_calls:
+    assert "--auto" in argv and "--account" in argv and "expired@example.com" in argv, argv
 assert "g 重登录" in joined, joined[-2500:]
 assert "重登录完成" in joined, joined[-2500:]
-assert "登录未失效，无需重登录" in joined, joined[-2500:]
-assert quota_calls == ["acct-expired"], quota_calls
+assert "登录未失效，无需重登录" not in joined, joined[-2500:]
+assert quota_calls and all(c == "acct-expired" for c in quota_calls), quota_calls
 assert "登录失效" not in "\n".join(snapshots[-1]), "\n".join(snapshots[-1])
 saved = json.loads(cas.QUOTA_CACHE_FILE.read_text(encoding="utf-8"))
 row = next(q for q in saved["results"] if q["id"] == "acct-expired")
