@@ -98,9 +98,10 @@ usage limit, restart the Codex app-server daemon, and resume Herdr panes.
   and `_degrade_update_peak` persists the monotonic historical peak in
   `degrade-check-peak.json`; `_degrade_concurrency_status` probes the permit
   locks to report current/max (running accounts + trigger), peak + timestamp.
-  Shown in TUI Actions (`并发状态`) and as `⏳ 检测中` on checking account
-  cards, `status` text/JSON (`degrade_concurrency`), `check --concurrency
-  [--json]`, and batch headers/summaries. Every completed check
+  Shown in TUI Actions as a compact `并发 当前/历史峰值` pair (`0/2`) and as
+  `⏳ 检测中` on checking account cards, `status` text/JSON
+  (`degrade_concurrency`), `check --concurrency [--json]` (full detail), and
+  batch headers/summaries. Every completed check
   (healthy included) leaves a per-account latest check mark with timestamp
   derived from evidence (`latest_check_marks`, slot/email/suffix lookup),
   shown on TUI account cards, `pool` mark column, `status` (text/JSON) and

@@ -80,6 +80,10 @@ assert compact.startswith("当前 3/3 · 历史最高 3"), compact
 assert "运行: slot-01, slot-02, slot-03" in compact, compact
 en = cas._degrade_concurrency_text(st, cfg, zh=False, compact=True)
 assert "current 3/3" in en and "peak 3" in en and "running:" in en, en
+# TUI panel compact pair: current/historical peak (e.g. "0/2")
+assert cas._degrade_concurrency_pair(st) == "3/3", cas._degrade_concurrency_pair(st)
+st_pair = {"current": 0, "peak": 2}
+assert cas._degrade_concurrency_pair(st_pair) == "0/2", cas._degrade_concurrency_pair(st_pair)
 
 # ---- 4. release clears active entries but keeps historical peak ---------
 for gate in (g3, h2, g1):
@@ -146,7 +150,7 @@ dc = sj["degrade_concurrency"]
 assert dc["limit"] == 3 and dc["current"] == 0 and dc["peak"] == 3, dc
 
 # ---- 7. TUI strings / row wiring -----------------------------------------
-assert cas._STR["zh"]["row_degrade_concurrency"] == "并发状态"
+assert cas._STR["zh"]["row_degrade_concurrency"] == "并发"
 assert cas._STR["en"]["row_degrade_concurrency"] == "Concurrency"
 assert cas._STR["zh"]["degrade_conc_running"] == "检测中"
 

@@ -694,7 +694,7 @@ _STR = {
         "row_degrade_result": "检测结果",
         "degrade_result_hint": "Enter 或 v 查看最近一次详情",
         "degrade_result_none": "暂无检测结果",
-        "row_degrade_concurrency": "并发状态",
+        "row_degrade_concurrency": "并发",
         "degrade_conc_running": "检测中",
         "detail_title": "账号详情",
         "detail_title_short": "详情",
@@ -8795,6 +8795,11 @@ def _degrade_concurrency_text(st, cfg=None, zh=None, compact=False):
     return txt
 
 
+def _degrade_concurrency_pair(st):
+    """Compact TUI value: current/historical peak, e.g. '0/2'."""
+    return f"{int(st.get('current') or 0)}/{int(st.get('peak') or 0)}"
+
+
 class _DegradeGate:
     """Per-account lock plus a global concurrency permit."""
 
@@ -12346,9 +12351,7 @@ def run_tui():
                 _conc = _degrade_concurrency_status(cfg)
                 rows.append({"kind": "info", "key": "degrade_concurrency",
                              "label": s("row_degrade_concurrency", cfg),
-                             "value": _degrade_concurrency_text(
-                                 _conc, cfg, compact=True,
-                                 zh=ui_lang(cfg) != "en")})
+                             "value": _degrade_concurrency_pair(_conc)})
                 _ops_val_txt = ""
                 if relogin_worker["thread"] is not None:
                     _ops_val_txt = s("relogin_running", cfg)
