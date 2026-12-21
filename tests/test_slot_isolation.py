@@ -546,7 +546,7 @@ _orig = {k: getattr(cas, k) for k in ("slot_activate", "slot_daemon_running",
                                        "_resume_herdr_panes", "exec_resume_session",
                                        "notify_switch", "_schedule_degrade_check",
                                        "_invalidate_quota_snapshot", "_bump_account_event",
-                                       "slot_migrate_session")}
+                                       "slot_migrate_session", "codex_panes")}
 act_calls = []
 handoff_calls = []
 exec_calls = []
@@ -563,6 +563,8 @@ try:
     cas._invalidate_quota_snapshot = lambda *a, **k: None
     cas._bump_account_event = lambda *a, **k: None
     cas.slot_migrate_session = lambda *a, **k: (_ for _ in ()).throw(AssertionError("raw migration called in safe mode"))
+    cas.codex_panes = lambda: [{"pane": "pane-open", "session": "sess-open"},
+                               {"pane": "pane-idle", "session": None}]
     base_cfg = {"account_backend": "slot", "continue_prompt": "continue",
                 "auto_continue": True, "resume_backend": "auto",
                 "max_switches_per_hour": 0, "restart_daemon": True}
@@ -573,11 +575,39 @@ try:
     assert handoff_calls[-1] and "widget layout" in handoff_calls[-1]["sess-safe"]["summary"]
     ok_mig = cas.switch_and_resume(cand, ["pane-safe"], {}, {**base_cfg, "slot_migrate_sessions_on_switch": True},
                                    pane_sessions={"pane-safe": "sess-safe"})
-    assert ok_mig and act_calls[-1] == ["sess-safe"]
+    # Non-affected open pane sessions migrate too, or `codex resume` in the
+    # destination slot fails with "No saved session found".
+    assert ok_mig and act_calls[-1] == ["sess-safe", "sess-open"], act_calls[-1]
+    _st_collect = {"waiting": {"sessions": {"pane-w": "sess-wait"}},
+                   "exec_pending": {"sess-exec": {}}, "exec_running": {"sess-run": {}},
+                   "resume_watch": {"k": {"sid": "sess-watch"}}}
+    assert cas._slot_collect_open_sessions(_st_collect) == [
+        "sess-wait", "sess-exec", "sess-run", "sess-watch", "sess-open"]
     assert handoff_calls[-1] == {}
 finally:
     for k, v in _orig.items():
         setattr(cas, k, v)
+
+# ---- 8d. stranded-session source fallback: newest rollout wins ----
+cas.slot_init("slot-21", email="i@example.test")
+cas.slot_init("slot-22", email="j@example.test")
+def _fake_thread(slot_id, sid_str, mtime):
+    home = cas._slot_home(slot_id)
+    rp = home / "sessions" / "2026" / "12" / "21" / f"rollout-x-{sid_str}.jsonl"
+    rp.parent.mkdir(parents=True, exist_ok=True)
+    rp.write_text("{}\n", encoding="utf-8")
+    os.utime(rp, (mtime, mtime))
+    con = sqlite3.connect(str(home / "state_5.sqlite"))
+    con.execute("CREATE TABLE IF NOT EXISTS threads (id TEXT PRIMARY KEY, rollout_path TEXT)")
+    con.execute("INSERT OR REPLACE INTO threads VALUES (?, ?)", (sid_str, str(rp)))
+    con.commit(); con.close()
+_fake_thread("slot-21", "sess-stranded", 1_700_000_100)
+_fake_thread("slot-22", "sess-stranded", 1_700_000_200)  # dst copy ignored
+_fake_thread("slot-21", "sess-preferred", 1_700_000_100)
+_fake_thread("slot-22", "sess-preferred", 1_700_000_200)
+assert cas._slot_find_migration_source("sess-stranded", "slot-22", preferred="slot-01") == "slot-21"
+assert cas._slot_find_migration_source("sess-preferred", "slot-22", preferred="slot-21") == "slot-21"
+assert cas._slot_find_migration_source("sess-absent", "slot-22", preferred="slot-01") == "slot-01"
 
 # ---- one-click add: slot allocation reuses the email-bound slot, else next free ----
 assert cas._slot_allocate_for_email("A@Example.Test") == "slot-01"
