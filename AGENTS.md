@@ -273,6 +273,18 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   Auto-merge on switch is opt-in (default off); while off, TUI/status
   show the guidance tip (`tip_merge_off`).
 - Daemon handling: never unlink live app-server/updater sockets (protect symlink targets + /proc/net/unix paths), verify every restart with `daemon version` (a non-zero `daemon restart` is failure even if an older server still answers `version`; fall back to stop/start and, for an "unmanaged" server, terminate only the `app-server --managed-daemon` process owning the control socket before starting fresh), and keep the systemd unit `KillMode=process` so watcher lifecycle never kills the Codex daemon. If the current account appears in `flagged_accounts` (e.g. written by a manual CLI/TUI check), the watcher cycle switches away from it and preserves its annotated `disabled_reason`.
+- Degrade result panel (`v` / after manual check): record list with pinned
+  aligned header (时间/结论/账号/决定性依据/触发) and decisive basis per row
+  (`_decisive_check_summary`: degraded audio/capacity/persistent, suspect
+  latency, healthy all-passed); expanded detail comes from
+  `format_check_evidence_rich(ev, lang, width, masked)` — width-wrapped
+  display text (no clipping), collapsed pass reasons, aligned layer tables
+  with headers (audio error body shown wrapped), per-model fingerprint
+  details/sample tables, wrong-answer-only capability rows. Overlay keys:
+  `y` copy current record (`_clipboard_copy`, OSC52 fallback, follows mask),
+  `m` toggle masking (`_mask_check_text`: emails/suffix/Bearer/JWT/sk-/
+  token JSON/home paths), `o` open containing folder
+  (`_open_containing_folder`). Resize re-wraps entries.
 - TUI layout: body clipped above the tip/message/footer lines with automatic
   scrolling so the selected row stays visible; the 3-line account cards
   mirror CC Switch (plan/login date/provider count + remaining bars/percent/

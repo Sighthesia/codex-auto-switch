@@ -777,7 +777,8 @@ _STR = {
         "keys_action": [("Tab/1-3", "切页"), ("Enter", "执行"), ("r/R", "刷新"), ("d/v", "检测"), ("S", "会话"), ("L", "事件"), ("q", "退出")],
         "keys_action_target": [("Tab/1-3", "切页"), ("Enter", "执行"), ("←→", "选对象"), ("r/R", "刷新"), ("S", "会话"), ("L", "事件"), ("q", "退出")],
         "keys_info": [("Tab/1-3", "切页"), ("↑↓", "选择"), ("r/R", "刷新"), ("d/v", "检测"), ("S", "会话"), ("L", "事件"), ("q", "退出")],
-        "keys_overlay_result": [("↑↓/jk", "移动"), ("Enter/←→", "展开收起"), ("Tab", "下条"), ("e", "全部展收"), ("PgUp/PgDn", "翻页"), ("Esc", "返回")],
+        "keys_overlay_result": [("↑↓/jk", "移动"), ("Enter", "展收"), ("y", "复制"), ("m", "打码"), ("o", "文件夹"),
+                                ("Tab", "下条"), ("e", "全展"), ("PgUp/PgDn", "翻页"), ("Esc", "返回")],
         "keys_overlay_detail": [("↑↓/jk", "滚动"), ("PgUp/PgDn", "翻页"), ("Home/End", "首尾"), ("Esc/i", "返回")],
         "keys_overlay_sess": [("↑↓/jk", "选择"), ("Enter", "续聊"), ("/", "过滤"), ("Esc", "返回")],
     },
@@ -960,7 +961,8 @@ _STR = {
         "keys_action": [("Tab/1-3", "tabs"), ("Enter", "run"), ("r/R", "refresh"), ("d/v", "check"), ("S", "sessions"), ("L", "events"), ("q", "quit")],
         "keys_action_target": [("Tab/1-3", "tabs"), ("Enter", "run"), ("←→", "target"), ("r/R", "refresh"), ("S", "sessions"), ("L", "events"), ("q", "quit")],
         "keys_info": [("Tab/1-3", "tabs"), ("↑↓", "select"), ("r/R", "refresh"), ("d/v", "check"), ("S", "sessions"), ("L", "events"), ("q", "quit")],
-        "keys_overlay_result": [("↑↓/jk", "move"), ("Enter/←→", "toggle"), ("Tab", "next"), ("e", "all"), ("PgUp/PgDn", "page"), ("Esc", "back")],
+        "keys_overlay_result": [("↑↓/jk", "move"), ("Enter", "toggle"), ("y", "copy"), ("m", "mask"), ("o", "folder"),
+                                ("Tab", "next"), ("e", "all"), ("PgUp/PgDn", "page"), ("Esc", "back")],
         "keys_overlay_detail": [("↑↓/jk", "scroll"), ("PgUp/PgDn", "page"), ("Home/End", "top/bottom"), ("Esc/i", "back")],
         "keys_overlay_sess": [("↑↓/jk", "select"), ("Enter", "resume"), ("/", "filter"), ("Esc", "back")],
     },
@@ -8483,6 +8485,8 @@ def _reason_ui(reason):
         return "▲", "warn"
     if any(k in s for k in ("不判降智", "不符", "混淆", "无 luna 对照")):
         return "•", "muted"
+    if any(k in s for k in ("偏高", "延迟高", "latency")) or re.search(r"耗时\s*\d+ms\s*>", s):
+        return "▲", "warn"
     if any(k in s for k in ("通过", "可信", "正常", "成功", "全对", "persistent 可用",
                             "音频输入可用")):
         return "✓", "ok"
@@ -8491,239 +8495,859 @@ def _reason_ui(reason):
     return "•", "text"
 
 
-def format_check_evidence_rich(ev, lang="zh"):
-    """Styled detail rows [(text, style_key), ...] for the TUI result panel."""
+def _fmt_check_ts_full(ts):
+    ts = str(ts or "")
+    if len(ts) == 15 and "-" in ts:
+        return f"{ts[:4]}-{ts[4:6]}-{ts[6:8]} {ts[9:11]}:{ts[11:13]}:{ts[13:15]}"
+    return ts
+
+
+def _wrap_disp_words(text, width=88):
+    """Wrap text to display columns, preferring ASCII word boundaries."""
+    width = max(4, int(width))
+    out = []
+    for para in str(text or "").split("\n"):
+        para = para.strip()
+        if not para:
+            out.append("")
+            continue
+        tokens = re.findall(
+            r"[A-Za-z0-9][A-Za-z0-9_.,:;!?/@%+='\"()\[\]{}<>~^*\\-]*|\s+|.", para)
+        cur, curw = [], 0
+
+        def flush():
+            nonlocal cur, curw
+            if cur:
+                out.append("".join(cur).rstrip())
+                cur, curw = [], 0
+
+        closing = "。，、；：！？）》」』】,.;:!?)]}"
+        for tok in tokens:
+            if tok.isspace():
+                if cur and curw < width:
+                    cur.append(" ")
+                    curw += 1
+                continue
+            tw = _disp_width(tok)
+            if curw + tw <= width:
+                cur.append(tok)
+                curw += tw
+                continue
+            if tw <= 2 and tok in closing and cur:
+                # Kinsoku: keep closing punctuation with the previous char.
+                while cur and (not cur[-1] or cur[-1].isspace()):
+                    cur.pop()
+                if cur and _disp_width(cur[-1]) <= 2:
+                    last = cur.pop()
+                    curw -= _disp_width(last)
+                    if not cur:
+                        cur, curw = [last], _disp_width(last)
+                        if curw + tw <= width:
+                            cur.append(tok)
+                            curw += tw
+                            continue
+                    flush()
+                    cur, curw = [last, tok], _disp_width(last) + tw
+                    continue
+            if tw > width:
+                for ch in tok:
+                    cw = _disp_width(ch)
+                    if curw + cw > width and cur:
+                        flush()
+                    cur.append(ch)
+                    curw += cw
+                continue
+            flush()
+            cur.append(tok)
+            curw = tw
+        flush()
+    return out or [""]
+
+
+def _wrap_check_rows(text, width, prefix="", cont_prefix=None, style="text"):
+    """Wrapped (line, style) rows sharing a prefix / hanging indent."""
+    cont_prefix = prefix if cont_prefix is None else cont_prefix
+    max_prefix = max(_disp_width(prefix), _disp_width(cont_prefix))
+    body_w = max(8, int(width) - max_prefix)
+    parts = _wrap_disp_words(text, body_w)
+    out = []
+    for i, part in enumerate(parts):
+        p = prefix if i == 0 else cont_prefix
+        out.append(((p + part).rstrip(), style))
+    return out
+
+
+_MASK_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+
+
+def _mask_email(email):
+    s = str(email or "")
+    if not s or "@" not in s or "*" in s:
+        return s
+    local, domain = s.rsplit("@", 1)
+    lmask = (local[0] + "***") if local else "***"
+    parts = domain.split(".")
+    if len(parts) >= 2 and parts[0]:
+        dom = ".".join([parts[0][0] + "***"] + parts[1:])
+    else:
+        dom = (domain[0] + "***") if domain else "***"
+    return f"{lmask}@{dom}"
+
+
+def _mask_check_text(text, suffix=""):
+    """Hide account emails, suffix, credentials and home paths (share-safe)."""
+    s = str(text or "")
+    s = _MASK_EMAIL_RE.sub(lambda m: _mask_email(m.group(0)), s)
+    suf = str(suffix or "")
+    if len(suf) >= 3:
+        s = s.replace(suf, "*" * len(suf))
+    s = re.sub(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]+", r"\1<redacted>", s)
+    s = re.sub(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+",
+               "<redacted>", s)
+    s = re.sub(r"\bsk-[A-Za-z0-9_-]{6,}", "<redacted>", s)
+    s = re.sub(
+        r'(?i)("?(?:access_token|refresh_token|id_token|authorization)"?\s*[:=]\s*"?)[^"\s,}]+',
+        r"\1<redacted>", s)
+    s = re.sub(r"(/home/[^/\s]+|/Users/[^/\s]+)", "~", s)
+    return s
+
+
+def _error_record(obj):
+    if isinstance(obj, dict):
+        e = obj.get("error")
+        if isinstance(e, dict):
+            return e
+        if any(k in obj for k in ("message", "code")) and not isinstance(e, (dict, list)):
+            return obj
+        for v in obj.values():
+            r = _error_record(v)
+            if r:
+                return r
+    elif isinstance(obj, list):
+        for v in obj:
+            r = _error_record(v)
+            if r:
+                return r
+    return None
+
+
+def _error_summary_from_obj(obj, raw_fallback=""):
+    e = _error_record(obj)
+    if isinstance(e, dict):
+        msg = str(e.get("message") or "").strip()
+        meta = " · ".join(f"{k}={e[k]}" for k in ("code", "type", "param")
+                          if e.get(k) not in (None, ""))
+        if msg:
+            return {"message": msg, "meta": meta}
+    raw = re.sub(r"\s+", " ", str(raw_fallback or "")).strip()
+    return {"message": raw[:400], "meta": ""} if raw else None
+
+
+def _parse_error_payload(body):
+    """Concise {message, meta} from an error_body / sse_error / error value."""
+    if body in (None, ""):
+        return None
+    if isinstance(body, (dict, list)):
+        return _error_summary_from_obj(body, json.dumps(body, ensure_ascii=False))
+    raw = str(body).strip()
+    try:
+        return _error_summary_from_obj(json.loads(raw), raw)
+    except Exception:
+        return _error_summary_from_obj(None, raw)
+
+
+def _split_reason_json(text):
+    """Split a trailing JSON error payload from a verdict reason string."""
+    s = str(text or "")
+    m = re.search(r"\s*(\[\s*\{.*\}\s*\]|\{.*\})\s*$", s, re.S)
+    if not m:
+        return s.strip(), None
+    raw = m.group(1)
+    try:
+        obj = json.loads(raw)
+    except Exception:
+        return s.strip(), None
+    head = s[:m.start()].strip()
+    return head, _error_summary_from_obj(obj, raw)
+
+
+def _error_inline(err):
+    if not err:
+        return ""
+    msg = str(err.get("message") or "")
+    meta = str(err.get("meta") or "")
+    return f"{msg}  [{meta}]" if meta else msg
+
+
+def _format_check_table(headers, rows, max_width, indent="  ", aligns=None):
+    """Aligned table rows with header + separator.
+
+    rows: [{"cells": [...], "style": "...", "extra": [(label, text, style)]}]
+    or [(cells, style)]. The last column word-wraps; other columns pad/truncate.
+    """
+    if not headers or not rows:
+        return []
+    n = len(headers)
+    aligns = (list(aligns or []) + ["l"] * n)[:n]
+    max_width = max(24, int(max_width))
+    indent_w = _disp_width(indent)
+    gap = "  "
+    gap_w = _disp_width(gap)
+
+    def flat(s):
+        return re.sub(r"\s+", " ", str(s if s is not None else "")).strip()
+
+    norm = []
+    for r in rows:
+        if isinstance(r, dict):
+            cells = [flat(c) for c in (r.get("cells") or [])]
+            style = r.get("style", "text")
+            extra = list(r.get("extra") or r.get("extras") or [])
+        else:
+            cells, style = r
+            cells = [flat(c) for c in cells]
+            extra = []
+        cells = (cells + [""] * n)[:n]
+        norm.append({"cells": cells, "style": style, "extra": extra})
+
+    widths = [max([_disp_width(headers[i])] +
+                  [_disp_width(r["cells"][i]) for r in norm])
+              for i in range(n)]
+    avail = max(12, max_width - indent_w)
+    fixed = widths[:-1]
+    last_min = max(6, min(widths[-1], 12))
+    while fixed and sum(fixed) + gap_w * (n - 1) + last_min > avail:
+        wi = max(range(len(fixed)), key=lambda i: fixed[i])
+        if fixed[wi] <= 4:
+            break
+        fixed[wi] -= 1
+    last_w = max(4, avail - sum(fixed) - gap_w * (n - 1))
+    natural_last = widths[-1]
+    widths = fixed + [natural_last]
+    # The final column aligns to its natural width (right/left as requested)
+    # and only wraps beyond the remaining space.
+    last_col_w = max(1, min(last_w, natural_last))
+
+    def align_cell(txt, w, align):
+        if _disp_width(txt) > w:
+            txt = trunc_disp(txt, w)
+        if align == "r":
+            return " " * max(0, w - _disp_width(txt)) + txt
+        return pad_disp(txt, w)
+
+    out = []
+    hdr = indent + gap.join(
+        align_cell(flat(headers[i]), widths[i] if i < n - 1 else last_col_w, aligns[i])
+        for i in range(n))
+    out.append((hdr.rstrip(), "muted"))
+    sep_w = min(avail, sum(widths[:-1]) + gap_w * (n - 1) + last_col_w)
+    if sep_w > 0:
+        out.append((indent + "─" * sep_w, "muted"))
+
+    for r in norm:
+        cells = r["cells"]
+        head_cols = [align_cell(cells[i], widths[i], aligns[i]) for i in range(n - 1)]
+        prefix = indent + (gap.join(head_cols) + gap if n > 1 else "")
+        col_x = _disp_width(prefix)
+        wrap_w = max(4, min(last_w, max_width - col_x))
+        last_txt = cells[-1]
+        if _disp_width(last_txt) <= last_col_w:
+            parts = [align_cell(last_txt, last_col_w, aligns[-1])]
+        else:
+            parts = _wrap_disp_words(last_txt, wrap_w)
+        for j, part in enumerate(parts):
+            p = prefix if j == 0 else " " * col_x
+            out.append(((p + part).rstrip(), r["style"]))
+        for label, txt, ex_style in r["extra"]:
+            lab = f"{flat(label)}  " if label else ""
+            pfx = indent + "  " + lab
+            cont = indent + "  " + " " * _disp_width(lab)
+            body_w = max(8, max_width - max(_disp_width(pfx), _disp_width(cont)))
+            for j, part in enumerate(_wrap_disp_words(flat(txt), body_w)):
+                out.append((((pfx if j == 0 else cont) + part).rstrip(), ex_style))
+    return out
+
+
+def _clean_reason_text(reason):
+    head, _err = _split_reason_json(reason)
+    return re.sub(r"\s+", " ", str(head or "")).strip()
+
+
+def _reason_is_pass(reason):
+    """True for routine 'layer passed' reasons (folded into 1 summary line)."""
+    s = _clean_reason_text(reason)
+    if "成功响应" in s:
+        return ">" not in s and "过载" not in s
+    if "音频" in s and ("被接受" in s or "音频输入可用" in s):
+        return True
+    if _reason_ui(s)[1] in ("ok", "ok_bold"):
+        return True
+    if "判定链可信" in s or "通过 (decision" in s or ("predict" in s and "通过" in s):
+        return True
+    if "能力层" in s:
+        if "gpt-5.6-luna" in s:
+            return True  # control baseline scores are informational
+        if "错题 无" in s or "差分正常" in s or "全对而 luna 失手" in s:
+            return True
+    if "持久化模式" in s and ("接受 reasoning.effort" in s or "该强度可用" in s
+                              or "persistent 可用" in s):
+        return True
+    return False
+
+
+def _decisive_check_summary(ev, zh=True):
+    """Short decisive basis shown in the record list (and detail header)."""
+    v = ev.get("verdict")
+    v = "healthy" if v == "normal" else v
+    reasons = [_clean_reason_text(r) for r in (ev.get("reasons") or [])
+               if str(r).strip()]
+    joined = " ".join(reasons)
+    low = joined.lower()
+    layers = ev.get("layers") or {}
+    audio_rows = (layers.get("audio") or {}).get("rows") or []
+    audio_out = {str(r.get("outcome")) for r in audio_rows if isinstance(r, dict)}
+    pers_rows = (layers.get("persistent") or {}).get("rows") or []
+    pers_out = {str(r.get("outcome")) for r in pers_rows if isinstance(r, dict)}
+    if v == "degraded":
+        if ("unsupported" in audio_out or "不支持音频" in joined
+                or "input_audio 被拒绝" in joined
+                or "input_audio rejected" in low
+                or "not supported by this model" in low):
+            return "不支持音频输入" if zh else "audio input rejected"
+        if ("capacity" in audio_out or "capacity" in pers_out
+                or "at capacity" in low or "过载体" in joined or "过载" in joined):
+            return "at capacity（过载）" if zh else "at capacity"
+        if ("persistent" in low
+                and ("不可用" in joined or "unsupported" in pers_out
+                     or "rejected" in low)):
+            return "persistent 不可用" if zh else "persistent rejected"
+        if "指纹" in joined and "luna" in low and ("同错" in joined or "印证" in joined):
+            return "指纹判 luna + 能力同错" if zh else "fingerprint=luna + same errors"
+        if "指纹" in joined and "luna" in low:
+            return "指纹判 luna" if zh else "fingerprint=luna"
+        first = next((r for r in reasons if not _reason_is_pass(r)), "")
+        first = re.sub(r"^(?:综合|音频层|连接层|指纹层?|能力层|持久化模式)[^:：]*[:：]\s*",
+                       "", first).strip()
+        if first:
+            return trunc_disp(first, 24 if zh else 30)
+        return "判降智" if zh else "degraded"
+    if v == "suspicious":
+        m = re.search(r"耗时\s*(\d+)\s*ms\s*>\s*(\d+)", joined)
+        if m:
+            val = int(m.group(1)) / 1000.0
+            return ((f"延迟偏高 {val:.1f}s") if zh else (f"latency high {val:.1f}s"))
+        if "指纹" in joined and "luna" in low:
+            return "指纹疑似 luna" if zh else "fingerprint suspect"
+        first = next((r for r in reasons if not _reason_is_pass(r)), "")
+        first = re.sub(r"^(?:综合|音频层|连接层|指纹层?|能力层|持久化模式)[^:：]*[:：]\s*",
+                       "", first).strip()
+        return trunc_disp(first, 24 if zh else 30) if first else ("可疑" if zh else "suspect")
+    if v == "healthy":
+        layer_keys = [k for k in ("audio", "latency", "fingerprint", "capability",
+                                  "persistent") if k in layers]
+        if layer_keys == ["audio"] and "ok" in audio_out:
+            return "音频输入可用" if zh else "audio OK"
+        return "全部通过" if zh else "all passed"
+    if v == "error":
+        return "检测失败" if zh else "check failed"
+    if v == "inconclusive":
+        return "结果未定" if zh else "inconclusive"
+    return str(v or "—")
+
+
+def format_check_evidence_rich(ev, lang="zh", width=96, masked=False):
+    """Styled, width-wrapped detail rows [(text, style), ...] for the TUI.
+
+    `width` bounds each logical line (the overlay adds the tree rail).
+    `masked` hides emails/suffix/tokens/home paths for screenshot/copy.
+    """
     zh = lang != "en"
+    width = max(36, int(width or 96))
+    suffix = str(ev.get("account_suffix") or "")
+    layers = ev.get("layers") or {}
 
     def t(a, b):
         return a if zh else b
 
     rows = []
+
+    def section(title):
+        rows.append(("", "muted"))
+        rows.append((f"── {trunc_disp(title, max(8, width - 6))} ──", "accent_bold"))
+
+    def meta_row(label, value, style="text"):
+        label_w = 4 if zh else 7
+        rows.extend(_wrap_check_rows(
+            value, width, prefix=f"  {pad_disp(label, label_w)}  ",
+            cont_prefix="  " + " " * (label_w + 2), style=style))
+
     v_raw = ev.get("verdict")
     vkey = "healthy" if v_raw == "normal" else v_raw
     v_icon, _v_short, v_style = _verdict_ui(vkey, zh)
     v_label = (VERDICT_LABELS if zh else VERDICT_LABELS_EN).get(vkey, str(v_raw or "?"))
-    rows.append((f"{t('结论', 'Verdict')}  {v_icon} {v_label}", v_style))
-    ts = str(ev.get("ts") or "")
-    if len(ts) == 15 and "-" in ts:
-        ts = f"{ts[:4]}-{ts[4:6]}-{ts[6:8]} {ts[9:11]}:{ts[11:13]}:{ts[13:15]}"
-    rows.append((f"  {t('时间', 'Time')}     {ts} · {t('触发', 'Trigger')} "
-                 f"{_trigger_label(ev.get('trigger'), zh)} · {t('层级', 'Depth')} "
-                 f"{_kind_label(ev.get('kind'), zh)}", "muted"))
-    who = ev.get("account_email") or t("(未映射到 CC Switch 账号)", "(unmapped)")
-    rows.append((f"  {t('账号', 'Account')}   {who} (…{ev.get('account_suffix') or '?'})", "text"))
+    decisive = _decisive_check_summary(ev, zh)
+    head = f"{v_icon} {v_label}" + (f" · {decisive}" if decisive else "")
+    rows.extend(_wrap_check_rows(head, width, prefix="  ", cont_prefix="    ", style=v_style))
+
+    ts = _fmt_check_ts_full(ev.get("ts"))
+    meta_bits = ([ts] if ts else []) + [
+        _trigger_label(ev.get("trigger"), zh),
+        _kind_label(ev.get("kind"), zh),
+    ]
+    executed = [k for k in ("audio", "latency", "fingerprint", "capability", "persistent")
+                if k in layers]
+    if ev.get("skipped_after_audio"):
+        meta_bits.append(t("实际仅音频层（命中早停）", "stopped after audio"))
+    elif ev.get("kind") == "full" and executed and len(executed) < 5:
+        meta_bits.append(t("实际: ", "ran: ")
+                         + "+".join(_kind_label(k, zh) for k in executed))
+    meta_row(t("时间", "Time"), " · ".join(b for b in meta_bits if b), "muted")
+
+    who = ev.get("account_email") or t("(未映射账号)", "(unmapped)")
+    if masked:
+        who = _mask_email(who) if ev.get("account_email") else who
+        who_line = f"{who} (…{'*' * len(suffix)})" if suffix else who
+    else:
+        who_line = f"{who} (…{suffix or '?'})"
+    meta_row(t("账号", "Account"), who_line, "text")
+
     models = ev.get("check_models") or ([ev["auto_model"]] if ev.get("auto_model") else [])
     ctrl = ev.get("control_model")
     if models:
-        mline = f"  {t('检测模型', 'Models')}  {', '.join(models)}"
+        mline = ", ".join(str(m) for m in models)
         if ctrl:
-            mline += f"  · {t('对照', 'control')} {ctrl}"
-        rows.append((mline, "text"))
-    reasons = ev.get("reasons") or []
-    if reasons:
-        rows.append(("", "muted"))
-        rows.append((f"── {t('判定依据', 'Reasons')} ──", "accent_bold"))
-        for r in reasons:
-            ri, rs = _reason_ui(r)
-            rows.append((f"  {ri} {r}", rs))
-    layers = ev.get("layers") or {}
+            mline += f" · {t('对照', 'control')} {ctrl}"
+        meta_row(t("模型", "Models"), mline, "text")
 
-    lat = layers.get("latency")
-    if lat:
-        lrows = lat.get("rows") or []
-        rows.append(("", "muted"))
-        rows.append((f"── {t('连接层', 'Connectivity')} · {len(lrows)} {t('个模型', 'models')} ──",
-                     "accent_bold"))
-        for r in lrows:
-            m = str(r.get("model_req") or "?")
-            st = r.get("status")
-            ttft = r.get("ttft_ms")
-            total = r.get("ms")
-            resp = r.get("model_resp") or "—"
-            overloaded = _is_overloaded(r)
-            err = r.get("error_body") or r.get("error") or ""
-            if overloaded:
-                mi, ms, tag = "▲", "err", "  ⚠ " + t("过载", "OVERLOADED")
-            elif st == 200:
-                mi, ms, tag = "✓", "ok", ""
-            else:
-                mi, ms, tag = "✕", "err", ""
-            mlabel = m + (t("（对照）", " (control)") if ctrl and m == ctrl else "")
-            line = (f"  {mi} {mlabel:<18} {t('状态', 'status')}={st} · "
-                    f"{t('首字', 'ttft')}={ttft if ttft is not None else '—'}ms · "
-                    f"{t('总', 'total')}={total if total is not None else '—'}ms · "
-                    f"{t('返回', 'resp')}={resp}{tag}")
-            if err and st != 200:
-                line += f" · {t('错误', 'err')}={str(err)[:100]}"
-            rows.append((line, ms))
+    # ---- decision basis (only non-pass reasons; healthy collapses to one line) ----
+    all_reasons = [str(r) for r in (ev.get("reasons") or []) if str(r).strip()]
+    if all_reasons:
+        shown, hidden_ok = [], 0
+        for raw_r in all_reasons:
+            clean, rerr = _split_reason_json(raw_r)
+            clean = re.sub(r"\s+", " ", clean).strip()
+            if not clean:
+                continue
+            if _reason_is_pass(clean):
+                hidden_ok += 1
+                continue
+            ri, rs = _reason_ui(clean)
+            shown.append((ri, rs, clean, rerr))
+        audio_rows_all = (layers.get("audio") or {}).get("rows") or []
+        audio_has_err = any(isinstance(r, dict) and (r.get("error_body") or r.get("sse_error"))
+                            for r in audio_rows_all)
+        section(t("判定依据", "Decision basis"))
+        if not shown:
+            rows.append((f"  ✓ {t('各检测项通过', 'all checks passed')} ({hidden_ok})", "ok"))
+        else:
+            for ri, rs, clean, rerr in shown:
+                rows.extend(_wrap_check_rows(clean, width, prefix=f"  {ri} ",
+                                             cont_prefix="    ", style=rs))
+                if rerr and not audio_has_err:
+                    etxt = _error_inline(rerr)
+                    lab = t("报错", "error")
+                    pfx = f"      {lab}  "
+                    rows.extend(_wrap_check_rows(etxt, width, prefix=pfx,
+                                                 cont_prefix=" " * _disp_width(pfx),
+                                                 style="err"))
+            if hidden_ok:
+                rows.append((f"    ✓ {t('其余', 'other')} {hidden_ok} {t('项通过', 'passed')}",
+                             "muted"))
 
+    # ---- audio layer table ----
     aud = layers.get("audio")
     if aud:
-        rows.append(("", "muted"))
-        rows.append((f"── {t('音频层', 'Audio')} · input_audio ──", "accent_bold"))
-        for r in aud.get("rows") or []:
+        arow = [r for r in (aud.get("rows") or []) if isinstance(r, dict)]
+        title = (f"{t('音频层', 'Audio')} · {aud.get('probe') or 'input_audio'}")
+        if arow:
+            title += f" · {len(arow)} {t('个模型', 'model(s)')}"
+        section(title)
+        trows = []
+        for r in arow:
             m = str(r.get("model") or r.get("model_req") or "?")
+            st = r.get("status")
+            ms = f"{r.get('ms')}ms" if r.get("ms") is not None else "—"
             oc = r.get("outcome")
             if oc == "ok":
-                ai, as_, atag = "✓", "ok", t("音频输入可用", "audio input available")
+                res, rs = t("音频输入可用", "audio input available"), "ok"
             elif oc == "unsupported":
-                ai, as_, atag = "✕", "err_bold", t("input_audio 被拒绝（路由到 luna 池，判降智）",
-                                                    "input_audio rejected (routed to luna, degraded)")
+                res, rs = t("不支持音频输入 → 判降智",
+                            "audio input rejected → degraded"), "err_bold"
             elif oc == "capacity":
-                ai, as_, atag = "✕", "err_bold", t("Selected model is at capacity（已被标记，判降智）",
-                                                    "Selected model is at capacity (flagged, degraded)")
+                res, rs = t("at capacity → 判降智", "at capacity → degraded"), "err_bold"
             else:
-                ai, as_, atag = "▲", "warn", t("无法确认（网络/鉴权/异常）", "inconclusive (network/auth/error)")
-            line = (f"  {ai} {m:<18} {t('状态', 'status')}={r.get('status')} · "
-                    f"{t('总', 'total')}={r.get('ms')}ms → {atag}")
-            if oc in ("unsupported", "capacity"):
-                err = re.sub(r"\s+", " ", str(r.get("error_body") or r.get("sse_error") or "")).strip()[:100]
+                res, rs = t("无法确认（网络/鉴权/异常）",
+                            "inconclusive (network/auth/error)"), "warn"
+            ex = []
+            if oc != "ok":
+                err = _parse_error_payload(r.get("error_body") or r.get("sse_error")
+                                           or r.get("error"))
                 if err:
-                    line += f" · {err}"
-            rows.append((line, as_))
-    if ev.get("skipped_after_audio"):
-        rows.append((f"  ▲ {t('音频层已命中, 后续层级未执行', 'Audio hit; remaining layers skipped')}", "warn"))
+                    ex.append((t("报错", "error"), _error_inline(err),
+                               "err" if oc in ("unsupported", "capacity",
+                                               "degraded") else "warn"))
+            trows.append({"cells": [m, str(st if st is not None else "—"), ms, res],
+                          "style": rs, "extra": ex})
+        if trows:
+            rows.extend(_format_check_table(
+                [t("模型", "Model"), t("状态", "Status"),
+                 t("耗时", "Time"), t("结果", "Outcome")],
+                trows, width, indent="  ", aligns=["l", "r", "r", "l"]))
+        if ev.get("skipped_after_audio"):
+            rows.extend(_wrap_check_rows(
+                t("音频层已命中，后续层级未执行（早停）",
+                  "audio layer hit; remaining layers skipped (early stop)"),
+                width, prefix="  ▲ ", cont_prefix="    ", style="warn"))
 
+    # ---- latency table ----
+    lat = layers.get("latency")
+    if lat:
+        lrows = [r for r in (lat.get("rows") or []) if isinstance(r, dict)]
+        section(f"{t('连接层', 'Connectivity')} · {len(lrows)} {t('个模型', 'model(s)')}")
+        trows = []
+        for r in lrows:
+            m = str(r.get("model_req") or r.get("model") or "?")
+            if ctrl and m == ctrl:
+                m += t("（对照）", " (control)")
+            st = r.get("status")
+            ttft = f"{r['ttft_ms']}ms" if r.get("ttft_ms") is not None else "—"
+            total = f"{r['ms']}ms" if r.get("ms") is not None else "—"
+            resp = str(r.get("model_resp") or "—")
+            if _is_overloaded(r):
+                res, rs = t("过载", "overloaded"), "err_bold"
+            elif st == 200:
+                res, rs = t("正常", "ok"), "ok"
+            else:
+                res, rs = t("失败", "failed"), "err"
+            ex = []
+            if st != 200 or _is_overloaded(r):
+                err = _parse_error_payload(r.get("error_body") or r.get("sse_error")
+                                           or r.get("error"))
+                if err:
+                    ex.append((t("报错", "error"), _error_inline(err), "err"))
+            trows.append({"cells": [m, str(st if st is not None else "—"),
+                                    ttft, total, resp, res],
+                          "style": rs, "extra": ex})
+        if trows:
+            rows.extend(_format_check_table(
+                [t("模型", "Model"), t("状态", "Status"), t("首字", "TTFT"),
+                 t("总耗时", "Total"), t("返回", "Resp"), t("判定", "Verdict")],
+                trows, width, indent="  ", aligns=["l", "r", "r", "r", "l", "l"]))
+
+    # ---- fingerprint layer ----
     fp = layers.get("fingerprint")
     if fp:
         entries = fp.get("entries") or {}
         luna_ctrl = fp.get("luna_control") or ctrl
-        rows.append(("", "muted"))
-        rows.append((f"── {t('指纹层', 'Fingerprint')} · {fp.get('runs', '?')} "
-                     f"{t('样本/模型', 'samples/model')} × {fp.get('count', '?')} "
-                     f"{t('整数', 'ints')} · {t('对照', 'control')}={luna_ctrl or '—'} ──",
-                     "accent_bold"))
+        section(f"{t('指纹层', 'Fingerprint')} · {fp.get('runs', '?')} "
+                f"{t('样本/模型', 'runs/model')} × {fp.get('count', '?')} "
+                f"{t('整数', 'ints')} · {t('对照', 'control')} {luna_ctrl or '—'}")
+        model_rows, details = [], []
         for m, e in entries.items():
             if not isinstance(e, dict):
                 continue
-            a = e.get("analysis")
+            a = e.get("analysis") if isinstance(e.get("analysis"), dict) else None
             is_ctrl = (m == luna_ctrl)
+            pred = a.get("prediction") if a else None
+            top3 = [x for x in (a.get("top3") or []) if isinstance(x, dict)] if a else []
             if a:
-                pred = a.get("prediction")
                 if is_ctrl:
                     if pred == m:
-                        fi, fs, ftag = "✓", "ok", t("对照判定自身，判定链可信", "control credible")
+                        res, rs = t("对照判定自身 → 可信", "control self → credible"), "ok"
                     else:
-                        fi, fs, ftag = "✕", "err", t(f"对照判定 {pred}，判定链不可信",
-                                                     f"control predicted {pred}")
+                        res, rs = t(f"对照判为 {pred} → 不可信",
+                                    f"control→{pred} → untrusted"), "err"
                 elif pred == m:
-                    fi, fs, ftag = "✓", "ok", t("判定为自身", "predicted itself")
+                    res, rs = t("判定自身（通过）", "predicted itself (pass)"), "ok"
                 elif pred == luna_ctrl:
-                    fi, fs, ftag = "✕", "err_bold", t("判定为 luna（降智证据）",
-                                                      "predicted luna (degraded evidence)")
+                    res, rs = t("判为 luna（降智证据）",
+                                "predicted luna (degraded)"), "err_bold"
                 else:
-                    fi, fs, ftag = "▲", "warn", t(f"判定为 {pred}", f"predicted {pred}")
+                    res, rs = t(f"判为 {pred}", f"predicted {pred}"), "warn"
+                top1 = _fmt_num(top3[0].get("score"), 3) if top3 else "—"
+                decision = str(a.get("decision") or "—")
+                prob = (_fmt_num(a.get("probability"), 3)
+                        if a.get("probability") is not None else "—")
             else:
-                fi, fs, ftag = "▲", "warn", t("无官方判定", "no official verdict")
+                res, rs = t("无官方判定", "no official verdict"), "warn"
+                top1, decision, prob = "—", "—", "—"
             mlabel = m + (t("（对照）", " (control)") if is_ctrl else "")
-            rows.append((f"  {fi} {mlabel}  → {ftag}", fs))
+            model_rows.append({"cells": [mlabel, res, decision, prob, top1],
+                               "style": rs})
+            details.append((m, e, a, top3))
+        if model_rows:
+            rows.extend(_format_check_table(
+                [t("模型", "Model"), t("判定", "Verdict"), t("决策", "Decision"),
+                 t("概率", "Prob"), t("top1", "top1")],
+                model_rows, width, indent="  ", aligns=["l", "l", "l", "r", "r"]))
+        for m, e, a, top3 in details:
+            rows.extend(_wrap_check_rows(f"◈ {m}", width, prefix="    ",
+                                         cont_prefix="      ", style="primary"))
             if a:
-                rows.append((f"      {t('判定', 'decision')}={a.get('decision')} · "
-                             f"{t('概率', 'probability')}={_fmt_num(a.get('probability'), 3)}",
-                             "text"))
-                top3 = "  ".join(f"{i + 1}) {x.get('model')} {_fmt_num(x.get('score'))}"
-                                 for i, x in enumerate(a.get("top3") or []))
                 if top3:
-                    rows.append((f"      top3: {top3}", "muted"))
+                    rows.extend(_wrap_check_rows(
+                        "top3  " + "  ".join(
+                            f"{i + 1}) {x.get('model')} {_fmt_num(x.get('score'), 3)}"
+                            for i, x in enumerate(top3[:3])),
+                        width, prefix="      ", cont_prefix="        ", style="muted"))
                 cl = a.get("claimed") or {}
                 lu = a.get("luna") or {}
-                rows.append((f"      {t('声称位置', 'claimed')}: rank={cl.get('rank')} "
-                             f"score={_fmt_num(cl.get('score'))} · luna: rank={lu.get('rank')} "
-                             f"score={_fmt_num(lu.get('score'))}", "muted"))
+                rows.extend(_wrap_check_rows(
+                    f"{t('排名', 'rank')}  {t('声称', 'claimed')} rank={cl.get('rank')} "
+                    f"score={_fmt_num(cl.get('score'), 3)} · luna rank={lu.get('rank')} "
+                    f"score={_fmt_num(lu.get('score'), 3)}",
+                    width, prefix="      ", cont_prefix="        ", style="muted"))
             elif e.get("analysis_error"):
-                rows.append((f"      {e.get('analysis_error')}", "muted"))
-            for sm in e.get("samples") or []:
-                sm_ok = sm.get("status") == 200
-                si, ss = ("✓", "text") if sm_ok else ("✕", "err")
-                sline = (f"      {si} {t('样本', 'run')}{sm.get('run')}: "
-                         f"{t('状态', 'status')}={sm.get('status')} n={sm.get('n')} "
-                         f"{t('均值', 'mean')}={sm.get('mean')} "
-                         f"{t('相邻差', 'adj_diff')}={sm.get('adj_diff')} {sm.get('ms')}ms")
-                if sm.get("error"):
-                    sline += f" · err={str(sm['error'])[:80]}"
-                rows.append((sline, ss))
+                rows.extend(_wrap_check_rows(
+                    f"{t('分析失败', 'analysis error')}  {e.get('analysis_error')}",
+                    width, prefix="      ", cont_prefix="        ", style="err"))
+            samples = [sm for sm in (e.get("samples") or []) if isinstance(sm, dict)]
+            if samples:
+                srows = []
+                for sm in samples:
+                    st = sm.get("status")
+                    ok = st == 200
+                    mean = (_fmt_num(sm.get("mean"), 1)
+                            if isinstance(sm.get("mean"), (int, float)) else
+                            ("—" if sm.get("mean") is None else str(sm.get("mean"))))
+                    adj = (_fmt_num(sm.get("adj_diff"), 1)
+                           if isinstance(sm.get("adj_diff"), (int, float)) else
+                           ("—" if sm.get("adj_diff") is None else str(sm.get("adj_diff"))))
+                    ms = f"{sm.get('ms')}ms" if sm.get("ms") is not None else "—"
+                    row = {"cells": [str(sm.get("run") if sm.get("run") is not None else "?"),
+                                     str(st if st is not None else "—"),
+                                     str(sm.get("n") if sm.get("n") is not None else "—"),
+                                     mean, adj, ms],
+                           "style": "ok" if ok else "err"}
+                    if sm.get("error"):
+                        row["extra"] = [(t("报错", "error"),
+                                         re.sub(r"\s+", " ", str(sm["error"]))[:200],
+                                         "err")]
+                    srows.append(row)
+                rows.extend(_format_check_table(
+                    [t("样本", "Run"), t("状态", "Status"), "n", t("均值", "Mean"),
+                     t("相邻差", "AdjDiff"), t("耗时", "Time")],
+                    srows, width, indent="      ",
+                    aligns=["l", "r", "r", "r", "r", "r"]))
             if e.get("input_file"):
-                rows.append((f"      文件: {Path(e['input_file']).name}", "muted"))
+                rows.append((f"      {t('输入文件', 'Input file')}  "
+                             f"{Path(e['input_file']).name}", "muted"))
 
+    # ---- capability layer ----
     cap = layers.get("capability")
     if cap:
         per = cap.get("per_model") or {}
         luna_m = cap.get("luna")
-        rows.append(("", "muted"))
-        rows.append((f"── {t('能力层', 'Capability')} · {t('对照', 'control')}={luna_m or '—'} ──",
-                     "accent_bold"))
+        section(f"{t('能力层', 'Capability')} · {t('对照', 'control')} {luna_m or '—'}")
         luna_qs = (per.get(luna_m) or {}).get("questions") or {}
-        luna_wrong = {qid for qid, v in luna_qs.items() if not v.get("pass")}
+        luna_wrong = {qid for qid, v in luna_qs.items()
+                      if not isinstance(v, dict) or not v.get("pass")}
+        crows, cinfo = [], []
         for m, e in per.items():
+            if not isinstance(e, dict):
+                continue
             qs = e.get("questions") or {}
-            wrong = {qid for qid, v in qs.items() if not v.get("pass")}
+            wrong = {qid for qid, v in qs.items()
+                     if not isinstance(v, dict) or not v.get("pass")}
             is_ctrl = (m == luna_m)
             if is_ctrl:
-                ci, cs, ctag = "•", "accent", t("（对照基线）", "(control baseline)")
-            elif not wrong:
-                ci, cs, ctag = "✓", "ok", t("全对", "all correct")
-            elif wrong == luna_wrong:
-                ci, cs, ctag = "✕", "err_bold", t("与 luna 同题同错（互相印证）",
-                                                  "same wrong answers as luna")
+                res, rs = t("对照基线", "control baseline"), "accent"
+            elif not wrong and qs:
+                res, rs = t("全对", "all correct"), "ok"
+            elif wrong and wrong == luna_wrong:
+                res, rs = t("与 luna 同题同错（印证）",
+                            "same wrong as luna"), "err_bold"
+            elif wrong:
+                res, rs = t(f"错 {len(wrong)} 题", f"{len(wrong)} wrong"), "warn"
             else:
-                ci, cs, ctag = "▲", "warn", t(f"错题 {len(wrong)} 道", f"{len(wrong)} wrong")
-            rows.append((f"  {ci} {m}: {e.get('score')}/6  {ctag}", cs))
-            order = [qid for qid in CAPABILITY_QUESTION_ORDER if qid in qs]
-            order += [qid for qid in qs if qid not in CAPABILITY_QUESTION_ORDER]
+                res, rs = t("未完成", "incomplete"), "warn"
+            sc = e.get("score")
+            score = f"{sc}/6" if sc is not None else "—"
+            crows.append({"cells": [m, score, res], "style": rs})
+            order = [q for q in CAPABILITY_QUESTION_ORDER if q in qs]
+            order += [q for q in qs if q not in CAPABILITY_QUESTION_ORDER]
+            wlines = []
             for qid in order:
-                qv = qs.get(qid) or {}
-                lab = _QUESTION_LABELS.get(qid, (qid, qid))[0 if zh else 1]
+                qv = qs.get(qid)
+                if not isinstance(qv, dict):
+                    qv = {}
                 if qv.get("pass"):
-                    rows.append((f"      ✓ {lab}", "ok"))
-                else:
-                    line = f"      ✗ {lab}"
-                    if qv.get("answer"):
-                        ans = re.sub(r"\s+", " ", str(qv["answer"])).strip()[:80]
-                        line += f"  · {t('答', 'ans')}: {ans!r}"
-                    rows.append((line, "err"))
+                    continue
+                lab = _QUESTION_LABELS.get(qid, (qid, qid))[0 if zh else 1]
+                line = lab
+                if qv.get("answer") not in (None, ""):
+                    ans = re.sub(r"\s+", " ", str(qv.get("answer"))).strip()
+                    line += f" → {t('答', 'answer')} {ans!r}"
+                if qv.get("status") not in (None, 200):
+                    line += f" [{t('状态', 'status')}={qv.get('status')}]"
+                if qv.get("error"):
+                    line += " [" + re.sub(r"\s+", " ", str(qv.get("error")))[:120] + "]"
+                wlines.append(line)
+            cinfo.append((m, rs, wlines))
+        if crows:
+            rows.extend(_format_check_table(
+                [t("模型", "Model"), t("得分", "Score"), t("判定", "Verdict")],
+                crows, width, indent="  ", aligns=["l", "r", "l"]))
+        for m, rs, wlines in cinfo:
+            for ln in wlines:
+                rows.extend(_wrap_check_rows(
+                    f"{t('错题', 'wrong')} {m}: {ln}", width, prefix="      ",
+                    cont_prefix="        ", style="err" if rs == "err_bold" else rs))
 
+    # ---- persistent layer ----
     pers = layers.get("persistent")
     if pers:
-        rows.append(("", "muted"))
-        rows.append((f"── {t('持久化模式', 'Persistent mode')} · "
-                     f"disabled / {t('容量探测', 'capacity probe')}="
-                     f"{pers.get('capacity_effort') or 'high'} ──", "accent_bold"))
+        section(f"{t('持久化模式', 'Persistent mode')} · disabled / "
+                f"{t('容量探测', 'capacity probe')}={pers.get('capacity_effort') or 'high'}")
+        trows = []
         for r in pers.get("rows") or []:
+            if not isinstance(r, dict):
+                continue
             m = str(r.get("model") or r.get("model_req") or "?")
             eff = str(r.get("effort") or "disabled")
             oc = r.get("outcome")
+            st = r.get("status")
+            ms = f"{r.get('ms')}ms" if r.get("ms") is not None else "—"
             if oc == "ok":
-                pi, ps, ptag = "✓", "ok", t("persistent 可用（接受 disabled）",
-                                            "persistent available (accepted disabled)") \
-                    if eff == "disabled" else t("高思考强度可用", "high effort available")
+                res, rs = ((t("persistent 可用", "persistent OK") if eff == "disabled"
+                            else t("高思考强度可用", "high effort OK")), "ok")
             elif oc == "capacity":
-                pi, ps, ptag = "✕", "err_bold", t("Selected model is at capacity（账号已被标记，判降智）",
-                                                  "Selected model is at capacity (account flagged, degraded)")
+                res, rs = t("at capacity → 判降智", "at capacity → degraded"), "err_bold"
             elif oc == "unsupported":
-                pi, ps, ptag = "✕", "err_bold", t("persistent 不可用（判降智）",
-                                                  "persistent rejected (degraded)") \
-                    if eff == "disabled" else t("该思考强度不可用（判降智）",
-                                                "effort rejected (degraded)")
+                res, rs = ((t("persistent 不可用 → 判降智", "persistent rejected → degraded")
+                            if eff == "disabled"
+                            else t("该强度不可用 → 判降智", "effort rejected → degraded")),
+                           "err_bold")
             else:
-                pi, ps, ptag = "▲", "warn", t("无法确认（网络/异常）",
-                                              "inconclusive (network/error)")
-            line = (f"  {pi} {m:<18} effort={eff:<8} {t('状态', 'status')}={r.get('status')} · "
-                    f"{t('总', 'total')}={r.get('ms')}ms → {ptag}")
-            if oc in ("unsupported", "capacity"):
-                err = re.sub(r"\s+", " ", str(r.get("error_body") or r.get("sse_error") or "")).strip()[:100]
+                res, rs = t("无法确认（网络/异常）", "inconclusive (network/error)"), "warn"
+            ex = []
+            if oc != "ok":
+                err = _parse_error_payload(r.get("error_body") or r.get("sse_error")
+                                           or r.get("error"))
                 if err:
-                    line += f" · {err}"
-            rows.append((line, ps))
+                    ex.append((t("报错", "error"), _error_inline(err),
+                               "err" if oc in ("unsupported", "capacity") else "warn"))
+            trows.append({"cells": [m, eff, str(st if st is not None else "—"), ms, res],
+                          "style": rs, "extra": ex})
+        if trows:
+            rows.extend(_format_check_table(
+                [t("模型", "Model"), t("强度", "Effort"), t("状态", "Status"),
+                 t("耗时", "Time"), t("结果", "Outcome")],
+                trows, width, indent="  ", aligns=["l", "l", "r", "r", "l"]))
 
-    rows.append(("", "muted"))
-    rows.append((f"  ℹ {t('边界: 单次快照, 测不出间歇性/概率性替换; 指纹样本 <3 为 partial 判定, 无置信分。', 'Boundary: single snapshot; intermittent or probabilistic substitution is not detectable; <3 fingerprint samples = partial verdict, no confidence score.')}",
-                 "muted"))
+    rows.extend(_wrap_check_rows(
+        t("边界：单次快照，测不出间歇性/概率性替换；指纹样本 <3 为 partial 判定，无置信分。",
+          "Boundary: single snapshot; intermittent/probabilistic substitution is not "
+          "detectable; <3 fingerprint samples = partial verdict, no confidence score."),
+        width, prefix="  ℹ ", cont_prefix="    ", style="muted"))
+
+    if masked:
+        rows = [(_mask_check_text(txt, suffix) if txt else "", style)
+                for txt, style in rows]
     return rows
 
 
-def format_check_evidence_lines(ev, lang="zh"):
-    """Plain-text detail lines (compatibility wrapper around the rich rows)."""
-    return [txt for txt, _ in format_check_evidence_rich(ev, lang)]
+def format_check_evidence_lines(ev, lang="zh", width=96, masked=False):
+    """Plain-text detail lines (wrapped, compatible wrapper)."""
+    return [txt for txt, _ in format_check_evidence_rich(
+        ev, lang, width=width, masked=masked)]
+
+
+def format_check_evidence_text(ev, path=None, lang="zh", width=96, masked=False):
+    """Full copyable record text (detail rows + evidence file path)."""
+    lines = format_check_evidence_lines(ev, lang, width=width, masked=masked)
+    if path:
+        p = str(path)
+        if masked:
+            p = _mask_check_text(p, str(ev.get("account_suffix") or ""))
+        lines.append("")
+        lines.append(f"{'文件' if lang != 'en' else 'File'}: {p}")
+    return "\n".join(lines)
+
+
+def _clipboard_copy(text):
+    """Copy plain text to the system clipboard. Returns (ok, detail)."""
+    data = str(text or "")
+    if not data:
+        return False, "empty"
+    cmds = []
+    if sys.platform == "darwin":
+        if shutil.which("pbcopy"):
+            cmds.append(["pbcopy"])
+    elif sys.platform.startswith("win"):
+        if shutil.which("clip"):
+            cmds.append(["clip"])
+    else:
+        if shutil.which("wl-copy"):
+            cmds.append(["wl-copy"])
+        if shutil.which("xclip"):
+            cmds.append(["xclip", "-selection", "clipboard"])
+        if shutil.which("xsel"):
+            cmds.append(["xsel", "--clipboard", "--input"])
+    last_err = ""
+    for cmd in cmds:
+        try:
+            r = subprocess.run(cmd, input=data, text=True, timeout=3,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if r.returncode == 0:
+                return True, Path(cmd[0]).name
+            last_err = f"{Path(cmd[0]).name} rc={r.returncode}"
+        except Exception as e:
+            last_err = f"{Path(cmd[0]).name}: {type(e).__name__}"
+            continue
+    return False, last_err or "no clipboard tool"
+
+
+def _osc52_copy(text):
+    """Terminal OSC 52 clipboard fallback (works over SSH-capable terminals)."""
+    try:
+        payload = base64.b64encode(str(text).encode("utf-8")).decode("ascii")
+        out = sys.__stdout__ or sys.stdout
+        if out is None:
+            return False
+        out.write(f"\x1b]52;c;{payload}\x07")
+        out.flush()
+        return True
+    except Exception:
+        return False
+
+
+def _open_containing_folder(path):
+    """Open the folder containing an evidence file. Returns (ok, detail)."""
+    try:
+        if path:
+            p = Path(path).expanduser()
+            try:
+                p = p.resolve()
+            except Exception:
+                pass
+            folder = p.parent if (p.suffix or p.is_file()) else p
+        else:
+            folder = CHECKS_DIR
+    except Exception:
+        folder = CHECKS_DIR
+    if not folder.is_dir():
+        folder = CHECKS_DIR
+    if not folder.is_dir():
+        return False, f"目录不存在: {folder}"
+    try:
+        if sys.platform == "darwin":
+            cmd = ["open", str(folder)]
+        elif sys.platform.startswith("win"):
+            cmd = ["explorer", str(folder)]
+        else:
+            if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+                return False, "无图形会话，无法打开文件夹"
+            opener = shutil.which("xdg-open") or shutil.which("gio")
+            if not opener:
+                return False, "未找到 xdg-open"
+            cmd = ([opener, "open", str(folder)]
+                   if os.path.basename(opener) == "gio" else [opener, str(folder)])
+        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         stdin=subprocess.DEVNULL, start_new_session=True)
+        return True, str(folder)
+    except Exception as e:
+        return False, f"{type(e).__name__}: {e}"
 
 
 def _cmd_check_all_slots(args, cfg, script):
@@ -10403,6 +11027,9 @@ def run_tui():
         result_cursor = 0
         result_scroll = 0
         result_hitboxes = []
+        result_masked = False
+        result_notice = ""
+        result_notice_attr = theme.muted
         event_overlay = False
         event_entries = []
         event_cursor = 0
@@ -10962,6 +11589,35 @@ def run_tui():
                 "muted": theme.muted, "primary": theme.primary,
             }.get(style, theme.text)
 
+        def _result_detail_width():
+            try:
+                _h, _w = stdscr.getmaxyx()
+            except Exception:
+                _w = 96
+            return max(32, _w - 6)
+
+        def _result_entry_email(ent, masked):
+            who = ent.get("email") or "?"
+            if not masked:
+                return who
+            if "@" in who:
+                return _mask_email(who)
+            suf = str((ent.get("ev") or {}).get("account_suffix") or "")
+            return who.replace(suf, "*" * len(suf)) if suf else who
+
+        def _result_entry_lines(ev, path, lang_now, width, masked):
+            lines = format_check_evidence_rich(ev, lang_now, width=width,
+                                               masked=masked)
+            if path:
+                fp = _ui_path_text(path)
+                if masked:
+                    fp = _mask_check_text(fp, str(ev.get("account_suffix") or ""))
+                lines.append(("", "muted"))
+                lines.extend(_wrap_check_rows(
+                    f"{'文件' if lang_now != 'en' else 'File'}  {fp}", width,
+                    prefix="  ", cont_prefix="    ", style="muted"))
+            return lines
+
         def _make_result_entry(ev, path, lang_now, expanded=False):
             ts = str(ev.get("ts") or "")
             when = f"{ts[4:6]}-{ts[6:8]} {ts[9:11]}:{ts[11:13]}" if len(ts) >= 13 and "-" in ts else ts[:14]
@@ -10971,15 +11627,32 @@ def run_tui():
             icon, short_v, vstyle = _verdict_ui(vkey, zh)
             who = ev.get("account_email") or (f"…{ev.get('account_suffix')}" if ev.get("account_suffix") else "?")
             trig = _trigger_label(ev.get("trigger") or ev.get("kind"), zh)
-            lines = format_check_evidence_rich(ev, lang_now)
-            if path:
-                lines.append(("", "muted"))
-                lines.append((f"  {('文件' if zh else 'File')}  {Path(path).name}", "muted"))
             return {
-                "path": path, "ev": ev, "when": when, "verdict": v,
+                "path": str(path) if path else None, "ev": ev, "when": when,
+                "verdict": v, "verdict_key": vkey,
                 "badge": f"{icon} {short_v}", "attr": _result_style_attr(vstyle),
-                "email": who, "trigger": trig, "lines": lines, "expanded": expanded,
+                "email": who, "trigger": trig, "expanded": expanded,
+                "decisive": _decisive_check_summary(ev, zh),
+                "lines": _result_entry_lines(ev, path, lang_now,
+                                             _result_detail_width(), result_masked),
             }
+
+        def _relayout_result_entries():
+            lang_now = ui_lang(load_config())
+            width = _result_detail_width()
+            for ent in result_entries:
+                ent["lines"] = _result_entry_lines(
+                    ent["ev"], ent.get("path"), lang_now, width, result_masked)
+                zh = lang_now != "en"
+                ent["decisive"] = _decisive_check_summary(ent["ev"], zh)
+                ev = ent["ev"]
+                ent["trigger"] = _trigger_label(ev.get("trigger") or ev.get("kind"), zh)
+                v = ev.get("verdict")
+                vkey = "healthy" if v == "normal" else v
+                icon, short_v, vstyle = _verdict_ui(vkey, zh)
+                ent["badge"] = f"{icon} {short_v}"
+                ent["attr"] = _result_style_attr(vstyle)
+                ent["verdict_key"] = vkey
 
         def _result_flat_rows():
             flat = []
@@ -10991,14 +11664,15 @@ def run_tui():
                                      "text": text, "style": style})
             return flat
 
-        def open_result_panel(ev=None):
+        def open_result_panel(ev=None, ev_path=None):
             nonlocal result_overlay, result_entries, result_cursor, result_scroll, message
+            nonlocal result_notice
             lang_now = ui_lang(load_config())
             items = list_check_evidence(limit=50)
             if ev is not None:
                 ev_ts = ev.get("ts")
                 if not items or items[0][0].get("ts") != ev_ts:
-                    items = [(ev, None)] + [it for it in items if it[0].get("ts") != ev_ts]
+                    items = [(ev, ev_path)] + [it for it in items if it[0].get("ts") != ev_ts]
             if not items:
                 message = s("degrade_result_none", load_config())
                 return
@@ -11006,6 +11680,7 @@ def run_tui():
                               for idx, (e, p) in enumerate(items)]
             result_cursor = 0
             result_scroll = 0
+            result_notice = ""
             result_overlay = True
             _request_clear()
 
@@ -11083,6 +11758,35 @@ def run_tui():
             message = s("shelve_running", cfg_now).format(email=target_email)
             return True
 
+        def _result_columns(avail, zh_l):
+            lbl = {
+                "when": "时间" if zh_l else "Time",
+                "verdict": "结论" if zh_l else "Verdict",
+                "email": "账号" if zh_l else "Account",
+                "basis": "决定性依据" if zh_l else "Basis",
+                "trigger": "触发" if zh_l else "Trigger",
+            }
+            vals = []
+            for ent in result_entries:
+                vals.append((ent.get("when") or "", ent.get("badge") or "",
+                             _result_entry_email(ent, result_masked),
+                             ent.get("decisive") or "—", ent.get("trigger") or ""))
+            keys = ("when", "verdict", "email", "basis", "trigger")
+            widths = [max([_disp_width(lbl[k])] +
+                          [_disp_width(v[i]) for v in vals])
+                      for i, k in enumerate(keys)]
+            extra = max(0, 4 + 2 * 4 + sum(widths) - avail)  # rail+caret + 4 gaps
+            mins = (5, 5, 6, 5, 3)
+            order = (2, 3, 4, 1, 0, 2, 3, 4)
+            for _ in range(2):
+                for i in order:
+                    if extra <= 0:
+                        break
+                    cut = min(max(0, widths[i] - mins[i]), extra)
+                    widths[i] -= cut
+                    extra -= cut
+            return lbl, tuple(widths)
+
         def draw_result_overlay():
             nonlocal result_cursor, result_scroll, result_hitboxes
             h, w = stdscr.getmaxyx()
@@ -11091,7 +11795,8 @@ def run_tui():
             cfg_l = load_config()
             flat = _result_flat_rows()
             total = len(flat)
-            view_h = max(1, h - 3)
+            body_top = 3
+            view_h = max(1, h - body_top - 1)
             if total > 0:
                 result_cursor = max(0, min(result_cursor, total - 1))
                 if result_cursor < result_scroll:
@@ -11115,31 +11820,63 @@ def run_tui():
                 n = counts.get(vk)
                 if not n:
                     continue
-                ic, lbl, st = _verdict_ui(vk, zh_l)
+                ic, lbl_v, st = _verdict_ui(vk, zh_l)
                 title_parts.extend([("   ", theme.text),
-                                    (f"{ic} {lbl} {n}", _result_style_attr(st))])
+                                    (f"{ic} {lbl_v} {n}", _result_style_attr(st))])
+            if result_masked:
+                title_parts.append(("   [打码]" if zh_l else "   [masked]", theme.warn))
             left_x = cv.segs(0, 0, title_parts)
-            if left_x + 2 + _disp_width(pos) <= w:
-                safe(0, w - _disp_width(pos), pos, theme.muted)
+            right_txt = result_notice or pos
+            right_attr = result_notice_attr if result_notice else theme.muted
+            rw = _disp_width(right_txt)
+            if left_x + 2 + rw > w:
+                avail_r = max(0, w - left_x - 2)
+                right_txt = trunc_disp(right_txt, avail_r)
+                rw = _disp_width(right_txt)
+            if left_x + 2 + rw <= w:
+                safe(0, max(0, w - rw), right_txt, right_attr)
             cv.hline(1, 0)
             rpad = 2 if total > view_h else 0
+            avail = max(20, w - rpad)
+            lbl, (w_when, w_verdict, w_email, w_basis, w_trigger) = \
+                _result_columns(avail, zh_l)
+            hdr_cells = (lbl["when"], lbl["verdict"], lbl["email"],
+                         lbl["basis"], lbl["trigger"])
+            hdr_widths = (w_when, w_verdict, w_email, w_basis, w_trigger)
+            hdr_parts = [("    ", theme.text)]
+            for i, (txt, wid) in enumerate(zip(hdr_cells, hdr_widths)):
+                hdr_parts.append((pad_disp(trunc_disp(txt, wid), wid), theme.muted))
+                if i < len(hdr_widths) - 1:
+                    hdr_parts.append(("  ", theme.text))
+            cv.segs(2, 0, hdr_parts, right_pad=rpad)
             result_hitboxes = []
             for i, item in enumerate(flat[result_scroll:result_scroll + view_h]):
                 fi = result_scroll + i
-                ry = 2 + i
+                ry = body_top + i
                 is_cur = (fi == result_cursor)
                 rail = ("▌ ", theme.sel_rail) if is_cur else ("  ", theme.text)
                 result_hitboxes.append((ry, fi, item["kind"], item["ei"]))
                 if item["kind"] == "header":
                     ent = result_entries[item["ei"]]
                     caret = ("▼ ", theme.accent_bold) if ent["expanded"] else ("▶ ", theme.muted)
-                    em_w = max(12, w - rpad - 42)
+                    em = _result_entry_email(ent, result_masked)
+                    dec = ent.get("decisive") or "—"
+                    trig = ent.get("trigger") or ""
+                    vk = ent.get("verdict_key") or ent.get("verdict")
+                    dec_attr = (ent["attr"] if vk in ("degraded", "suspicious", "error")
+                                else theme.muted)
                     cv.segs(ry, 0, [
                         rail, caret,
-                        (pad_disp(ent["when"], 12) + " ", theme.muted),
-                        (pad_disp(ent["badge"], 10) + " ", ent["attr"]),
-                        (trunc_disp(ent["email"], em_w), theme.sel_pill if is_cur else theme.text),
-                        ("  " + ent["trigger"] if ent["trigger"] else "", theme.muted),
+                        (pad_disp(trunc_disp(ent["when"], w_when), w_when), theme.muted),
+                        ("  ", theme.text),
+                        (pad_disp(trunc_disp(ent["badge"], w_verdict), w_verdict), ent["attr"]),
+                        ("  ", theme.text),
+                        (pad_disp(trunc_disp(em, w_email), w_email),
+                         theme.sel_pill if is_cur else theme.text),
+                        ("  ", theme.text),
+                        (pad_disp(trunc_disp(dec, w_basis), w_basis), dec_attr),
+                        ("  ", theme.text),
+                        (trunc_disp(trig, w_trigger), theme.muted),
                     ], right_pad=rpad)
                 else:
                     cv.segs(ry, 0, [
@@ -11148,8 +11885,8 @@ def run_tui():
                         (item["text"], _result_style_attr(item.get("style"))),
                     ], right_pad=rpad)
             if total == 0:
-                safe(2, 0, s("degrade_panel_empty", cfg_l), theme.muted)
-            cv.scrollbar(2, h - 1, result_scroll, view_h, total)
+                safe(body_top, 0, s("degrade_panel_empty", cfg_l), theme.muted)
+            cv.scrollbar(body_top, h - 1, result_scroll, view_h, total)
             cv.keybar(h - 1, s("keys_overlay_result", cfg_l))
             stdscr.refresh()
 
@@ -11608,7 +12345,7 @@ def run_tui():
                         except Exception:
                             _ev = None
                         if _ev:
-                            open_result_panel(_ev)
+                            open_result_panel(_ev, ev_path=_pth)
                 elif status == "skip":
                     message = detail
                 else:
@@ -11933,8 +12670,11 @@ def run_tui():
                 if ch == -1:
                     continue
                 if ch == curses.KEY_RESIZE:
+                    _relayout_result_entries()
                     _request_clear()
                     continue
+                if ch not in (ord("y"), ord("o"), ord("m")):
+                    result_notice = ""
                 _hh, _ww = stdscr.getmaxyx()
                 flat = _result_flat_rows()
                 _maxc = max(0, len(flat) - 1)
@@ -11944,6 +12684,12 @@ def run_tui():
                     dirty = True
                     continue
                 if not flat:
+                    if ch == ord("m"):
+                        result_masked = not result_masked
+                        _relayout_result_entries()
+                        result_notice = "打码：开" if result_masked else "打码：关"
+                        result_notice_attr = theme.warn if result_masked else theme.muted
+                        _request_clear()
                     continue
                 cur_item = flat[max(0, min(result_cursor, _maxc))]
                 cur_ei = cur_item["ei"]
@@ -11952,6 +12698,48 @@ def run_tui():
                         if it["kind"] == "header" and it["ei"] == ei:
                             return fi
                     return 0
+                if ch == ord("m"):
+                    result_masked = not result_masked
+                    _relayout_result_entries()
+                    result_notice = ("打码：开" if result_masked else "打码：关") if ui_lang(load_config()) != "en" \
+                        else ("mask: on" if result_masked else "mask: off")
+                    result_notice_attr = theme.warn if result_masked else theme.muted
+                    _request_clear()
+                    continue
+                if ch in (ord("y"), ord("Y")):
+                    ent = result_entries[cur_ei]
+                    zh_now = ui_lang(load_config()) != "en"
+                    txt = format_check_evidence_text(
+                        ent["ev"], ent.get("path"), "zh" if zh_now else "en",
+                        width=100, masked=result_masked)
+                    ok, detail = _clipboard_copy(txt)
+                    if ok:
+                        result_notice = "已复制当前记录" if zh_now else "current record copied"
+                        result_notice_attr = theme.ok
+                    elif _osc52_copy(txt):
+                        result_notice = ("已发送 OSC52 复制（终端支持时生效）" if zh_now
+                                         else "OSC52 copy sent (if terminal supports it)")
+                        result_notice_attr = theme.warn
+                    else:
+                        result_notice = (f"复制失败: {detail}" if zh_now
+                                         else f"copy failed: {detail}")
+                        result_notice_attr = theme.err
+                    _request_clear()
+                    continue
+                if ch == ord("o"):
+                    ent = result_entries[cur_ei]
+                    zh_now = ui_lang(load_config()) != "en"
+                    target = ent.get("path") or str(CHECKS_DIR)
+                    ok, detail = _open_containing_folder(target)
+                    if ok:
+                        result_notice = "已打开记录所在文件夹" if zh_now else "opened containing folder"
+                        result_notice_attr = theme.ok
+                    else:
+                        result_notice = (f"打开文件夹失败: {detail}" if zh_now
+                                         else f"open folder failed: {detail}")
+                        result_notice_attr = theme.err
+                    _request_clear()
+                    continue
                 if ch in (curses.KEY_DOWN, ord("j")):
                     result_cursor = min(_maxc, result_cursor + 1)
                 elif ch in (curses.KEY_UP, ord("k")):

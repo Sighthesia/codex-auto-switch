@@ -461,7 +461,7 @@ option only requires editing the script. Keys:
 | `S` | open cross-account sessions list (Enter resumes there; `/` filters live by title/account/ID; Esc clears filter, then exits) |
 | `i` | open the selected account's detail panel (mark reason/times, mark & switch counts, quota resets, check history) |
 | `d` | run a degrade check now on the current account (flagship + luna control, five layers, background serial; opens the result panel on completion) |
-| `v` | open the latest degrade-check result panel (↑↓/PgUp/PgDn/Home/End/wheel scroll, Esc back) |
+| `v` | open the latest degrade-check result panel: aligned record list with a pinned header (time/verdict/account/decisive basis/trigger), ←→/Enter collapse-expand, `y` copy current record, `m` mask emails/suffix/tokens/paths, `o` open containing folder, ↑↓/PgUp/PgDn/Home/End/wheel scroll, Esc back |
 | `L` | open the event log panel (latest 30 switch/resume/degrade/alert entries, collapsible accordion, Esc back) |
 | `q` | quit |
 
