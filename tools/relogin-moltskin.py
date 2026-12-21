@@ -2847,15 +2847,22 @@ def _drop_autofill_backup(pid):
         _save_autofill_backup(d)
 
 
-def add_account_flow(args, raw):
+def _parse_credential(raw):
     # Separator is a run of 3+ dashes: accepting 4+ prevents a stray '-'
     # from being glued onto the front of the password (and the TOTP field).
-    parts = re.split(r"-{3,}", str(raw or "").strip(), maxsplit=2)
-    if len(parts) != 3:
+    # An optional 4th field after the third separator (e.g. an email-code
+    # URL) is ignored rather than glued onto the TOTP secret.
+    parts = re.split(r"-{3,}", str(raw or "").strip(), maxsplit=3)
+    if len(parts) not in (3, 4):
         raise ReloginError("凭据格式应为 email---password---2FA密钥")
-    email, password, totp_secret = parts[0].strip(), parts[1].strip(), parts[2].strip()
+    email, password, totp_secret = (p.strip() for p in parts[:3])
     if "@" not in email or not password or not totp_secret:
         raise ReloginError("凭据格式应为 email---password---2FA密钥")
+    return email, password, totp_secret
+
+
+def add_account_flow(args, raw):
+    email, password, totp_secret = _parse_credential(raw)
     log(f"== 新增账号 {email} ==")
     mk = Moltskin(args.moltskin_data)
     mk._discover()
@@ -3446,20 +3453,13 @@ def main(argv=None):
                 cred = _pending_credential(args.add_resume)
                 if not cred:
                     raise ReloginError(f"未找到 {args.add_resume} 的占位凭据记录")
-                parts = re.split(r"-{3,}", cred.strip(), maxsplit=2)
-                if len(parts) != 3:
-                    raise ReloginError("凭据格式应为 email---password---2FA密钥")
+                _parse_credential(cred)
                 args.add = cred
             if args.add is not None:
                 raw = args.add
                 if raw in ("", "-"):
                     raw = sys.stdin.readline()
-                parts = re.split(r"-{3,}", str(raw or "").strip(), maxsplit=2)
-                if len(parts) != 3:
-                    raise ReloginError("凭据格式应为 email---password---2FA密钥")
-                email, password, totp_secret = parts[0].strip(), parts[1].strip(), parts[2].strip()
-                if "@" not in email or not password or not totp_secret:
-                    raise ReloginError("凭据格式应为 email---password---2FA密钥")
+                email, password, totp_secret = _parse_credential(raw)
                 email_override = email
                 # Moltskin stores password/TOTP as encrypted blobs and tries to
                 # decrypt on create; a placeholder like "x" fails with
