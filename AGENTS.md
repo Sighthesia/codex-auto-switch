@@ -228,6 +228,21 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   id), without copying raw rollout/state or terminating the old TUI holder.
   Never share `sessions/`, `state_5.sqlite`, `logs_2.sqlite` or
   `installation_id` between slots.
+- Per-slot conversation sharing gates all of the above: slot.json
+  `share_sessions` (new slots default from `slot_share_sessions_default`,
+  true; toggle with `slot update <id> --share-sessions|--no-share-sessions`
+  or `slot init --no-share-sessions`; shown by `slot list`). Migration on
+  switch runs only when both sides share (host source counts as sharing);
+  switching to/from a non-sharing slot copies nothing and carries no
+  summary — panes/exec start fresh separate conversations there. Sharing
+  switches also sync recently closed threads (`slot_migrate_closed_on_switch`,
+  `slot_migrate_closed_window_days` with 0=all; archived skipped,
+  destination-newer copies win, source copies always kept). Every migrated
+  thread's fork chain is flattened into a single rollout file in the
+  destination (`_slot_flatten_fork_rollout`; failure keeps the copied
+  lineage and only warns) and its `thread_history` projection is reset, so
+  the first resume rebuilds the full history instead of stopping at the
+  fork point.
 - Keep `account_backend: "cc-switch"` as the default rollout-compatible
   backend; reverting must not modify slot data.
 
