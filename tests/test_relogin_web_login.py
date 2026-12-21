@@ -495,4 +495,23 @@ assert tid_stale == "t1", tid_stale
 assert [v for k, v in mk_stale.filled.items() if "type=email" in k] == ["user@example.com"], mk_stale.filled
 assert [v for k, v in mk_stale.filled.items() if "type=password" in k] == ["stored-pw"], mk_stale.filled
 
+# ---- 18. "Session ended" page: click Try again (anchor) and resume ------
+SESSION_ENDED_STAGE = {
+    "url": "https://auth.openai.com/log-in", "path": "/log-in",
+    "title": "Session ended",
+    "text": "Session ended\nYour sign-in session is no longer valid. "
+            "Please start over to continue.\nTry again\nDiagnostics",
+    "login_btn": False, "email": False, "password": False,
+    "code_input": False, "code_val": "", "tel_val": "", "logged_in": False}
+mk_se = FakeMK(password="stored-pw", totp_code="654321",
+               stages=[SESSION_ENDED_STAGE] + list(FakeMK.STAGES))
+tid_se = mod.ensure_chatgpt_web_login(mk_se, "pf1", "user@example.com",
+                                      manual_timeout=60)
+assert tid_se == "t1", tid_se
+assert [v for k, v in mk_se.filled.items() if "type=email" in k] == ["user@example.com"], mk_se.filled
+# The retry click must also consider <a> (the Try again control is an anchor).
+import inspect as _inspect2
+_src_click = _inspect2.getsource(mod._click_continue)
+assert "include_links" in _src_click and ",a" in _src_click, _src_click[:300]
+
 print("ALL RELOGIN WEB LOGIN TESTS PASSED")

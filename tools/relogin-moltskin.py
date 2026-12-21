@@ -1132,9 +1132,11 @@ def drive_browser_login(mk, pid, url, email, expected_ws, plan_type, timeout=90,
             last_action_at = time.time()
             last_action_url = u
         if (("something went wrong" in low or "operation timed out" in low
+                or "session ended" in low or "sign-in session is no longer valid" in low
                 or "出错了" in text or "出了点问题" in text) and not _act_throttled()):
             try:
-                _rc = _click_continue(mk, pid, tid, "^重试$|^Retry$|^Try again$|^再试一次$")
+                _rc = _click_continue(mk, pid, tid, "^重试$|^Retry$|^Try again$|^再试一次$",
+                                       include_links=True)
             except Exception:
                 _rc = "none"
             if _rc != "none":
@@ -1458,16 +1460,19 @@ def _fill_input(mk, pid, tid, selector, value):
     return mk.js(pid, tid, expr)
 
 
-def _click_continue(mk, pid, tid, patterns="^Continue$|^继续$|^Verify$|^验证$"):
+def _click_continue(mk, pid, tid, patterns="^Continue$|^继续$|^Verify$|^验证$", include_links=False):
     # Visibility uses computed style + rect: offsetParent is null for buttons
     # inside fixed/sticky bottom bars, which used to make Continue unfindable.
     # Candidate ranking: a page-level "Log in" button earlier in the DOM must
     # not shadow the actual submit ("Continue") inside the login modal's
     # form/dialog, so prefer form/dialog submit buttons, then pattern order.
+    # include_links also accepts <a> (OpenAI's "Try again" retry on the
+    # "Session ended" page is an anchor, not a button).
+    _sel = "button,[role=button],input[type=submit]" + (",a" if include_links else "")
     expr = ("""(()=>{""" + _VIS_JS + """
       const alts = %s.split('|').map(p=>new RegExp(p, 'i'));
       const norm=s=>(s||'').replace(/\\s+/g,' ').trim();
-      const bs=[...document.querySelectorAll('button,[role=button],input[type=submit]')]
+      const bs=[...document.querySelectorAll(%s)]
         .filter(b=>isVis(b) && !b.disabled && b.getAttribute('aria-disabled')!=='true');
       const main = bs.filter(b=>!b.closest('header,nav'));
       const pool = main.length ? main : bs;
@@ -1485,7 +1490,7 @@ def _click_continue(mk, pid, tid, patterns="^Continue$|^继续$|^Verify$|^验证
       cands.sort((a,b)=>(a.form-b.form)||(a.dlg-b.dlg)||(a.sub-b.sub)||(a.ai-b.ai)||(a.i-b.i));
       const b = cands.length ? cands[0].el : null;
       if(b){b.click();return norm(b.innerText||b.value||'');}
-      return 'none';})()""") % json.dumps(patterns)
+      return 'none';})()""") % (json.dumps(patterns), json.dumps(_sel))
     return mk.js(pid, tid, expr)
 
 
@@ -2184,10 +2189,12 @@ def login_chatgpt_web(mk, pid, email, password, totp_secret, manual_timeout=600,
         # "Operation timed out" with a Retry button): click Retry and
         # resume instead of polling a dead page until the deadline.
         if (("something went wrong" in low or "operation timed out" in low
+                or "session ended" in low or "sign-in session is no longer valid" in low
                 or "出错了" in text or "出了点问题" in text)
                 and (time.time() - last_action >= 2.0 or url != last_url)):
             try:
-                _rc = _click_continue(mk, pid, tid, "^重试$|^Retry$|^Try again$|^再试一次$")
+                _rc = _click_continue(mk, pid, tid, "^重试$|^Retry$|^Try again$|^再试一次$",
+                                       include_links=True)
             except Exception:
                 _rc = "none"
             if _rc != "none":
