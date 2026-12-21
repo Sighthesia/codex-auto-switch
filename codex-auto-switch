@@ -1794,6 +1794,49 @@ def _slot_ensure_host_links(slot_id, host_home=None):
         return True
     return _slot_publish_host_control(slot_id, host_home=host_home)
 
+def _slot_cleanup_stale_host_link(host_home=None):
+    """Unlink host control symlink when it targets a slot socket that is gone.
+
+    A reboot clears /tmp/codex-daemon-<uid>/* while the published symlink
+    persists, so a fresh Codex client/daemon fails with EEXIST/ENOENT on the
+    dangling path. Only removes symlinks that target a slot/slot-daemon
+    socket (live targets and foreign host links are never touched).
+    """
+    home = Path(host_home) if host_home is not None else Path.home()
+    link = home / ".codex" / "app-server-control" / "app-server-control.sock"
+    if not link.is_symlink():
+        return False
+    try:
+        target = os.readlink(link)
+    except OSError:
+        return False
+    slot_targets = set()
+    for sid in _slot_ids():
+        src = _slot_home(sid) / "app-server-control" / "app-server-control.sock"
+        slot_targets.add(str(src))
+        try:
+            if src.is_symlink():
+                slot_targets.add(os.readlink(src))
+        except OSError:
+            pass
+    daemon_prefix = f"/tmp/codex-daemon-{os.getuid()}/"
+    if target not in slot_targets and not target.startswith(daemon_prefix):
+        return False
+    active = _active_unix_socket_paths()
+    if active is not None:
+        if os.path.realpath(target) in active:
+            return False
+    elif os.path.exists(target):
+        return False
+    try:
+        link.unlink()
+    except OSError as e:
+        log(f"WARN cleanup dangling host control link: {type(e).__name__}: {e}")
+        return False
+    log(f"cleaned dangling host control socket link -> {target}")
+    return True
+
+
 def _slot_unpublish_host_control(host_home=None):
     """Remove the host control-socket symlink iff it points at a slot daemon.
 
@@ -1974,6 +2017,82 @@ def slot_start(slot_id, cfg=None, timeout=60):
     if ok and _slot_active() == slot_id:
         _slot_publish_host_control(slot_id)
     return ok
+
+_SLOT_DAEMON_PROBE = {"ts": 0.0}
+
+
+def _slot_ensure_active_daemon(cfg, st=None, host_home=None):
+    """Keep the active slot daemon alive and host links published.
+
+    Covers cold boot and daemon death: after reboot the host control symlink
+    points into the cleared /tmp, so republishing alone is not enough. When
+    the published host socket is not a live listener, verify the slot daemon
+    and activate the active slot (which starts it and republishes links).
+    """
+    if not _is_slot_backend(cfg):
+        return False
+    act = _slot_active()
+    if not act:
+        return False
+    meta = _load_slot_meta(act)
+    if not meta or not meta.get("enabled", True):
+        return False
+    if _non_official_pause_active(cfg):
+        return False
+    home = Path(host_home) if host_home is not None else Path.home()
+    link = home / ".codex" / "app-server-control" / "app-server-control.sock"
+    active = _active_unix_socket_paths()
+    live = False
+    if link.is_symlink():
+        try:
+            target = os.path.realpath(os.readlink(link))
+            live = (target in active) if active is not None else os.path.exists(target)
+        except OSError:
+            live = False
+    if live:
+        try:
+            return _slot_ensure_host_links(act, host_home=host_home)
+        except Exception as e:
+            log(f"WARN slot ensure host links {act}: {type(e).__name__}: {e}")
+            return False
+    now = time.time()
+    probed = False
+    running = False
+    if now - _SLOT_DAEMON_PROBE["ts"] >= 10:
+        _SLOT_DAEMON_PROBE["ts"] = now
+        probed = True
+        try:
+            running = slot_daemon_running(act, cfg)
+        except Exception as e:
+            log(f"WARN slot {act} daemon probe: {type(e).__name__}: {e}")
+            running = False
+    if not probed:
+        # Avoid spawning bwrap `daemon version` on every poll; retry soon.
+        return False
+    if running:
+        try:
+            return _slot_ensure_host_links(act, host_home=host_home)
+        except Exception as e:
+            log(f"WARN slot ensure host links {act}: {type(e).__name__}: {e}")
+            return False
+    try:
+        _slot_cleanup_stale_host_link(host_home=host_home)
+    except Exception as e:
+        log(f"WARN cleanup stale host link: {type(e).__name__}: {e}")
+    log(f"ACTION active slot {act} daemon not running; starting")
+    try:
+        ok, detail = slot_activate(act, cfg, st, migrate_sessions=[])
+    except Exception as e:
+        log(f"ERROR slot {act} ensure start: {type(e).__name__}: {e}")
+        return False
+    log(f"slot {act} ensure start ok={ok} ({detail})")
+    if not ok:
+        try:
+            _slot_cleanup_stale_host_link(host_home=host_home)
+        except Exception:
+            pass
+    return bool(ok)
+
 
 def _slot_verify_isolation(slot_id, cfg=None):
     """Run in-sandbox probes: machine-id, installation_id, hostname, env."""
@@ -8349,9 +8468,25 @@ def _codex_cmdlines():
             break
     return lines
 
+def _desktop_chatgpt_cmdline(raw):
+    """ChatGPT/Codex desktop app process (or its bundled codex helper)."""
+    low = raw.strip().lower()
+    if not low:
+        return False
+    if "/usr/lib/chatgpt/" in low or "/usr/lib/chatgpt\\" in low:
+        return True
+    m = re.match(r'^"?([^"\s]+)"?', raw.strip())
+    if not m:
+        return False
+    base = os.path.basename(m.group(1)).lower()
+    return base in ("chatgpt", "chatgpt.exe")
+
+
 def codex_client_present():
     """True if any interactive/exec Codex client (not the app-server daemon) runs."""
     for raw in _codex_cmdlines():
+        if _desktop_chatgpt_cmdline(raw):
+            return True
         m = re.match(r'^"?([^"\s]+)"?', raw.strip())
         if not m or os.path.basename(m.group(1)) not in ("codex", "codex.exe"):
             continue
@@ -11850,15 +11985,12 @@ def cycle(st, cfg, from_start=False):
                         f"{type(_e).__name__}: {_e}")
         save_state(st)
     if _is_slot_backend(cfg):
-        # Keep fresh host clients logged in: repair host socket/auth links
-        # if a host client or CC Switch switch replaced them.
-        _act = _slot_active()
-        if _act:
-            try:
-                _slot_ensure_host_links(_act)
-            except Exception as _e:
-                log(f"WARN slot ensure host links {_act}: "
-                    f"{type(_e).__name__}: {_e}")
+        # Keep fresh host clients logged in and alive: repair host socket/auth
+        # links and restart the active slot daemon after reboot/daemon death.
+        try:
+            _slot_ensure_active_daemon(cfg, st)
+        except Exception as _e:
+            log(f"WARN slot ensure active daemon: {type(_e).__name__}: {_e}")
     # Degrade-check signal: a background check (after a switch) found the
     # account degraded / flagged. Mark it and switch away on this cycle.
     _sig = _FLAGGED_SIGNAL.pop("pending", None)
@@ -12273,15 +12405,47 @@ def main():
     DRY_RUN = args.dry_run or os.environ.get("CODEX_WATCH_DRYRUN") == "1"
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     if args.ensure:
+        slot_need = False
+        try:
+            _ecfg = load_config()
+        except Exception:
+            _ecfg = {}
+        if _is_slot_backend(_ecfg):
+            try:
+                _slot_cleanup_stale_host_link()
+            except Exception as e:
+                log(f"WARN ensure cleanup stale host link: {type(e).__name__}: {e}")
+            try:
+                _act_e = _slot_active()
+                _meta_e = _load_slot_meta(_act_e) if _act_e else None
+                _wpid_f = STATE_DIR / "watch.pid"
+                _wpid = int(_wpid_f.read_text().strip()) if _wpid_f.exists() else None
+                _watching = bool(_wpid and _pid_alive(_wpid))
+                _host_sock_live = False
+                _hl = Path.home() / ".codex" / "app-server-control" / "app-server-control.sock"
+                if _hl.is_symlink():
+                    try:
+                        _ht = os.path.realpath(os.readlink(_hl))
+                        _au = _active_unix_socket_paths()
+                        _host_sock_live = (_ht in _au) if _au is not None else os.path.exists(_ht)
+                    except OSError:
+                        pass
+                if (_act_e and _meta_e and _meta_e.get("enabled", True)
+                        and not _watching and not _host_sock_live
+                        and not _non_official_pause_active(_ecfg)
+                        and not slot_daemon_running(_act_e, _ecfg)):
+                    slot_need = True
+            except Exception as e:
+                log(f"WARN ensure slot check: {type(e).__name__}: {e}")
         present = codex_client_present()
         if not present and shutil.which("herdr"):
             try:
                 present = bool(registered_codex_panes())
             except Exception:
                 present = False
-        if present:
+        if present or slot_need:
             started = ensure_service_started()
-            log(f"ensure: codex present, service started={started}")
+            log(f"ensure: codex present={present} slot_need={slot_need} service started={started}")
         else:
             log("ensure: no codex clients, not starting service")
         return 0
@@ -12305,6 +12469,10 @@ def main():
         f"auto_switch={CFG.get('auto_switch')} selection={CFG.get('selection')} "
         f"continue_prompt={CFG.get('continue_prompt')!r}")
     if not args.once:
+        try:
+            _slot_ensure_active_daemon(CFG, st)
+        except Exception as e:
+            log(f"WARN startup slot ensure: {type(e).__name__}: {e}")
         # Force one live quota check on every service start so the display
         # snapshot can never outlive a dead/rotated token across restarts.
         # After that the watcher reuses snapshots/decisions instead of

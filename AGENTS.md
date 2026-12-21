@@ -121,7 +121,12 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   (`_slot_ensure_host_links`), and relay-pause unpublish removes only
   slot-targeted links; runtime
   session monitoring reads the active slot's `codex-home/state_5.sqlite`
-  (host DB in cc-switch mode).
+  (host DB in cc-switch mode). After reboot /tmp sockets vanish: `--ensure`
+  (timer also fires `OnBootSec=10s`) unlinks a dangling slot-targeted host
+  control symlink and starts the service when the active slot daemon is not
+  running; the watcher startup/cycle ensures the active slot daemon is
+  alive (`_slot_ensure_active_daemon`, restarting via `slot_activate`) and
+  counts the ChatGPT/Codex desktop app as a client (`codex_client_present`).
 - `SlotRunner` (bwrap): `--ro-bind / /`, writable `$HOME` and `/tmp`, slot
   `codex-home` bind, `--ro-bind <slot>/machine-id /etc/machine-id`,
   `--ro-bind <slot>/dbus /var/lib/dbus` (host `/var/lib/dbus/machine-id` is a

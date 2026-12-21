@@ -2,6 +2,7 @@
 Description=Start codex-auto-switch when Codex is running (on-demand)
 
 [Timer]
+OnBootSec=10s
 OnCalendar=minutely
 Unit=codex-auto-switch-ensure.service
 Persistent=true
