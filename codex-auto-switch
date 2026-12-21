@@ -2765,9 +2765,13 @@ def _slot_flatten_fork_rollout(home, thread_id):
     paginated history then stops at the fork point (only the tail segment
     shows). Resolving the history_base chain here and writing one file
     (base segment + each fork segment minus its duplicate session_meta)
-    restores the full logical history. Returns (ok, flat_path_or_None, err):
-    ok=True with flat None means the rollout was already a plain base file.
-    Any failure leaves the copied lineage and threads row untouched.
+    restores the full logical history. Segments are cut by
+    end_ordinal_exclusive when available (creator stripping during
+    migration can drift byte offsets off line boundaries; ordinals are
+    immune), falling back to end_byte_offset otherwise. Returns
+    (ok, flat_path_or_None, err): ok=True with flat None means the rollout
+    was already a plain base file. Any failure leaves the copied lineage
+    and threads row untouched.
     """
     home = Path(home)
     db = home / "state_5.sqlite"
@@ -2797,39 +2801,76 @@ def _slot_flatten_fork_rollout(home, thread_id):
                 _tid, rid = _rollout_file_ids(p)
                 if rid and rid not in idx:
                     idx[rid] = p
-    def _first_len(p):
+    def _line_count(p):
+        n = 0
         with open(p, "rb") as fh:
-            return len(fh.readline())
-    ranges = []
+            for _raw in fh:
+                n += 1
+        return n
+    def _lines_within_bytes(p, byte_limit):
+        pos = 0
+        n = 0
+        with open(p, "rb") as fh:
+            for raw in fh:
+                if pos + len(raw) > byte_limit:
+                    raise ValueError("history_base offset not at a line boundary")
+                pos += len(raw)
+                n += 1
+                if pos == byte_limit:
+                    break
+        return n
+    ranges = []  # (path, start_line_idx, end_line_idx_exclusive)
     seen = set()
-    def _collect(path, limit):
+    def _collect(path, ord_limit, byte_limit):
         rp = os.path.realpath(str(path))
         if rp in seen:
             raise ValueError("lineage cycle")
         seen.add(rp)
-        size = path.stat().st_size
-        end = size if limit is None else int(limit)
-        if end < 0 or end > size:
-            raise ValueError(f"history_base end_byte_offset out of range: {end} > {size}")
         m = _first_session_meta_payload(path)
         h = m.get("history_base") if isinstance(m.get("history_base"), dict) else {}
-        if h and isinstance(h.get("end_byte_offset"), int) and str(h.get("thread_id") or ""):
+        total = _line_count(path)
+        if h and str(h.get("thread_id") or ""):
             parent = idx.get(str(h["thread_id"]))
             if parent is None:
                 raise ValueError(f"lineage parent missing: {h['thread_id']}")
-            _collect(parent, int(h["end_byte_offset"]))
-            ranges.append((path, _first_len(path), end))
+            p_ord = h.get("end_ordinal_exclusive")
+            p_byte = h.get("end_byte_offset")
+            _collect(parent,
+                     p_ord if isinstance(p_ord, int) else None,
+                     p_byte if isinstance(p_byte, int) else None)
+            if ord_limit is not None and isinstance(p_ord, int):
+                take = ord_limit - int(p_ord)
+            elif byte_limit is not None:
+                take = _lines_within_bytes(path, int(byte_limit))
+            else:
+                take = total
+        elif ord_limit is not None:
+            take = int(ord_limit)
+        elif byte_limit is not None:
+            take = _lines_within_bytes(path, int(byte_limit))
         else:
-            ranges.append((path, 0, end))
+            take = total
+        if take < 0 or take > total:
+            raise ValueError(f"lineage segment out of range: take={take} lines={total} path={path.name}")
+        ranges.append((path, 0, take))
     try:
-        _collect(final, None)
+        _collect(final, None, None)
     except Exception as e:
         return False, None, f"{type(e).__name__}: {e}"
-    total = sum(end - start for _p, start, end in ranges)
+    def _range_bytes(path, start, end):
+        n = 0
+        with open(path, "rb") as fh:
+            for i, raw in enumerate(fh):
+                if start <= i < end:
+                    n += len(raw)
+        return n
+    total_bytes = 0
+    for _i, (path, start, end) in enumerate(ranges):
+        total_bytes += _range_bytes(path, start if _i == 0 else start + 1, end)
     flat_name = re.sub(r"_[0-9a-fA-F-]{36}(\.jsonl)$", r"\1", final.name)
     flat = final.parent / flat_name
     if flat.exists():
-        if flat.stat().st_size == total:
+        if flat.stat().st_size == total_bytes:
             _ok_upd, _err_upd = _slot_repoint_rollout(db, thread_id, flat)
             return (_ok_upd, str(flat) if _ok_upd else None, _err_upd)
         return False, None, f"flatten target exists with different size: {flat}"
@@ -2837,21 +2878,15 @@ def _slot_flatten_fork_rollout(home, thread_id):
     written = 0
     try:
         with open(tmp, "wb") as out:
-            for path, start, end in ranges:
-                pos = start
+            for seg_i, (path, start, end) in enumerate(ranges):
+                eff_start = start if seg_i == 0 else start + 1
                 with open(path, "rb") as fh:
-                    fh.seek(start)
-                    while pos < end:
-                        raw = fh.readline()
-                        if not raw:
-                            raise ValueError("unexpected EOF in lineage segment")
-                        if pos + len(raw) > end:
-                            raise ValueError("history_base offset not at a line boundary")
-                        json.loads(raw)
-                        out.write(raw)
-                        written += len(raw)
-                        pos += len(raw)
-        if written != total:
+                    for i, raw in enumerate(fh):
+                        if eff_start <= i < end:
+                            json.loads(raw)
+                            out.write(raw)
+                            written += len(raw)
+        if written != total_bytes:
             raise ValueError("flatten size mismatch")
         os.replace(tmp, flat)
     except Exception as e:
@@ -3068,12 +3103,14 @@ def slot_migrate_session(src_slot, dst_slot, session_id, cfg=None):
     # the full history instead of stopping at the fork point. Failures keep
     # the copied lineage untouched and only warn.
     result["flattened"] = {}
+    result["flatten_failed"] = []
     result["projection_reset"] = []
     for _mid in list(result.get("migrated_ids") or []):
         _okf, _flat, _errf = _slot_flatten_fork_rollout(dst_home, _mid)
         if _flat:
             result["flattened"][_mid] = _flat
         if not _okf:
+            result["flatten_failed"].append(_mid)
             log(f"WARN slot migrate flatten {str(_mid)[:8]}: {_errf} (keeping copied lineage)")
         if _slot_reset_thread_projection(dst_home, _mid):
             result["projection_reset"].append(_mid)
@@ -3201,45 +3238,63 @@ def _slot_find_migration_source(session_id, dst_slot, preferred=None):
     return best or preferred
 
 
-def _slot_closed_sessions_for_migration(src_slot, dst_slot, cfg=None):
-    """Closed thread ids in src worth syncing into dst on a switch.
+def _slot_thread_rows(home):
+    """{thread_id: (id, rollout_path, updated_at_ms, archived)} for a home."""
+    db = Path(home) / "state_5.sqlite"
+    if not db.exists():
+        return {}
+    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    try:
+        cols = {r[1] for r in con.execute("PRAGMA table_info(threads)")}
+        upd = ("updated_at_ms" if "updated_at_ms" in cols
+               else "CAST(updated_at AS INTEGER) * 1000")
+        arch = "archived" if "archived" in cols else "0"
+        rows = con.execute(
+            f"SELECT id, rollout_path, {upd}, {arch} FROM threads").fetchall()
+    finally:
+        con.close()
+    return {str(r[0]): r for r in rows}
 
-    Non-archived threads updated within slot_migrate_closed_window_days
-    (0 = all) whose destination copy is absent or older, so repeat switches
-    only copy what changed and a destination's newer continuation is never
-    downgraded by an older source copy. Caller must have stopped the source
-    daemon (slot_activate order) so rollouts are not being written.
+def _slot_syncable_closed_sessions(dst_slot, cfg=None, window_days=None):
+    """Closed thread ids worth syncing into dst from anywhere.
+
+    Union over host + every sharing slot: for each thread the newest copy
+    wins (by updated_at_ms); archived newest copies and copies older than
+    slot_migrate_closed_window_days (0 = all; explicit window_days overrides)
+    are skipped, as are threads whose destination copy is already as new.
+    Repeat runs therefore only copy what changed, and a destination's newer
+    continuation is never downgraded by an older source copy. The migrate
+    loop re-resolves the newest source per session, so the destination ends
+    up with the freshest copy regardless of which slot held it.
     """
     cfg = cfg if isinstance(cfg, dict) else (CFG or {})
-    if not src_slot or src_slot == "host" or src_slot == dst_slot:
-        return []
-    try:
-        days = int(cfg.get("slot_migrate_closed_window_days", 30))
-    except Exception:
-        days = 30
-    cutoff_ms = int((time.time() - days * 86400) * 1000) if days > 0 else 0
-    def _thread_rows(db):
-        if not db.exists():
-            return {}
-        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    if window_days is None:
         try:
-            cols = {r[1] for r in con.execute("PRAGMA table_info(threads)")}
-            upd = ("updated_at_ms" if "updated_at_ms" in cols
-                   else "CAST(updated_at AS INTEGER) * 1000")
-            arch = "archived" if "archived" in cols else "0"
-            rows = con.execute(
-                f"SELECT id, rollout_path, {upd}, {arch} FROM threads").fetchall()
-        finally:
-            con.close()
-        return {str(r[0]): r for r in rows}
+            window_days = int(cfg.get("slot_migrate_closed_window_days", 30))
+        except Exception:
+            window_days = 30
+    cutoff_ms = int((time.time() - window_days * 86400) * 1000) if window_days > 0 else 0
     try:
-        src_rows = _thread_rows(_slot_home(src_slot) / "state_5.sqlite")
-        dst_rows = _thread_rows(_slot_home(dst_slot) / "state_5.sqlite")
+        dst_rows = _slot_thread_rows(_slot_home(dst_slot))
     except Exception as e:
-        log(f"WARN slot closed-session scan {src_slot}->{dst_slot}: {type(e).__name__}: {e}")
+        log(f"WARN slot sync scan dst={dst_slot}: {type(e).__name__}: {e}")
         return []
+    best = {}
+    for src in ["host"] + list(_slot_ids()):
+        if src == dst_slot or not _slot_migration_allowed(src, dst_slot, cfg):
+            continue
+        home = (Path.home() / ".codex") if src == "host" else _slot_home(src)
+        try:
+            rows = _slot_thread_rows(home)
+        except Exception as e:
+            log(f"WARN slot sync scan src={src}: {type(e).__name__}: {e}")
+            continue
+        for sid, row in rows.items():
+            upd_ms = int(row[2] or 0)
+            if sid not in best or upd_ms >= int(best[sid][2] or 0):
+                best[sid] = row
     out = []
-    for sid, row in src_rows.items():
+    for sid, row in best.items():
         _id, rollout_path, upd_ms, archived = row
         if archived:
             continue
@@ -3291,8 +3346,14 @@ def _slot_collect_open_sessions(st=None):
     return out
 
 
-def slot_activate(slot_id, cfg=None, st=None, migrate_sessions=()):
-    """Single-active switch: stop old slot -> migrate sessions -> start new slot."""
+def slot_activate(slot_id, cfg=None, st=None, migrate_sessions=(), migrate_closed=False):
+    """Single-active switch: stop old slot -> migrate sessions -> start new slot.
+
+    migrate_closed=True additionally syncs the union of closed threads from
+    host + all sharing slots (slot_migrate_closed_on_switch/window apply);
+    every switch path that represents a user-visible account switch passes
+    it so no caller can strand closed sessions in the old slot.
+    """
     cfg = cfg if cfg is not None else (CFG or {})
     meta = _load_slot_meta(slot_id)
     if meta is None:
@@ -3315,7 +3376,12 @@ def slot_activate(slot_id, cfg=None, st=None, migrate_sessions=()):
         # Ensure no lingering old-slot process remains.
         if _slot_proc_pids(old):
             _slot_kill_pids(_slot_proc_pids(old), grace=8)
-    for sid in migrate_sessions:
+    _effective = list(migrate_sessions)
+    if (migrate_closed and old and old != slot_id
+            and cfg.get("slot_migrate_closed_on_switch", True)
+            and _slot_share_sessions(slot_id, cfg)):
+        _effective.extend(_slot_syncable_closed_sessions(slot_id, cfg))
+    for sid in dict.fromkeys(_effective):
         if not sid or old == slot_id:
             continue
         try:
@@ -3509,7 +3575,7 @@ def cmd_slot(args):
     cfg = load_config()
     CFG = cfg
     if not args:
-        print("用法: codex-auto-switch slot init|add|import-host|list|inspect|verify|start|stop|activate|update ...", file=sys.stderr)
+        print("用法: codex-auto-switch slot init|add|import-host|list|inspect|verify|start|stop|activate|update|sync ...", file=sys.stderr)
         return 2
     cmd = args[0]
     rest = args[1:]
@@ -3701,17 +3767,107 @@ def cmd_slot(args):
                 print("meta errors:", "; ".join(errs))
             print(f"isolation ok={probe['ok']} checks={probe['checks']}")
         return 0 if probe["ok"] and not errs else 1
+    if cmd == "sync":
+        # Sync the union of closed sessions (host + sharing slots, newest
+        # copy per thread) into a slot without switching accounts.
+        # Default target is the active slot; --all ignores the recency
+        # window. When the target is active, the watcher + its daemon are
+        # stopped for the duration (single-writer) and restarted after.
+        _dst = _opt("--slot") or (pos[0] if pos else None) or _slot_active()
+        if not _dst or not SLOT_ID_RE.match(str(_dst)):
+            print("用法: slot sync [<slot-id>|--slot <slot-id>] [--all] [--dry-run]", file=sys.stderr)
+            return 2
+        if _load_slot_meta(_dst) is None:
+            print(f"槽位不存在: {_dst}", file=sys.stderr)
+            return 1
+        _ids = _slot_syncable_closed_sessions(
+            _dst, cfg, window_days=0 if _flag("--all") else None)
+        _ids = list(dict.fromkeys(_ids + _slot_collect_open_sessions()))
+        if _flag("--dry-run"):
+            print(json.dumps({"slot": _dst, "dry_run": True,
+                              "count": len(_ids), "sessions": _ids},
+                             indent=1, ensure_ascii=False))
+            return 0
+        _was_active = (_slot_active() == _dst)
+        _watcher_stopped = False
+        def _restart_watcher():
+            if _watcher_stopped:
+                try:
+                    run(["systemctl", "--user", "start", "codex-auto-switch.timer"], timeout=60)
+                except Exception:
+                    pass
+        if _was_active:
+            for _unit in ("codex-auto-switch.timer", "codex-auto-switch.service"):
+                try:
+                    _r = run(["systemctl", "--user", "stop", _unit], timeout=60)
+                    _watcher_stopped = _watcher_stopped or _r.returncode == 0
+                except Exception:
+                    pass
+            if slot_daemon_running(_dst, cfg):
+                if not slot_stop(_dst, cfg) or slot_daemon_running(_dst, cfg):
+                    print(f"slot sync 中止: 目标槽位 {_dst} 守护未停下", file=sys.stderr)
+                    _restart_watcher()
+                    return 1
+        _rows_cache = {}
+        def _rows_for(_slot):
+            if _slot not in _rows_cache:
+                _h = (Path.home() / ".codex") if _slot == "host" else _slot_home(_slot)
+                try:
+                    _rows_cache[_slot] = _slot_thread_rows(_h)
+                except Exception:
+                    _rows_cache[_slot] = {}
+            return _rows_cache[_slot]
+        _dst_rows = _rows_for(_dst)
+        _done, _failed, _skipped = [], [], 0
+        _flattened_repair = []
+        try:
+            for _i, _sid in enumerate(_ids):
+                _src = _slot_find_migration_source(_sid, _dst, preferred=_slot_active())
+                if not _src or _src == _dst or not _slot_migration_allowed(_src, _dst, cfg):
+                    _skipped += 1
+                    continue
+                _srow = _rows_for(_src).get(_sid)
+                _drow = _dst_rows.get(_sid)
+                if (_srow and _drow
+                        and int(_drow[2] or 0) >= int(_srow[2] or 0)):
+                    _skipped += 1
+                    continue
+                _res = slot_migrate_session(_src, _dst, _sid, cfg=cfg)
+                if _res.get("ok"):
+                    _done.append(_sid)
+                else:
+                    _failed.append((_sid, _res.get("error") or "unknown error"))
+                if (_i + 1) % 20 == 0:
+                    print(f"  已同步 {_i + 1}/{len(_ids)} …", flush=True)
+            # Repair pass: flatten any fork-chain rollout now present in the
+            # destination (e.g. migrated earlier but flattening failed then),
+            # resetting its projection. Already-flat threads are untouched.
+            if _slot_share_sessions(_dst, cfg):
+                for _tid in list(_slot_thread_rows(_slot_home(_dst)).keys()):
+                    _okf, _flat, _errf = _slot_flatten_fork_rollout(_slot_home(_dst), _tid)
+                    if _flat:
+                        _flattened_repair.append(_tid)
+                        _slot_reset_thread_projection(_slot_home(_dst), _tid)
+                    elif not _okf:
+                        log(f"WARN slot sync flatten repair {str(_tid)[:8]}: {_errf}")
+                if _flattened_repair:
+                    print(f"  已拼平修复 fork 链 {len(_flattened_repair)} 条 …", flush=True)
+        finally:
+            if _was_active:
+                _ok_act, _det_act = slot_activate(_dst, cfg, None, migrate_sessions=[])
+                print(f"slot sync: 槽位 {_dst} 已重新激活={_ok_act} ({_det_act})")
+                _restart_watcher()
+        print(json.dumps({"slot": _dst, "synced": len(_done), "skipped": _skipped,
+                          "flattened_repair": len(_flattened_repair),
+                          "failed": _failed}, ensure_ascii=False, indent=1))
+        return 0 if not _failed else 1
     if cmd == "activate":
         if not pos:
             print("用法: slot activate <slot-id> [--json]", file=sys.stderr)
             return 2
-        _migrate = _slot_collect_open_sessions()
-        _cur = _slot_active()
-        if (cfg.get("slot_migrate_closed_on_switch", True)
-                and _slot_migration_allowed(_cur, pos[0], cfg)):
-            _migrate += _slot_closed_sessions_for_migration(_cur or "", pos[0], cfg)
         ok, detail = slot_activate(pos[0], cfg, st=None,
-                                   migrate_sessions=_migrate)
+                                   migrate_sessions=_slot_collect_open_sessions(),
+                                   migrate_closed=True)
         print(json.dumps({"ok": ok, "detail": detail}, ensure_ascii=False) if "--json" in rest
               else (f"已激活 {pos[0]}" if ok else f"激活失败: {detail}"), file=sys.stdout if ok else sys.stderr)
         return 0 if ok else 1
@@ -6980,6 +7136,7 @@ def switch_and_resume(candidate, pane_ids, st, cfg, previous_email="", exec_sess
     safe_handoffs = {}
     if slot_mode:
         migrate = []
+        _migrate_closed = False
         _src_active = _slot_active()
         _share_ok = _slot_migration_allowed(_src_active, candidate["id"], cfg)
         if cfg.get("slot_migrate_sessions_on_switch", True) and _share_ok:
@@ -6993,11 +7150,10 @@ def switch_and_resume(candidate, pane_ids, st, cfg, previous_email="", exec_sess
             # their threads migrated too, or `codex resume <id>` in the
             # destination slot fails with "No saved session found".
             migrate.extend(_slot_collect_open_sessions(st))
-            # Sharing switch also syncs recently closed threads so the
-            # destination's session list matches (source copies stay put).
-            if cfg.get("slot_migrate_closed_on_switch", True) and _src_active:
-                migrate.extend(_slot_closed_sessions_for_migration(
-                    _src_active, candidate["id"], cfg))
+            # Sharing switch also syncs closed threads (union over host +
+            # all sharing slots, expanded centrally in slot_activate via
+            # migrate_closed) so the destination's session list matches.
+            _migrate_closed = True
         elif cfg.get("slot_migrate_sessions_on_switch", True) and not _share_ok:
             # Isolated destination (or isolated source): carry nothing — no
             # raw copy and no summary. Panes/exec start fresh separate
@@ -7039,7 +7195,8 @@ def switch_and_resume(candidate, pane_ids, st, cfg, previous_email="", exec_sess
                 safe_handoffs[sid] = _slot_session_handoff_summary(active, sid)
             log(f"slot safe handoff: captured {len(safe_handoffs)} plain-text summaries (no raw session/state copy)")
         _ok_act, _detail_act = slot_activate(
-            candidate["id"], cfg, st, migrate_sessions=list(dict.fromkeys(migrate)))
+            candidate["id"], cfg, st, migrate_sessions=list(dict.fromkeys(migrate)),
+            migrate_closed=_migrate_closed)
         switch_rc = 0 if _ok_act else 1
         switch_detail = f"slot:{_detail_act}"
         r = None
@@ -8146,13 +8303,9 @@ def cmd_switch(args):
         return 0
     slot_mode = _is_slot_backend(cfg)
     if slot_mode:
-        _migrate = _slot_collect_open_sessions()
-        _cur = _slot_active()
-        if (cfg.get("slot_migrate_closed_on_switch", True)
-                and _slot_migration_allowed(_cur, pid, cfg)):
-            _migrate += _slot_closed_sessions_for_migration(_cur or "", pid, cfg)
         ok, detail = slot_activate(pid, cfg, None,
-                                   migrate_sessions=_migrate)
+                                   migrate_sessions=_slot_collect_open_sessions(),
+                                   migrate_closed=True)
         if not ok:
             print(f"切换失败: {detail}", file=sys.stderr)
             return 1
@@ -11291,7 +11444,8 @@ def _tui_switch_worker(holder, provider_id, email):
         cfg = load_config()
         if _is_slot_backend(cfg):
             ok, detail = slot_activate(str(provider_id), cfg, None,
-                                       migrate_sessions=_slot_collect_open_sessions())
+                                       migrate_sessions=_slot_collect_open_sessions(),
+                                       migrate_closed=True)
             if not ok:
                 holder["error"] = detail
                 holder["result"] = ("err", str(detail)[:160])

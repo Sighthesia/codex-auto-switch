@@ -551,7 +551,7 @@ act_calls = []
 handoff_calls = []
 exec_calls = []
 try:
-    def _fake_activate(sid, cfg, st, migrate_sessions=()):
+    def _fake_activate(sid, cfg, st, migrate_sessions=(), migrate_closed=False):
         act_calls.append(list(migrate_sessions))
         return True, "ok"
     cas.slot_activate = _fake_activate

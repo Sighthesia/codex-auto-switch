@@ -235,9 +235,13 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   switch runs only when both sides share (host source counts as sharing);
   switching to/from a non-sharing slot copies nothing and carries no
   summary — panes/exec start fresh separate conversations there. Sharing
-  switches also sync recently closed threads (`slot_migrate_closed_on_switch`,
+  switches also sync closed threads: the union over host + all sharing
+  slots, newest copy per thread (`slot_activate(migrate_closed=True)` from
+  every user-visible switch path; `slot_migrate_closed_on_switch`,
   `slot_migrate_closed_window_days` with 0=all; archived skipped,
-  destination-newer copies win, source copies always kept). Every migrated
+  destination-newer copies win, source copies always kept). The same union
+  sync runs without switching via `slot sync [--slot <id>] [--all]
+  [--dry-run]` (stops watcher+daemon while the active slot is the target). Every migrated
   thread's fork chain is flattened into a single rollout file in the
   destination (`_slot_flatten_fork_rollout`; failure keeps the copied
   lineage and only warns) and its `thread_history` projection is reset, so
