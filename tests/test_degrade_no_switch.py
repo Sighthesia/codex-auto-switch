@@ -43,7 +43,7 @@ assert deg._extract_kind(["gpt-6.3-astra", "full"]) == ("full", ["gpt-6.3-astra"
 cas.CONFIG_FILE = CONFIG
 cas.current_provider_id = lambda: "slot-06"
 cas._degrade_script_path = lambda: "/tmp/fake-degrade.py"
-cas._degrade_gate_acquire = lambda cfg, trg: (None, None)
+cas._degrade_gate_acquire = lambda cfg, trg, key=None: (None, None)
 cas._degrade_gate_release = lambda lf: None
 recorded = []
 cas._record_account_flag = lambda pid, reason, cfg=None: recorded.append((pid, reason)) or True

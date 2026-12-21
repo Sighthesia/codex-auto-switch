@@ -74,12 +74,16 @@ usage limit, restart the Codex app-server daemon, and resume Herdr panes.
   renders results (`format_check_evidence_rich`, `_verdict_ui`); TUI
   settings rows come from the helper's `--describe` schema. Edit detection
   methods/params here without touching the watcher/TUI; override the path
-  with `CODEX_AUTO_SWITCH_DEGRADE`. Checks share a cross-process lock
-  (`degrade-check.lock`) and `degrade-check-last.json` rate limit
-  (`degrade_check_min_interval_sec`, default 900 s), both enforced by the
-  main gate and by the helper when run directly; probes are serial with
-  `degrade_check_request_interval_sec` (default 2 s) between requests, and
-  skipped checks make no requests (helper exit code 3).
+  with `CODEX_AUTO_SWITCH_DEGRADE`. Checks use per-account locks/timestamps
+  (`degrade-check-<slot>.lock` / `-last.json`, default legacy files for
+  non-slot) and per-account `degrade_check_min_interval_sec` (default 900 s)
+  plus a global permit pool capped by `degrade_check_max_concurrent` (default
+  2), so different slots check concurrently while the same slot stays
+  single-flight; enforced by the main gate and by the helper when run
+  directly. Probe starts are paced globally across processes by
+  `degrade_check_request_interval_sec` (default 2 s), and skipped checks make
+  no requests (helper exit code 3). `check --all-slots` runs all enabled,
+  token-ready slots concurrently and prints a summary.
 - `packaging/macos/*.plist`, `packaging/windows/install.ps1` — macOS
   launchd and Windows Task Scheduler equivalents of the on-demand setup.
   Platform differences (locking, client-process detection, notifications,

@@ -22,14 +22,20 @@ capacity，直接判降智（高思考强度探针可捕获 disabled 探测恢�
   `--source pi` 走 Skill 原路径（`pi auth print-bearer-token` + pi auth.json）。
   实测 pi 账号是 CC Switch 默认账号、与当前 Codex provider 不是同一账号，
   故默认不用 pi。结果按 account_id 尾缀标记并尽量映射回 CC Switch 邮箱。
-- 串行：同一时刻只发一个请求（检测期间 in-flight = 1），禁止并发探针。
-  相邻探针请求间隔 `degrade_check_request_interval_sec`（默认 2s）。
-- 跨进程单飞与限频：主工具与独立脚本共用 `STATE_DIR/degrade-check.lock`
-  非阻塞文件锁和 `degrade-check-last.json` 启动时间戳；任何入口
-  （看门狗/TUI/CLI/直接调用脚本）在已有检测进行中或距上次启动不足
-  `degrade_check_min_interval_sec`（默认 900s）时直接跳过（脚本退出码 3），
-  不产生任何网络请求。父进程持锁并通过 `pass_fds` 传给子进程，父进程异常退出
-  时锁仍由子进程持有至结束。
+- 每个检测内部串行：同一账号检测期间同一时刻只发一个请求（in-flight = 1），
+  不同账号可并发检测（默认最多 `degrade_check_max_concurrent=2` 个）。
+  相邻探针请求启动间隔 `degrade_check_request_interval_sec`（默认 2s）为跨进程
+  全局节拍（共享 `probe-pace.json` 预约），避免并发放大出口速率。
+- 按账号单飞与限频：主工具与独立脚本按账号（slot id；非 slot 后端为 default）
+  共用 `STATE_DIR/degrade-check-<账号>.lock` 与 `degrade-check-<账号>-last.json`
+  （default 保留旧文件名 `degrade-check.lock`/`degrade-check-last.json`）。同一账号
+  检测中或距上次启动不足 `degrade_check_min_interval_sec`（默认 900s）跳过；
+  不同账号互不阻塞。所有账号共用并发许可池（`degrade-check-permit-<n>.lock`，
+  上限 `degrade_check_max_concurrent` 默认 2，范围 1–8），达到上限时跳过
+  （脚本退出码 3），不产生任何网络请求。父进程持锁/许可并通过 `pass_fds` 传给
+  子进程，父进程异常退出时锁仍由子进程持有至结束。`check --all-slots` 预筛
+  启用且有 access_token 的槽位，按并发上限调度并汇总各槽位结论；停用/缺令牌/
+  失败只影响该槽位。
 - 自动检测只在切号成功后触发一次，模型来自 `degrade_check_models`：
   非空时用勾选的一个或多个模型（均配 luna 对照），空时自动挑最新代旗舰；
   守护进程内后台单飞执行，不阻塞切号/续跑；手动 CLI 切号在终端同步跑完
@@ -51,8 +57,9 @@ capacity，直接判降智（高思考强度探针可捕获 disabled 探测恢�
 | `degrade_check_models` | `[]` | 检测模型列表（可多选，均配 luna 对照；空=自动最新旗舰） |
 | `degrade_check_model` | `null` | 旧单模型键（仍兼容，加载时迁移进 models） |
 | `degrade_check_runs` | `2` | 指纹采样条数 1–3（3 才有置信分） |
-| `degrade_check_min_interval_sec` | `900` | 跨进程检测启动最小间隔（0 关闭） |
-| `degrade_check_request_interval_sec` | `2` | 相邻探针请求最小间隔秒数（0 关闭） |
+| `degrade_check_min_interval_sec` | `900` | 单账号检测启动最小间隔（0 关闭；不同账号互不影响） |
+| `degrade_check_max_concurrent` | `2` | 同时检测的账号数上限 1–8（全局并发许可池） |
+| `degrade_check_request_interval_sec` | `2` | 相邻探针请求启动的全局最小间隔秒数（0 关闭） |
 
 ## 架构解耦
 
@@ -78,6 +85,7 @@ codex-auto-switch check fingerprint <模型...> [--runs N] [--no-control]
 codex-auto-switch check capability [模型...]
 codex-auto-switch check persistent      # 仅持久化模式层（astra ≥ 6.3, effort=disabled + high）
 codex-auto-switch check full [模型...] [--runs N]
+codex-auto-switch check --all-slots [层/参数...]   # 并发检测全部启用且有令牌的槽位并汇总
 codex-auto-switch-degrade --plan --level full --trigger tui-manual --json
 codex-auto-switch-degrade --plan --layers audio,fingerprint --json
 # 通用: --source codex|pi  --json  --out FILE  --no-save  --progress
@@ -180,3 +188,5 @@ codex-auto-switch-degrade --plan --layers audio,fingerprint --json
       （`--slot slot-01 audio` 与 `audio --slot slot-01` 等价）。单测
       `tests/test_degrade_no_switch.py` 覆盖 CLI/TUI worker 不切换、目标槽位标记与
       层参数解析；全量 tests 通过。
+
+- [x] AC-18 多账号并发检测：按账号独立锁/时间戳与最小间隔，不同槽位可同时检测；全局并发上限 `degrade_check_max_concurrent`（默认 2，TUI 设置行与 config 校验 1–8）；探针启动全局跨进程节拍 `degrade_check_request_interval_sec`；`check --all-slots` 并发调度启用且有令牌的槽位并汇总（停用/缺令牌/失败单独跳过，判降智仅标注该槽位）。`tests/test_degrade_concurrent.py` 覆盖同/异账号锁、并发上限与释放、独立限频、跨进程探针节拍、批量调度汇总与标志，`tests/test_degrade_gate.py` 更新；py_compile 与全量 tests 通过。

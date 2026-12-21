@@ -78,6 +78,7 @@ DEGRADE_DEFAULTS = {
     "degrade_check_runs": 2,
     "degrade_check_proxy": None,
     "degrade_check_min_interval_sec": 900,
+    "degrade_check_max_concurrent": 2,
     "degrade_check_request_interval_sec": 2,
     # Slot-mode proxy policy: resolve_slot_target fail-closes on
     # proxy_mode=shared without slot_shared_proxy_url, so the helper must
@@ -106,6 +107,8 @@ _AUDIO_DATA_URL = None
 DEGRADE_LOCK_FILE = STATE_DIR / "degrade-check.lock"
 DEGRADE_LAST_FILE = STATE_DIR / "degrade-check-last.json"
 DEGRADE_ENV_LOCKED = "CODEX_AUTO_SWITCH_DEGRADE_LOCKED"
+_PROBE_PACE_FILE = STATE_DIR / "probe-pace.json"
+_PROBE_PACE_LOCK_FILE = STATE_DIR / ".probe-pace.lock"
 
 
 def _canonical_layers(value):
@@ -162,7 +165,10 @@ def describe():
              "default": 2, "label": {"zh": "指纹采样数", "en": "Fingerprint samples"}},
             {"key": "degrade_check_min_interval_sec", "type": "int", "min": 0, "max": 86400,
              "step": 60, "default": 900,
-             "label": {"zh": "检测最小间隔(s)", "en": "Min check interval (s)"}},
+             "label": {"zh": "单账号检测最小间隔(s)", "en": "Per-account min check interval (s)"}},
+            {"key": "degrade_check_max_concurrent", "type": "int", "min": 1, "max": 8,
+             "step": 1, "default": 2,
+             "label": {"zh": "并发检测上限", "en": "Max concurrent checks"}},
             {"key": "degrade_check_request_interval_sec", "type": "int", "min": 0, "max": 60,
              "step": 1, "default": 2,
              "label": {"zh": "探针请求间隔(s)", "en": "Probe request spacing (s)"}},
@@ -219,6 +225,7 @@ def _load_config(path=None):
             and 0 < float(gw_timeout) <= 60:
         cfg["slot_gateway_health_timeout_sec"] = float(gw_timeout)
     for key, lo, hi in (("degrade_check_min_interval_sec", 0, 86400),
+                        ("degrade_check_max_concurrent", 1, 8),
                         ("degrade_check_request_interval_sec", 0, 60)):
         v = raw.get(key)
         if isinstance(v, int) and not isinstance(v, bool) and lo <= v <= hi:
@@ -267,61 +274,135 @@ def _acquire_file_lock(fh):
         return False
 
 
-def _last_check_started_at():
+def _gate_key(key=None):
+    k = str(key or "").strip()
+    if not k or k == "default":
+        return "default"
+    k = re.sub(r"[^A-Za-z0-9._-]+", "_", k).strip("._-")[:64]
+    return k or "default"
+
+
+def _gate_paths(key=None):
+    """Per-account lock + timestamp paths (default keeps legacy filenames)."""
+    k = _gate_key(key)
+    if k == "default":
+        return DEGRADE_LOCK_FILE, DEGRADE_LAST_FILE
+    return (STATE_DIR / f"degrade-check-{k}.lock",
+            STATE_DIR / f"degrade-check-{k}-last.json")
+
+
+def _max_concurrent_checks(cfg):
     try:
-        d = json.loads(DEGRADE_LAST_FILE.read_text(encoding="utf-8"))
+        v = int((cfg or {}).get("degrade_check_max_concurrent",
+                                 DEGRADE_DEFAULTS["degrade_check_max_concurrent"]))
+    except (TypeError, ValueError):
+        v = DEGRADE_DEFAULTS["degrade_check_max_concurrent"]
+    return max(1, min(8, v))
+
+
+class _CheckGate:
+    """Holds the per-account lock plus a global concurrency permit."""
+
+    def __init__(self, files, key):
+        self.files = list(files)
+        self.key = key
+
+    def fds(self):
+        if os.name != "posix":
+            return ()
+        out = []
+        for f in self.files:
+            try:
+                out.append(f.fileno())
+            except Exception:
+                pass
+        return tuple(out)
+
+    def close(self):
+        for f in reversed(self.files):
+            try:
+                f.close()
+            except OSError:
+                pass
+
+
+def _last_check_started_at(path=None):
+    p = Path(path) if path else DEGRADE_LAST_FILE
+    try:
+        d = json.loads(p.read_text(encoding="utf-8"))
         return float(d.get("started_at") or 0)
     except Exception:
         return 0.0
 
 
-def _write_check_started(trigger):
+def _write_check_started(trigger, path=None):
+    p = Path(path) if path else DEGRADE_LAST_FILE
     try:
         STATE_DIR.mkdir(parents=True, exist_ok=True)
-        tmp = DEGRADE_LAST_FILE.with_suffix(".json.tmp")
+        tmp = p.with_name(p.name + f".tmp.{os.getpid()}")
         tmp.write_text(json.dumps({"started_at": time.time(), "trigger": trigger},
                                   ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, DEGRADE_LAST_FILE)
+        os.replace(tmp, p)
     except Exception:
         pass
 
 
-def _check_gate_acquire(cfg, trigger):
-    """Cross-process single-flight lock + minimum interval between checks.
+def _check_gate_acquire(cfg, trigger, key=None):
+    """Per-account single-flight + per-account minimum interval + global
+    concurrency cap. Returns (gate, None) or (None, skip_reason).
 
-    Returns (lock_fh, None) or (None, skip_reason). When the parent tool
-    already holds the lock and reserved the start timestamp it passes
-    DEGRADE_ENV_LOCKED so the child inherits that decision."""
+    Different accounts (slot ids) can run at the same time up to
+    `degrade_check_max_concurrent`; the same account is still rejected. When
+    the parent tool already holds the gate and reserved the start timestamp
+    it passes DEGRADE_ENV_LOCKED so the child inherits that decision."""
     if os.environ.get(DEGRADE_ENV_LOCKED) == "1":
         return None, None
+    k = _gate_key(key)
+    lock_file, last_file = _gate_paths(k)
     try:
         STATE_DIR.mkdir(parents=True, exist_ok=True)
-        fh = open(DEGRADE_LOCK_FILE, "a+")
+        slot_fh = open(lock_file, "a+")
     except OSError as e:
         return None, f"无法创建检测锁: {e}"
-    if not _acquire_file_lock(fh):
-        fh.close()
-        return None, "已有降智检测正在进行，已跳过本次请求"
+    if not _acquire_file_lock(slot_fh):
+        slot_fh.close()
+        return None, "已有降智检测正在进行（同一账号），已跳过本次请求"
     try:
         min_interval = int(cfg.get("degrade_check_min_interval_sec",
                                    DEGRADE_DEFAULTS["degrade_check_min_interval_sec"]))
     except (TypeError, ValueError):
         min_interval = DEGRADE_DEFAULTS["degrade_check_min_interval_sec"]
-    last = _last_check_started_at()
+    last = _last_check_started_at(last_file)
     now = time.time()
     if min_interval > 0 and last and now - last < min_interval:
         remain = int(min_interval - (now - last) + 0.999)
-        fh.close()
+        slot_fh.close()
         return None, (f"距上次降智检测过近，需等待 {remain}s"
-                      f"（最小间隔 {min_interval}s），已跳过本次请求")
-    _write_check_started(trigger)
-    return fh, None
-
-
-def _check_gate_release(fh):
-    if fh is not None:
+                      f"（该账号最小间隔 {min_interval}s），已跳过本次请求")
+    maxc = _max_concurrent_checks(cfg)
+    permit_fh = None
+    for i in range(maxc):
         try:
-            fh.close()
+            fh = open(STATE_DIR / f"degrade-check-permit-{i}.lock", "a+")
+        except OSError:
+            continue
+        if _acquire_file_lock(fh):
+            permit_fh = fh
+            break
+        fh.close()
+    if permit_fh is None:
+        slot_fh.close()
+        return None, f"同时进行的降智检测已达上限（{maxc}），已跳过本次请求"
+    _write_check_started(trigger, last_file)
+    return _CheckGate([slot_fh, permit_fh], k), None
+
+
+def _check_gate_release(gate):
+    if gate is None:
+        return
+    if hasattr(gate, "close"):
+        try:
+            gate.close()
         except OSError:
             pass
 
@@ -566,12 +647,60 @@ _PROBE_MIN_INTERVAL = float(DEGRADE_DEFAULTS["degrade_check_request_interval_sec
 _PROBE_LAST_FINISHED = 0.0
 
 
+def _reserve_global_probe_wait(earliest):
+    """Reserve a globally spaced probe start >= earliest; returns extra wait.
+
+    Cross-process pacing protects shared egress when several accounts are
+    checked concurrently: each probe reserves next_at = start + interval under
+    a short lock so concurrent checks do not multiply the request rate."""
+    if _PROBE_MIN_INTERVAL <= 0:
+        return 0.0
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        lf = open(_PROBE_PACE_LOCK_FILE, "a+")
+    except OSError:
+        return 0.0
+    try:
+        deadline = time.time() + 30
+        while not _acquire_file_lock(lf):
+            if time.time() >= deadline:
+                return 0.0
+            time.sleep(0.05)
+        next_at = 0.0
+        try:
+            d = json.loads(_PROBE_PACE_FILE.read_text(encoding="utf-8"))
+            next_at = float(d.get("next_at") or 0)
+        except Exception:
+            next_at = 0.0
+        start = max(earliest, next_at)
+        try:
+            tmp = _PROBE_PACE_FILE.with_name(
+                _PROBE_PACE_FILE.name + f".tmp.{os.getpid()}")
+            tmp.write_text(json.dumps({"next_at": start + _PROBE_MIN_INTERVAL}),
+                           encoding="utf-8")
+            os.replace(tmp, _PROBE_PACE_FILE)
+        except Exception:
+            pass
+        return max(0.0, start - earliest)
+    finally:
+        try:
+            lf.close()
+        except OSError:
+            pass
+
+
 def _pace_probe_before():
-    """Wait so at least request_interval_sec elapses between probe requests."""
-    if _PROBE_MIN_INTERVAL > 0 and _PROBE_LAST_FINISHED > 0:
-        wait = _PROBE_MIN_INTERVAL - (time.time() - _PROBE_LAST_FINISHED)
-        if wait > 0:
-            time.sleep(wait)
+    """Wait so probes keep request_interval_sec spacing globally (and locally)."""
+    if _PROBE_MIN_INTERVAL <= 0:
+        return
+    now = time.time()
+    local_wait = 0.0
+    if _PROBE_LAST_FINISHED > 0:
+        local_wait = max(0.0, _PROBE_MIN_INTERVAL - (now - _PROBE_LAST_FINISHED))
+    extra = _reserve_global_probe_wait(now + local_wait)
+    wait = local_wait + extra
+    if wait > 0:
+        time.sleep(wait)
 
 
 def _pace_probe_after():
@@ -1524,7 +1653,7 @@ def main(argv=None):
             return 2
     runs = max(1, min(3, a.runs or int(cfg.get("degrade_check_runs", 2))))
     progress = (lambda msg: print(msg, flush=True)) if a.progress else None
-    gate_fh, skip = _check_gate_acquire(cfg, a.trigger)
+    gate_fh, skip = _check_gate_acquire(cfg, a.trigger, key=a.slot)
     if skip:
         print(f"降智检测跳过: {skip}", file=sys.stderr)
         return 3

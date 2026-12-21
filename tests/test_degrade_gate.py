@@ -113,32 +113,44 @@ finally:
     os.environ.pop(deg.DEGRADE_ENV_LOCKED, None)
 assert fh4 is None and skip4 is None
 
-# ---- 4. probe pacing: at least request_interval_sec between requests ----
+# ---- 4. probe pacing: local + cross-process global spacing ----
 orig_sleep, orig_time = deg.time.sleep, deg.time.time
 try:
     slept = []
-    now = [100.5]
+    now = [50.0]
     deg._PROBE_MIN_INTERVAL = 2.0
-    deg._PROBE_LAST_FINISHED = 100.0
+    deg._PROBE_LAST_FINISHED = 0.0
+    deg._PROBE_PACE_FILE.unlink(missing_ok=True)
     deg.time.sleep = lambda sec: slept.append(sec)
     deg.time.time = lambda: now[0]
     deg._pace_probe_before()
-    assert len(slept) == 1 and abs(slept[0] - 1.5) < 1e-6, slept
+    assert slept == [], slept
+    assert json.loads(deg._PROBE_PACE_FILE.read_text())["next_at"] == 52.0
     deg._pace_probe_after()
-    assert deg._PROBE_LAST_FINISHED == 100.5
-    now[0] = 101.0
+    assert deg._PROBE_LAST_FINISHED == 50.0
+    # local finish-to-next spacing: earliest 52.0 == global reservation
+    now[0] = 50.5
     slept.clear()
     deg._pace_probe_before()
-    assert abs(slept[0] - 1.5) < 1e-6, slept
+    assert len(slept) == 1 and abs(slept[0] - 1.5) < 1e-6, slept
+    assert json.loads(deg._PROBE_PACE_FILE.read_text())["next_at"] == 54.0
     deg._pace_probe_after()
-    # explicit finish time far in the past -> no sleep needed
-    deg._PROBE_LAST_FINISHED = 100.0
-    now[0] = 200.0
+    # explicit finish time far in the past -> no sleep needed once global slot free
+    deg._PROBE_LAST_FINISHED = 0.0
+    now[0] = 60.0
     slept.clear()
     deg._pace_probe_before()
     assert slept == [], slept
+    # cross-process pacing: another caller reserves at 60.0 (next_at=62),
+    # a second start at 60.5 must wait 1.5s for the global slot
+    deg._PROBE_LAST_FINISHED = 0.0
+    now[0] = 60.5
+    slept.clear()
+    deg._pace_probe_before()
+    assert len(slept) == 1 and abs(slept[0] - 1.5) < 1e-6, slept
 finally:
     deg.time.sleep, deg.time.time = orig_sleep, orig_time
+    deg._PROBE_PACE_FILE.unlink(missing_ok=True)
 
 # ---- 5. _invoke_degrade_plan reserves gate and passes locked env ----
 reset_last()
@@ -171,7 +183,7 @@ try:
     kw = runs[0][1]
     assert kw["env"]["CODEX_AUTO_SWITCH_DEGRADE_LOCKED"] == "1"
     if os.name == "posix":
-        assert len(kw["pass_fds"]) == 1
+        assert len(kw["pass_fds"]) == 2, kw["pass_fds"]
     try:
         cas._invoke_degrade_plan(cfg, "full", "t2")
         raise AssertionError("second check should be rate-limited")
