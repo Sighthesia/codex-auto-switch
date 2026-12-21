@@ -10148,6 +10148,29 @@ def run_tui():
             cfg_now = load_config()
             cands = rebuild_quota_view(results, cfg_now)
 
+        _sync_local_view()
+        cur_seen = {"pid": current_provider_id()}
+        active_reload = {"pending": False}
+
+        def _sync_active_from_backend():
+            """Follow watcher/CLI auto switches without reopening the TUI.
+
+            Recomputes current flags/snap_state/candidates in memory right
+            away, drops the stale on-disk display snapshot, and schedules one
+            background live refresh so quota values follow the new account.
+            """
+            pid_now = current_provider_id()
+            if pid_now == cur_seen["pid"]:
+                return False
+            cur_seen["pid"] = pid_now
+            _sync_local_view()
+            _invalidate_quota_snapshot()
+            if worker["thread"] is None:
+                start_load(initial=False, force=True)
+            else:
+                active_reload["pending"] = True
+            return True
+
         def _degrade_target_options(cfg_now):
             cur_q = next((qq for qq in results if qq.get("current")), None)
             cur_em = (cur_q.get("email") or account_email(cur_q["id"], cur_q.get("name", ""))) if cur_q else ""
@@ -11359,12 +11382,15 @@ def run_tui():
                     or switch_worker["thread"] is not None or bool(single_jobs))
 
         while True:
+            if _sync_active_from_backend():
+                dirty = True
             if degrade_worker["thread"] is not None and not degrade_worker["thread"].is_alive():
                 degrade_worker["thread"].join()
                 degrade_worker["thread"] = None
                 status, detail = degrade_worker["result"] or ("err", "")
                 cfg_now = load_config()
                 if degrade_worker.get("switched_to") or degrade_worker.get("flagged"):
+                    cur_seen["pid"] = current_provider_id()
                     _sync_local_view()
                     degrade_worker["switched_to"] = None
                     degrade_worker["flagged"] = False
@@ -11486,6 +11512,7 @@ def run_tui():
                 _swpid = switch_worker.get("pid")
                 _swemail = switch_worker.get("email") or ""
                 if status == "ok":
+                    cur_seen["pid"] = _swpid or current_provider_id()
                     for qq in results:
                         qq["current"] = (qq.get("id") == _swpid)
                     _sync_local_view()
@@ -11580,6 +11607,10 @@ def run_tui():
                         message = s("refreshed", load_config())
                 worker["results"] = worker["cands"] = None
                 last_load_at = time.time()
+                if active_reload["pending"]:
+                    active_reload["pending"] = False
+                    _invalidate_quota_snapshot()
+                    start_load(initial=False, force=True)
             if detail_overlay:
                 try:
                     stdscr.timeout(-1)
