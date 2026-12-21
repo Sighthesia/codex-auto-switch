@@ -50,7 +50,8 @@
   （TUI `u`）可单独手动取消标记；再次检测到仍会重新标记。手动可跑全量或单层，
   探针串行且带请求间隔（`degrade_check_request_interval_sec`，默认 2s，跨进程全局节拍）；
   所有入口（看门狗/TUI/CLI）按账号独立加锁与限频（`degrade_check_min_interval_sec`，
-  默认 900s，同一账号进行中或过近时跳过，其他账号不受影响），不同槽位可同时检测，
+  默认 900s，同一账号进行中或过近时跳过，其他账号不受影响；手动 CLI/TUI/批量检测不受
+  间隔限制，仍占用同账号单飞锁与并发许可并刷新时间戳），不同槽位可同时检测，
   全局并发上限 `degrade_check_max_concurrent`（默认 2），进行中或超限时直接跳过且不发
   任何请求。`check --all-slots` 会并发检测所有启用且持有令牌的槽位并汇总输出。每次成功切号后按配置方案（`auto` 为最新 astra/sol 旗舰，`manual`
   为勾选的一个或多个模型）与 luna 对照组做检测（默认 full 五层全量），只通知 +
@@ -318,7 +319,7 @@ Codex 给每个新会话打上创建者账号标签，原生续聊列表只显�
 | `degrade_check_level` | `"full"` | 旧版单选档位：`latency`/`audio`/`fingerprint`/`full`（full = 五层全量，音频优先）。仅当未配置 `degrade_check_layers` 时生效；设置该键会清除显式层选择。 |
 | `degrade_check_models` | `[]` | 要检测的模型列表（TUI 可多选，均与 luna 对照比较）。空列表 = 检测脚本自动选最新 astra/sol 旗舰；`degrade_check_model` 保留为旧单模型键，加载时自动迁移。 |
 | `degrade_check_runs` | `2` | 指纹采样条数 1–3（3 才有置信分，2 为 partial 判定）。 |
-| `degrade_check_min_interval_sec` | `900` | 单账号检测启动最小间隔（同一账号跳过，不影响其他账号；`0` 关闭）。跳过时不发任何请求。 |
+| `degrade_check_min_interval_sec` | `900` | 自动检测单账号启动最小间隔（同一账号跳过，不影响其他账号；手动 `check`/TUI/`--all-slots` 不受限制；`0` 关闭）。跳过时不发任何请求。 |
 | `degrade_check_max_concurrent` | `2` | 同时进行的账号检测上限（1–8）；不同槽位的批量/手动检测共享全局并发池，超出时跳过。 |
 | `degrade_check_request_interval_sec` | `2` | 跨进程相邻探针请求启动的全局最小间隔（`0` 关闭）。 |
 | `degrade_check_proxy` | `null` | 探针请求代理，如 `"http://127.0.0.1:10808"`（systemd 服务通常无环境代理，自动检测需靠它）；环境已设 `https_proxy` 时以环境为准，`null` 且无环境变量则直连。 |

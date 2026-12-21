@@ -347,9 +347,19 @@ def _write_check_started(trigger, path=None):
         pass
 
 
+MANUAL_CHECK_TRIGGERS = ("manual", "tui-manual", "cli-batch")
+
+
+def _is_manual_check_trigger(trigger):
+    """Manual checks skip the min-interval throttle but still obey the
+    per-account single-flight lock and global concurrency cap."""
+    return str(trigger or "").strip() in MANUAL_CHECK_TRIGGERS
+
+
 def _check_gate_acquire(cfg, trigger, key=None):
     """Per-account single-flight + per-account minimum interval + global
-    concurrency cap. Returns (gate, None) or (None, skip_reason).
+    concurrency cap (manual checks skip the interval). Returns (gate, None)
+    or (None, skip_reason).
 
     Different accounts (slot ids) can run at the same time up to
     `degrade_check_max_concurrent`; the same account is still rejected. When
@@ -374,7 +384,8 @@ def _check_gate_acquire(cfg, trigger, key=None):
         min_interval = DEGRADE_DEFAULTS["degrade_check_min_interval_sec"]
     last = _last_check_started_at(last_file)
     now = time.time()
-    if min_interval > 0 and last and now - last < min_interval:
+    if (min_interval > 0 and last and now - last < min_interval
+            and not _is_manual_check_trigger(trigger)):
         remain = int(min_interval - (now - last) + 0.999)
         slot_fh.close()
         return None, (f"距上次降智检测过近，需等待 {remain}s"

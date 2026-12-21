@@ -76,7 +76,10 @@ usage limit, restart the Codex app-server daemon, and resume Herdr panes.
   methods/params here without touching the watcher/TUI; override the path
   with `CODEX_AUTO_SWITCH_DEGRADE`. Checks use per-account locks/timestamps
   (`degrade-check-<slot>.lock` / `-last.json`, default legacy files for
-  non-slot) and per-account `degrade_check_min_interval_sec` (default 900 s)
+  non-slot) and per-account `degrade_check_min_interval_sec` (default 900 s,
+  skipped for manual triggers `manual`/`tui-manual`/`cli-batch`; manual
+  checks still take the single-flight lock, concurrency permit and refresh
+  the timestamp)
   plus a global permit pool capped by `degrade_check_max_concurrent` (default
   2), so different slots check concurrently while the same slot stays
   single-flight; enforced by the main gate and by the helper when run

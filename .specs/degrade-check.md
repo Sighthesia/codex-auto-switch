@@ -30,6 +30,8 @@ capacity，直接判降智（高思考强度探针可捕获 disabled 探测恢�
   共用 `STATE_DIR/degrade-check-<账号>.lock` 与 `degrade-check-<账号>-last.json`
   （default 保留旧文件名 `degrade-check.lock`/`degrade-check-last.json`）。同一账号
   检测中或距上次启动不足 `degrade_check_min_interval_sec`（默认 900s）跳过；
+  手动触发（`manual`/`tui-manual`/`cli-batch`）不受最小间隔限制，但仍占用同账号
+  单飞锁与全局并发许可并刷新时间戳（随后的自动检测仍按间隔跳过）；
   不同账号互不阻塞。所有账号共用并发许可池（`degrade-check-permit-<n>.lock`，
   上限 `degrade_check_max_concurrent` 默认 2，范围 1–8），达到上限时跳过
   （脚本退出码 3），不产生任何网络请求。父进程持锁/许可并通过 `pass_fds` 传给
@@ -57,7 +59,7 @@ capacity，直接判降智（高思考强度探针可捕获 disabled 探测恢�
 | `degrade_check_models` | `[]` | 检测模型列表（可多选，均配 luna 对照；空=自动最新旗舰） |
 | `degrade_check_model` | `null` | 旧单模型键（仍兼容，加载时迁移进 models） |
 | `degrade_check_runs` | `2` | 指纹采样条数 1–3（3 才有置信分） |
-| `degrade_check_min_interval_sec` | `900` | 单账号检测启动最小间隔（0 关闭；不同账号互不影响） |
+| `degrade_check_min_interval_sec` | `900` | 自动检测单账号启动最小间隔（0 关闭；不同账号互不影响；手动检测不受限制） |
 | `degrade_check_max_concurrent` | `2` | 同时检测的账号数上限 1–8（全局并发许可池） |
 | `degrade_check_request_interval_sec` | `2` | 相邻探针请求启动的全局最小间隔秒数（0 关闭） |
 

@@ -70,7 +70,9 @@ supporting feature so you can see why a switch happened (and to whom).
   either way; a fresh detection re-marks it. Run the full check or a single layer manually; every probe is
   serial, checks are single-flight per account across watcher/TUI/CLI
   (per-account lock files and per-account `degrade_check_min_interval_sec`,
-  default 900 s between check starts), and different slots may run
+  default 900 s between check starts; manual CLI/TUI/batch checks bypass the
+  interval but still share the per-account lock and concurrency cap), and
+  different slots may run
   concurrently up to `degrade_check_max_concurrent` (default 2; global
   permit pool). Probe starts are paced globally across processes by
   `degrade_check_request_interval_sec` (default 2 s); a skipped check sends
@@ -397,7 +399,7 @@ prefix), account email, or provider name.
 | `degrade_check_level` | `"full"` | Legacy single-choice preset: `latency` / `audio` / `fingerprint` / `full` (full = all five layers, audio first). Used only when `degrade_check_layers` is absent; setting it clears the explicit layer selection. |
 | `degrade_check_models` | `[]` | Target models to check (multi-select in the TUI, all compared against luna). Empty = the script picks the newest astra/sol flagship automatically. `degrade_check_model` remains as the legacy single-model key and is migrated on load. |
 | `degrade_check_runs` | `2` | Fingerprint samples 1–3 (3 for confidence scores; 2 is a partial verdict). |
-| `degrade_check_min_interval_sec` | `900` | Per-account minimum interval between check starts (same slot is skipped; other accounts are unaffected; `0` disables). Skipped checks send no requests. |
+| `degrade_check_min_interval_sec` | `900` | Per-account minimum interval between automatic check starts (same slot is skipped; other accounts are unaffected; manual `check`/TUI/`--all-slots` bypass it; `0` disables). Skipped checks send no requests. |
 | `degrade_check_max_concurrent` | `2` | Maximum number of accounts checked simultaneously (1–8). Batch/manual checks across different slots share a global permit pool; excess checks are skipped. |
 | `degrade_check_request_interval_sec` | `2` | Global minimum gap between probe request starts across processes (`0` disables). |
 | `degrade_check_proxy` | `null` | Proxy for probe requests, e.g. `"http://127.0.0.1:10808"` (the systemd service usually has no proxy env, so auto checks rely on it); an `https_proxy` env var wins; `null` with no env = direct. |

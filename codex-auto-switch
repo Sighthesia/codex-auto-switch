@@ -2794,6 +2794,87 @@ def slot_import_host_sessions(dst_slot, cfg=None, dry_run=False,
             progress(done, len(rows))
     return summary
 
+def _slot_rollout_mtime_in(src_slot, session_id):
+    """Rollout mtime for `session_id` in a slot (or "host"), else None."""
+    try:
+        home = (Path.home() / ".codex") if src_slot == "host" else _slot_home(src_slot)
+        db = home / "state_5.sqlite"
+        if not db.exists():
+            return None
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        try:
+            row = con.execute("SELECT rollout_path FROM threads WHERE id=?",
+                              (session_id,)).fetchone()
+        finally:
+            con.close()
+        if not row or not row[0]:
+            return None
+        return Path(row[0]).stat().st_mtime
+    except Exception:
+        return None
+
+
+def _slot_find_migration_source(session_id, dst_slot, preferred=None):
+    """Slot holding the newest copy of a session to migrate.
+
+    The previously active slot is preferred when it holds the session (the
+    normal case: it was just stopped). A session stranded by an earlier
+    switch that did not migrate it (e.g. an idle pane skipped by an
+    affected-only auto switch, then a manual switch) is absent there; fall
+    back to the newest rollout across the other slots (and host), so the
+    next switch self-heals instead of leaving `codex resume` with
+    "No saved session found".
+    """
+    if preferred and preferred != dst_slot:
+        if _slot_rollout_mtime_in(preferred, session_id) is not None:
+            return preferred
+    best, best_mtime = None, None
+    for cand in list(_slot_ids()) + ["host"]:
+        if cand == dst_slot:
+            continue
+        mt = _slot_rollout_mtime_in(cand, session_id)
+        if mt is not None and (best_mtime is None or mt > best_mtime):
+            best, best_mtime = cand, mt
+    return best or preferred
+
+
+def _slot_collect_open_sessions(st=None):
+    """Session ids that must exist in the destination slot after a switch:
+    every registered Herdr pane session plus waiting / exec-pending /
+    exec-running / resume-watch sessions from state. Migrating only the
+    limit-affected sessions strands the other open panes — their clients
+    reconnect to the new slot daemon, which has no such thread. With
+    st=None the on-disk state is read (manual CLI/TUI switch paths)."""
+    if not isinstance(st, dict):
+        try:
+            st = load_state()
+        except Exception:
+            st = {}
+    out = []
+
+    def _add(sid):
+        sid = str(sid or "")
+        if sid and sid not in out:
+            out.append(sid)
+
+    waiting = st.get("waiting") or {}
+    if isinstance(waiting, dict):
+        for sid in (waiting.get("sessions") or {}).values():
+            _add(sid)
+    for key in ("exec_pending", "exec_running"):
+        for sid in (st.get(key) or {}):
+            _add(sid)
+    for w in (st.get("resume_watch") or {}).values():
+        if isinstance(w, dict):
+            _add(w.get("sid"))
+    try:
+        for p in codex_panes():
+            _add(p.get("session"))
+    except Exception:
+        pass
+    return out
+
+
 def slot_activate(slot_id, cfg=None, st=None, migrate_sessions=()):
     """Single-active switch: stop old slot -> migrate sessions -> start new slot."""
     cfg = cfg if cfg is not None else (CFG or {})
@@ -2822,8 +2903,9 @@ def slot_activate(slot_id, cfg=None, st=None, migrate_sessions=()):
         if not sid or old == slot_id:
             continue
         try:
-            res = slot_migrate_session(old, slot_id, sid, cfg=cfg) if old else {"ok": False, "error": "no active slot"}
-            log(f"slot migrate session {sid}: ok={res.get('ok')} err={res.get('error', '')} backup={res.get('backup_dir')}")
+            src = _slot_find_migration_source(sid, slot_id, preferred=old)
+            res = slot_migrate_session(src, slot_id, sid, cfg=cfg) if src else {"ok": False, "error": "no active slot"}
+            log(f"slot migrate session {sid} src={src}: ok={res.get('ok')} err={res.get('error', '')} backup={res.get('backup_dir')}")
         except Exception as e:
             log(f"WARN slot migrate session {sid}: {type(e).__name__}: {e}")
     _slot_set_active(slot_id)
@@ -3191,7 +3273,8 @@ def cmd_slot(args):
         if not pos:
             print("用法: slot activate <slot-id> [--json]", file=sys.stderr)
             return 2
-        ok, detail = slot_activate(pos[0], cfg, st=None, migrate_sessions=[])
+        ok, detail = slot_activate(pos[0], cfg, st=None,
+                                   migrate_sessions=_slot_collect_open_sessions())
         print(json.dumps({"ok": ok, "detail": detail}, ensure_ascii=False) if "--json" in rest
               else (f"已激活 {pos[0]}" if ok else f"激活失败: {detail}"), file=sys.stdout if ok else sys.stderr)
         return 0 if ok else 1
@@ -6239,6 +6322,11 @@ def switch_and_resume(candidate, pane_ids, st, cfg, previous_email="", exec_sess
                 if sid:
                     migrate.append(sid)
             migrate.extend(exec_sessions)
+            # Not only the limit-affected sessions: other open panes keep
+            # their clients attached to the (new) slot daemon and need
+            # their threads migrated too, or `codex resume <id>` in the
+            # destination slot fails with "No saved session found".
+            migrate.extend(_slot_collect_open_sessions(st))
         else:
             # Safe mode: never copy raw rollout/state across slots. Extract a
             # bounded plain-text summary from the old active slot before the
@@ -7348,7 +7436,8 @@ def cmd_switch(args):
         return 0
     slot_mode = _is_slot_backend(cfg)
     if slot_mode:
-        ok, detail = slot_activate(pid, cfg, None, migrate_sessions=[])
+        ok, detail = slot_activate(pid, cfg, None,
+                                   migrate_sessions=_slot_collect_open_sessions())
         if not ok:
             print(f"切换失败: {detail}", file=sys.stderr)
             return 1
@@ -7553,9 +7642,21 @@ class _DegradeGate:
                 pass
 
 
+MANUAL_CHECK_TRIGGERS = ("manual", "tui-manual", "cli-batch")
+
+
+def _is_manual_check_trigger(trigger):
+    """User-invoked checks bypass the automatic min-interval throttle.
+
+    They still take the per-account single-flight lock and a global
+    concurrency permit, and they refresh the timestamp so automatic checks
+    do not immediately re-probe the same account."""
+    return str(trigger or "").strip() in MANUAL_CHECK_TRIGGERS
+
+
 def _degrade_gate_acquire(cfg, trigger, key=None):
     """Per-account single-flight + per-account minimum interval + global
-    concurrency cap.
+    concurrency cap (manual checks skip the interval).
 
     Returns (gate_or_None, skip_reason_or_None). The gate is held for the
     whole helper subprocess and its fds are inherited (POSIX) so a dead
@@ -7573,7 +7674,8 @@ def _degrade_gate_acquire(cfg, trigger, key=None):
     interval = _degrade_min_interval(cfg)
     last = _degrade_last_started_at(k)
     now = time.time()
-    if interval > 0 and last and now - last < interval:
+    if (interval > 0 and last and now - last < interval
+            and not _is_manual_check_trigger(trigger)):
         remain = int(interval - (now - last) + 0.999)
         slot_fh.close()
         return None, (f"距上次降智检测过近，还需等待 {remain}s"
@@ -9590,7 +9692,8 @@ def _tui_switch_worker(holder, provider_id, email):
         holder["stage"] = s("executing", load_config()).format(email=email or provider_id)
         cfg = load_config()
         if _is_slot_backend(cfg):
-            ok, detail = slot_activate(str(provider_id), cfg, None, migrate_sessions=[])
+            ok, detail = slot_activate(str(provider_id), cfg, None,
+                                       migrate_sessions=_slot_collect_open_sessions())
             if not ok:
                 holder["error"] = detail
                 holder["result"] = ("err", str(detail)[:160])
