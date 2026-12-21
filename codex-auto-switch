@@ -2373,6 +2373,116 @@ def _slot_providers(cfg=None):
         out.append((sid, meta.get("label") or sid))
     return out
 
+def _slot_proxy_mode_label(mode, cfg=None):
+    zh = ui_lang(cfg) != "en"
+    m = str(mode or "direct")
+    labels = {
+        "direct": ("直连", "direct"),
+        "shared": ("共享代理", "shared proxy"),
+        "slot_gateway": ("槽位网关", "slot gateway"),
+    }
+    if m in labels:
+        return labels[m][0 if zh else 1]
+    return m
+
+
+def _slot_isolation_info(slot_id, cfg=None):
+    """Describe a slot's isolated environment: method, location, identity."""
+    cfg = cfg if cfg is not None else CFG
+    zh = ui_lang(cfg) != "en"
+    sid = str(slot_id or "")
+    meta = _load_slot_meta(sid) or {}
+    home = _slot_home(sid)
+    sdir = _slot_dir(sid)
+    mode = meta.get("proxy_mode") or "direct"
+    proxy_label = _slot_proxy_mode_label(mode, cfg)
+    if mode == "slot_gateway" and meta.get("gateway_port"):
+        proxy_label += f" :{meta['gateway_port']}"
+    elif mode == "shared":
+        _url = cfg.get("slot_shared_proxy_url")
+        if isinstance(_url, str) and _url.strip():
+            proxy_label += f" ({_url.strip()})"
+    hostname = str(meta.get("hostname") or (f"ws-{sid}" if sid else ""))
+    mid = str(meta.get("machine_id") or "")
+    if not mid:
+        try:
+            mid = (sdir / "machine-id").read_text(encoding="utf-8").strip()
+        except Exception:
+            mid = ""
+    exists = home.exists()
+    if meta:
+        method = (f"bwrap 沙箱（独立 CODEX_HOME/machine-id/hostname，代理={proxy_label}）"
+                  if zh else
+                  f"bwrap sandbox (isolated CODEX_HOME/machine-id/hostname, proxy={proxy_label})")
+        method_short = "bwrap/" + _slot_proxy_mode_label(mode, cfg)
+    else:
+        method = ("槽位缺失（未找到 slot.json）" if zh
+                  else "slot missing (no slot.json)")
+        method_short = ("槽位缺失" if zh else "slot missing")
+    return {
+        "backend": "slot",
+        "slot_id": sid,
+        "method": method,
+        "method_short": method_short,
+        "location": _ui_path_text(home, cfg),
+        "location_abs": str(home),
+        "exists": exists,
+        "slot_dir": _ui_path_text(sdir, cfg),
+        "proxy_mode": mode if meta else None,
+        "proxy_label": proxy_label if meta else "",
+        "hostname": hostname if meta else "",
+        "machine_id": mid,
+    }
+
+
+def _account_isolation(q, cfg=None):
+    """Isolation info for an account dict or provider id (slot vs cc-switch)."""
+    cfg = cfg if cfg is not None else CFG
+    zh = ui_lang(cfg) != "en"
+    pid = str((q.get("id") if isinstance(q, dict) else q) or "")
+    if _is_slot_backend(cfg):
+        return _slot_isolation_info(pid, cfg)
+    loc = Path.home() / ".codex"
+    return {
+        "backend": "cc-switch",
+        "slot_id": None,
+        "method": ("无隔离（CC Switch 共享 ~/.codex）" if zh
+                   else "none (CC Switch shared ~/.codex)"),
+        "method_short": ("无隔离" if zh else "no isolation"),
+        "location": _ui_path_text(loc, cfg),
+        "location_abs": str(loc),
+        "exists": loc.exists(),
+        "slot_dir": "",
+        "proxy_mode": None,
+        "proxy_label": "",
+        "hostname": "",
+        "machine_id": "",
+    }
+
+
+def _isolation_line(info, cfg=None, zh=None):
+    """Compact CLI line: isolation method + environment location."""
+    if zh is None:
+        zh = ui_lang(cfg) != "en"
+    loc = info.get("location") or "—"
+    missing = "" if info.get("exists") else ("（路径缺失）" if zh else " (missing)")
+    if zh:
+        return f"隔离方式: {info.get('method') or '—'} · 环境位置: {loc}{missing}"
+    return f"isolation: {info.get('method') or '—'} · home: {loc}{missing}"
+
+
+def _isolation_card_line(info, cfg=None):
+    """One-line isolation summary for TUI account cards."""
+    if info.get("backend") == "slot":
+        bits = [str(info.get("slot_id") or ""),
+                info.get("method_short") or "", info.get("location") or ""]
+        line = " · ".join(b for b in bits if b)
+        if not info.get("exists"):
+            line += ("（缺失）" if ui_lang(cfg) != "en" else " (missing)")
+        return line
+    return f"cc-switch · {info.get('method_short') or ''} · {info.get('location') or ''}"
+
+
 def _slot_set_enabled(slot_id, enabled, reason=None):
     try:
         meta = _load_slot_meta(slot_id)
@@ -3229,14 +3339,17 @@ def cmd_slot(args):
             rows.append({"slot_id": sid, "label": m.get("label"), "email": m.get("account_email"),
                          "proxy_mode": m.get("proxy_mode"), "gateway_port": m.get("gateway_port"),
                          "enabled": m.get("enabled"), "active": sid == active,
-                         "machine_id": mid})
+                         "machine_id": mid,
+                         "isolation": _slot_isolation_info(sid, cfg)})
         if "--json" in rest:
             print(json.dumps(rows, indent=1, ensure_ascii=False))
         else:
             for r in rows:
                 mark = "*" if r["active"] else " "
+                _iso = r.get("isolation") or {}
                 print(f"{mark} {r['slot_id']:8} {r['email'] or '-':32} mode={r['proxy_mode'] or '-':12} "
-                      f"port={r['gateway_port'] or '-':5} enabled={r['enabled']}")
+                      f"port={r['gateway_port'] or '-':5} enabled={r['enabled']} "
+                      f"iso=bwrap home={_iso.get('location') or '-'} host={_iso.get('hostname') or '-'}")
         return 0
     if cmd == "inspect":
         if not pos:
@@ -3256,6 +3369,7 @@ def cmd_slot(args):
             out["has_refresh"] = bool(toks.get("refresh_token"))
             out["running"] = slot_daemon_running(sid, cfg)
             out["active"] = _slot_active() == sid
+            out["isolation"] = _slot_isolation_info(sid, cfg)
             print(json.dumps(out, indent=1, ensure_ascii=False))
         else:
             print(f"slot_id: {sid}")
@@ -3265,6 +3379,7 @@ def cmd_slot(args):
                 print(f"{k}: {meta.get(k)}")
             print(f"running: {slot_daemon_running(sid, cfg)}  active: {_slot_active() == sid}")
             print(f"has_auth: {bool(toks.get('access_token'))}  has_refresh: {bool(toks.get('refresh_token'))}")
+            print(_isolation_line(_slot_isolation_info(sid, cfg), cfg))
         return 0
     if cmd == "verify":
         if not pos:
@@ -7149,6 +7264,7 @@ def print_status(cfg, json_only=False, force=False):
                 qq["disabled_reason"] = _disabled_mark_kind(_acfg)
                 if isinstance(_acfg.get("disabled_at"), (int, float)):
                     qq["disabled_at"] = _acfg.get("disabled_at")
+            qq["isolation"] = _account_isolation(q, cfg)
             _cm = _latest_check_mark_for(q, _marks)
             if _cm:
                 qq["last_check"] = {
@@ -7232,6 +7348,7 @@ def print_status(cfg, json_only=False, force=False):
                 pad_disp(trunc_disp(r7, W_RST), W_RST),
                 state + _mark_sfx,
             ]))
+            print("    " + _isolation_line(_account_isolation(q, cfg), cfg, zh=_zh_status))
         else:
             _mk = _disabled_mark_key(acfg) if disabled else None
             if acfg.get("shelved"):
@@ -7251,6 +7368,7 @@ def print_status(cfg, json_only=False, force=False):
                 pad_disp("", W_RST),
                 state + _mark_sfx,
             ]))
+            print("    " + _isolation_line(_account_isolation(q, cfg), cfg, zh=_zh_status))
     if cands:
         c0 = cands[0]
         f_rem = _rem_pct(c0.get("five")) or 0.0
@@ -7356,6 +7474,7 @@ def cmd_pool(args):
                   f"{fmt_floor(acfg.get('min_five_hour_remaining', cfg.get('min_five_hour_remaining')), cfg):10} "
                   f"{fmt_floor(acfg.get('min_weekly_remaining', cfg.get('min_weekly_remaining')), cfg):10} "
                   f"{' '.join(marks)}  ({pid[:8]}…)")
+            print("    " + _isolation_line(_account_isolation({"id": pid}, cfg), cfg, zh=_pool_zh))
         return 0
     cmd = args[0]
     if cmd == "detail" and len(args) >= 2:
@@ -8132,6 +8251,7 @@ def _account_detail_data(q, cfg, st=None):
         {"id": pid, "name": name, "email": email}, _marks)
     return {
         "id": pid, "name": name, "email": email,
+        "isolation": _account_isolation({"id": pid}, cfg),
         "plan": q.get("plan"), "login_at": q.get("login_at"),
         "last_check": last_check,
         "providers": q.get("providers"), "current": bool(q.get("current")),
@@ -8268,6 +8388,26 @@ def _account_detail_rows(d, cfg):
        "ok" if enabled else "muted")
     if d.get("error"):
         kv(t("错误", "Error"), str(d.get("error"))[:120], "err")
+
+    # Isolation environment
+    iso = d.get("isolation") or _account_isolation({"id": provider_id}, cfg)
+    section(t("隔离", "Isolation"))
+    kv(t("隔离方式", "Method"), iso.get("method") or "—", "text")
+    _loc = iso.get("location") or "—"
+    _loc_exists = bool(iso.get("exists"))
+    if not _loc_exists:
+        _loc += t("（路径缺失）", " (missing)")
+    kv(t("环境位置", "Location"), _loc, "text" if _loc_exists else "warn")
+    if iso.get("backend") == "slot":
+        kv(t("槽位目录", "Slot dir"), iso.get("slot_dir") or "—", "muted")
+        kv(t("代理", "Proxy"), iso.get("proxy_label") or "—", "text")
+        _ident = []
+        if iso.get("hostname"):
+            _ident.append(str(iso["hostname"]))
+        if iso.get("machine_id"):
+            _ident.append("machine-id " + str(iso["machine_id"])[:8] + "…")
+        if _ident:
+            kv(t("主机身份", "Identity"), " · ".join(_ident), "muted")
 
     # Marks & counters
     section(t("标记", "Marks"))
@@ -11363,9 +11503,11 @@ def run_tui():
                     glyph, gattr = _account_glyph(q, state_key, loading, spin)
                     plan = q.get("plan") or ""
                     login_date = _fmt_login_date(q.get("login_at"), cfg)
-                    sub2 = " · ".join(x for x in (plan, login_date) if x)
                     nprov = q.get("providers")
                     sub3 = _providers_text(nprov, cfg) if nprov is not None else ""
+                    sub2 = " · ".join(x for x in (plan, login_date, sub3) if x)
+                    iso_line = ("" if q.get("_pending")
+                                else _isolation_card_line(_account_isolation(q, cfg), cfg))
                     age = _fmt_rel_age(q.get("queried_at"), cfg)
                     five_min, seven_min = effective_thresholds(q, cfg)
 
@@ -11377,12 +11519,12 @@ def run_tui():
                                   else (theme.primary if state_key == "st_current"
                                         else (theme.muted if state_key in ("st_disabled", "st_disabled_mark") else theme.text)))
                     left1 = [rail, (glyph, gattr), (" ", theme.text), (email_disp, email_attr)]
-                    left2 = [rail, ("  " + trunc_disp(sub2, max(10, left_w - 4)), theme.muted)]
+                    left2 = [rail, ("  " + trunc_disp(iso_line, max(10, left_w - 4)), theme.muted)]
                     left3 = [rail]
                     meta3 = []
-                    if sub3:
-                        meta3.append((trunc_disp(sub3, max(8, left_w - 18)), theme.muted))
-                        if state:
+                    if sub2:
+                        meta3.append((trunc_disp(sub2, max(8, left_w - 30)), theme.muted))
+                        if state or not q.get("_pending"):
                             meta3.append((" · ", theme.muted))
                     if state:
                         meta3.append((state, sattr))

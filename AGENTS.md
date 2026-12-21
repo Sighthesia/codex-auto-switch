@@ -145,6 +145,13 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   running; the watcher startup/cycle ensures the active slot daemon is
   alive (`_slot_ensure_active_daemon`, restarting via `slot_activate`) and
   counts the ChatGPT/Codex desktop app as a client (`codex_client_present`).
+- Every surface that lists accounts shows isolation method + environment
+  location: TUI account cards (`_isolation_card_line`), `pool`, `status`,
+  `pool detail`/TUI `i` (`_account_isolation` section), and `slot list`
+  (`iso=bwrap home=... host=...`; `--json` adds an `isolation` object).
+  Slot accounts report bwrap sandbox + proxy mode + `<slots>/slot-XX/codex-home`
+  (plus slot dir/hostname/machine-id in detail); cc-switch accounts report
+  shared `~/.codex` with no isolation; missing paths are flagged.
 - `SlotRunner` (bwrap): `--ro-bind / /`, writable `$HOME` and `/tmp`, slot
   `codex-home` bind, `--ro-bind <slot>/machine-id /etc/machine-id`,
   `--ro-bind <slot>/dbus /var/lib/dbus` (host `/var/lib/dbus/machine-id` is a

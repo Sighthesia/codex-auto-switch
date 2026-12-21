@@ -200,4 +200,5 @@ entry = (cfg_after.get("accounts") or {}).get("acct-2") or {}
 assert entry.get("shelved") is not True, cfg_after  # unshelve relogin cleared it
 joined = "\n".join("\n".join(s) for s in snapshots)
 assert "静置" in joined, joined[-2000:]
+assert "cc-switch · 无隔离 · ~/.codex" in joined, joined[-2000:]
 print("ALL SHELVE TUI TESTS PASSED")

@@ -202,13 +202,13 @@ codex-auto-switch check --layers audio,capability  # 等价写法，逗号分隔
 codex-auto-switch check latency [模型...]     # 只测连接层（延迟/过载）
 codex-auto-switch check fingerprint <模型>    # 数值指纹 + Dubias 官方判定
 codex-auto-switch check capability [模型...]  # 能力差分题（luna 对照，astra ≥ 6.3 用 persistent 强度）
-codex-auto-switch pool              # 账号池：启用/优先级/门槛
+codex-auto-switch pool              # 账号池：启用/优先级/门槛 + 每账号隔离方式/环境位置
 codex-auto-switch pool disable <账号>   # 排除出自动切换候选
 codex-auto-switch pool enable <账号>
 codex-auto-switch pool unflag <账号>    # 手动取消降智/capacity 标记（再次检测到仍会重新标记）
 codex-auto-switch pool shelve <账号>   # 静置：退出 CC Switch（吊销 token）+ Moltskin 网页登录，保留卡片
 codex-auto-switch pool unshelve <账号> # 取消静置：用 Moltskin 已存凭据自动重登录并恢复
-codex-auto-switch pool detail <账号>   # 账号详情：标记原因/时间、次数、重置时间、检测历史（支持 --json）
+codex-auto-switch pool detail <账号>   # 账号详情：隔离环境、标记原因/时间、次数、重置时间、检测历史（支持 --json）
 codex-auto-switch pool pin <账号>       # 置顶为优先目标
 codex-auto-switch switch <账号>         # 手动立即激活（+重启 daemon）
 codex-auto-switch config show       # 当前生效配置
@@ -470,6 +470,10 @@ CC Switch 中的 refresh token 并标记静置（卡片与 OAuth 记录保留、
 激活槽位后会把宿主的
 `~/.codex/app-server-control/app-server-control.sock` 指向活跃槽位
 daemon，并改为读取该槽位的 `state_5.sqlite` 做会话/额度监控。
+TUI 账号卡、`pool`、`status`、`pool detail` 与 `slot list` 都会显示每个账号的隔离方式
+（`bwrap` 沙箱 + 代理模式，或 cc-switch 共享无隔离）和隔离环境位置
+（`~/codex-slots/slot-XX/codex-home` 或 `~/.codex`）；详情页额外列出槽位目录、
+主机名与 machine-id，路径缺失会明确标出。
 
 ```bash
 codex-auto-switch slot init slot-01 --email user@example.com --account-id <uuid> --auth-file auth.json

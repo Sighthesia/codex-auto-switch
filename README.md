@@ -264,13 +264,13 @@ codex-auto-switch check --layers audio,capability  # same, explicit comma list
 codex-auto-switch check latency [model...]    # connectivity layer only
 codex-auto-switch check fingerprint <model>   # number fingerprint + official Dubias verdict
 codex-auto-switch check capability [model...] # capability differential (luna control; Astra >= 6.3 at persistent effort)
-codex-auto-switch pool              # account pool: enabled/priority/thresholds
+codex-auto-switch pool              # account pool: enabled/priority/thresholds + per-account isolation method/home
 codex-auto-switch pool disable <account>   # exclude from auto-switch candidates
 codex-auto-switch pool enable <account>
 codex-auto-switch pool unflag <account>    # manually cancel a degrade/capacity mark (re-detected marks reapply)
 codex-auto-switch pool shelve <account>   # shelve: sign out of CC Switch (revoke token) + Moltskin web, keep card
 codex-auto-switch pool unshelve <account> # unshelve: re-login via stored Moltskin credentials and re-enable
-codex-auto-switch pool detail <account>   # per-account detail: mark reason/times, counts, resets, check history (--json too)
+codex-auto-switch pool detail <account>   # per-account detail: isolation env, mark reason/times, counts, resets, check history (--json too)
 codex-auto-switch pool pin <account>       # preferred target whenever usable
 codex-auto-switch switch <account>         # manual activate now (+daemon restart)
 codex-auto-switch config show       # effective configuration
@@ -622,6 +622,11 @@ place and seeds a fresh session from a bounded, redacted plain-text summary
 `codex exec`). Activating a slot republishes the host
 `~/.codex/app-server-control/app-server-control.sock` symlink to that slot's
 daemon and routes session/quota monitoring to the slot's `state_5.sqlite`.
+TUI account cards, `pool`, `status`, `pool detail` and `slot list` show each
+account's isolation method (`bwrap` sandbox + proxy mode, or shared cc-switch
+with no isolation) and home location (`~/codex-slots/slot-XX/codex-home` or
+`~/.codex`); the detail view also lists slot dir, hostname and machine-id and
+flags a missing path.
 
 ```bash
 codex-auto-switch slot init slot-01 --email user@example.com --account-id <uuid> --auth-file auth.json
