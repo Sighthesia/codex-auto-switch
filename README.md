@@ -460,7 +460,7 @@ option only requires editing the script. Keys:
 | `r` | query the selected account (or current account when a non-account row is selected); spinner shows on that row |
 | `R` | query all accounts (spinner on every row) |
 | `p` | pin/unpin selected account |
-| `x` | delete selected account (confirmation; removes CC Switch card + login record, Moltskin profile kept; refuses the in-use account) |
+| `x` | archive selected account (confirmation; soft-delete: keeps token/dir/cards/Moltskin, hides it from the list and candidates for history/statistics; refuses the in-use account). Restore with `codex-auto-switch pool unarchive <account>`; list with `pool archived`. Real deletion (removes the account from the table + slot dir, auto-backed-up) is `codex-auto-switch pool purge <account> <full-email>` with an exact-email confirmation. |
 | `PgUp`/`PgDn`/`Home`/`End`, mouse wheel | page through rows (scrollbar shown when content overflows) |
 | `←`/`→` or `h`/`l` | adjust priority (account) · cycle strategy · step quota floor (includes `off`) |
 | `S` | open cross-account sessions list (Enter resumes there; `/` filters live by title/account/ID; Esc clears filter, then exits) |
