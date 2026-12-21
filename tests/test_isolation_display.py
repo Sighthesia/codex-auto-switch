@@ -49,7 +49,7 @@ assert iso1["hostname"] == "ws-slot-01" and len(iso1["machine_id"]) >= 32, iso1
 assert iso1["proxy_label"].startswith("共享代理 (http://127.0.0.1:10808)"), iso1
 
 card1 = cas._isolation_card_line(iso1, cfg)
-assert card1 == "slot-01 · bwrap/共享代理 · " + iso1["location"], card1
+assert card1 == "slot-01 · " + iso1["location"] + " · bwrap/共享代理", card1
 
 iso2 = cas._account_isolation({"id": "slot-02"}, cfg)
 assert iso2["proxy_label"] == "直连" and iso2["method_short"] == "bwrap/直连", iso2
@@ -67,7 +67,7 @@ cc_cfg = {"account_backend": "cc-switch", "language": "zh"}
 iso_cc = cas._account_isolation({"id": "acct-1"}, cc_cfg)
 assert iso_cc["backend"] == "cc-switch" and iso_cc["location"] == "~/.codex", iso_cc
 assert "无隔离" in iso_cc["method"], iso_cc
-assert cas._isolation_card_line(iso_cc, cc_cfg) == "cc-switch · 无隔离 · ~/.codex"
+assert cas._isolation_card_line(iso_cc, cc_cfg) == "cc-switch · ~/.codex · 无隔离"
 assert "隔离方式" in cas._isolation_line(iso_cc, cc_cfg)
 
 # ---- 2. slot list ------------------------------------------------------

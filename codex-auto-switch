@@ -2476,15 +2476,19 @@ def _isolation_line(info, cfg=None, zh=None):
 
 
 def _isolation_card_line(info, cfg=None):
-    """One-line isolation summary for TUI account cards."""
+    """One-line isolation summary for TUI account cards.
+
+    Location comes before the method because paths have equal width across
+    slot-XX cards, so both columns align vertically in the account list.
+    """
     if info.get("backend") == "slot":
         bits = [str(info.get("slot_id") or ""),
-                info.get("method_short") or "", info.get("location") or ""]
+                info.get("location") or "", info.get("method_short") or ""]
         line = " · ".join(b for b in bits if b)
         if not info.get("exists"):
             line += ("（缺失）" if ui_lang(cfg) != "en" else " (missing)")
         return line
-    return f"cc-switch · {info.get('method_short') or ''} · {info.get('location') or ''}"
+    return f"cc-switch · {info.get('location') or ''} · {info.get('method_short') or ''}"
 
 
 def _slot_set_enabled(slot_id, enabled, reason=None):
@@ -10927,6 +10931,8 @@ class _TuiTheme:
       err         - red (danger ONLY: <=5%/below-floor/full, unavailable, failed, degraded)
       sel_rail    - left vertical focus gutter ('▌') spanning all lines of focused item
       sel_pill    - compact focus highlight on focused item's identity/label only
+      sel_row     - full-width reverse video used to highlight all three lines of the
+                    selected account card
     """
 
     def __init__(self, curses_mod):
@@ -11751,6 +11757,76 @@ def run_tui():
                 _conc_draw = _degrade_concurrency_status(cfg)
                 _deg_conc_keys = {str(a.get("key") or "")
                                   for a in (_conc_draw.get("active") or [])}
+            _acct_pre = {}
+            _acct_cols = None
+            if t_key == "accounts":
+                _cw = {"m": 0, "s": 0, "p": 0, "k": 0, "c": 0}
+                for _r in rows_list:
+                    if _r.get("kind") != "account":
+                        continue
+                    _q = _r["q"]
+                    _acfg = account_cfg_for(_q, cfg)
+                    _pr = _acfg.get("priority", 0)
+                    _sk, _st, _sa = account_state(_q, cfg, cand_ids, cur)
+                    _np = _q.get("providers")
+                    _p3 = _providers_text(_np, cfg) if _np is not None else ""
+                    _sub2 = " · ".join(x for x in (
+                        (_q.get("plan") or ""), _fmt_login_date(_q.get("login_at"), cfg),
+                        _p3) if x)
+                    _cmx = _latest_check_mark_for(_q, _chk_marks) if _chk_marks else None
+                    _cb, _cattr = "", theme.muted
+                    if _cmx:
+                        _cvx = _cmx.get("verdict")
+                        _czh = ui_lang(cfg) != "en"
+                        _cix, _csx, _cst = _verdict_ui(_cvx, _czh)
+                        _cattr = {"ok_bold": theme.ok, "err_bold": theme.err,
+                                  "warn_bold": theme.warn}.get(_cst, theme.muted)
+                        _cwx = _fmt_check_mark_when(_cmx.get("ts"), relative_today=True)
+                        _cb = f"{_cix} {_verdict_short(_cvx, _czh)}"
+                        if _cwx:
+                            _cb += f" · {_cwx}"
+                    _chk_now = (not _q.get("_pending") and (
+                        _q["id"] in _deg_conc_keys
+                        or ("default" in _deg_conc_keys and _q.get("current")
+                            and not _is_slot_backend(cfg))))
+                    _chk_lbl = (("⏳ " + s("degrade_conc_running", cfg))
+                                if _chk_now else "")
+                    _acct_pre[id(_r)] = {
+                        "prio": _pr, "state": _st, "sattr": _sa, "sub2": _sub2,
+                        "mark": _cb, "mark_attr": _cattr, "check": _chk_lbl,
+                    }
+                    if not _q.get("_pending"):
+                        _cw["m"] = max(_cw["m"], _disp_width(_sub2))
+                        _cw["s"] = max(_cw["s"], _disp_width(_st))
+                        _cw["p"] = max(_cw["p"], _disp_width(f"p{_pr}"))
+                        _cw["k"] = max(_cw["k"], _disp_width(_cb))
+                        _cw["c"] = max(_cw["c"], _disp_width(_chk_lbl))
+                _avail = max(20, w - rpad)
+                _x0, _gap = 4, 2
+                _need = (_cw["m"] + _cw["s"] + _cw["p"] + 2 * _gap
+                         + (_gap + _cw["k"] if _cw["k"] else 0)
+                         + (_gap + _cw["c"] if _cw["c"] else 0))
+                _cut = max(0, _need - (_avail - _x0))
+                for _key, _floor in (("m", 8), ("s", 6), ("k", 8), ("c", 6)):
+                    if _cut <= 0:
+                        break
+                    _d = min(_cut, max(0, _cw[_key] - _floor))
+                    _cw[_key] -= _d
+                    _cut -= _d
+                _x_meta = _x0
+                _x_state = _x_meta + _cw["m"] + _gap
+                _x_prio = _x_state + _cw["s"] + _gap
+                _x_mark = (_x_prio + _cw["p"] + _gap) if _cw["k"] else 0
+                _x_chk = 0
+                if _cw["c"]:
+                    _x_chk = ((_x_mark + _cw["k"] + _gap) if _cw["k"]
+                              else (_x_prio + _cw["p"] + _gap))
+                _acct_cols = {
+                    "meta": _cw["m"], "state": _cw["s"], "prio": _cw["p"],
+                    "mark": _cw["k"], "chk": _cw["c"],
+                    "x_meta": _x_meta, "x_state": _x_state,
+                    "x_prio": _x_prio, "x_mark": _x_mark, "x_chk": _x_chk,
+                }
             acct_meta = ""
             if t_key == "accounts" and results:
                 avail_cnt = sum(1 for qq in results if qq.get("ok") and usable(qq, cfg))
@@ -11784,11 +11860,10 @@ def run_tui():
                     loading = q["id"] in loading_ids or bool(q.get("_loading")) or bool(q.get("_pending"))
                     spin = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[int(time.time() * 8) % 10] if loading else ""
                     glyph, gattr = _account_glyph(q, state_key, loading, spin)
-                    plan = q.get("plan") or ""
-                    login_date = _fmt_login_date(q.get("login_at"), cfg)
-                    nprov = q.get("providers")
-                    sub3 = _providers_text(nprov, cfg) if nprov is not None else ""
-                    sub2 = " · ".join(x for x in (plan, login_date, sub3) if x)
+                    _pre = _acct_pre.get(id(row)) or {
+                        "prio": prio, "state": state, "sattr": sattr,
+                        "sub2": "", "mark": "", "mark_attr": theme.muted,
+                        "check": ""}
                     iso_line = ("" if q.get("_pending")
                                 else _isolation_card_line(_account_isolation(q, cfg), cfg))
                     age = _fmt_rel_age(q.get("queried_at"), cfg)
@@ -11803,36 +11878,6 @@ def run_tui():
                                         else (theme.muted if state_key in ("st_disabled", "st_disabled_mark") else theme.text)))
                     left1 = [rail, (glyph, gattr), (" ", theme.text), (email_disp, email_attr)]
                     left2 = [rail, ("  " + trunc_disp(iso_line, max(10, left_w - 4)), theme.muted)]
-                    left3 = [rail]
-                    meta3 = []
-                    if sub2:
-                        meta3.append((trunc_disp(sub2, max(8, left_w - 30)), theme.muted))
-                        if state or not q.get("_pending"):
-                            meta3.append((" · ", theme.muted))
-                    if state:
-                        meta3.append((state, sattr))
-                    if not q.get("_pending"):
-                        meta3.append((f"  p{prio}", theme.accent if prio > 0 else theme.muted))
-                    _cm = _latest_check_mark_for(q, _chk_marks) if _chk_marks else None
-                    if _cm:
-                        _cv = _cm.get("verdict")
-                        _czh = ui_lang(cfg) != "en"
-                        _cicon, _cs_short, _cstyle = _verdict_ui(_cv, _czh)
-                        _cattr = {"ok_bold": theme.ok, "err_bold": theme.err,
-                                  "warn_bold": theme.warn}.get(_cstyle, theme.muted)
-                        _cwhen = _fmt_check_mark_when(_cm.get("ts"), relative_today=True)
-                        _cbadge = f"{_cicon} {_verdict_short(_cv, _czh)}"
-                        if _cwhen:
-                            _cbadge += f" · {_cwhen}"
-                        meta3.append(("  " + _cbadge, _cattr))
-                    _checking_now = (
-                        q["id"] in _deg_conc_keys
-                        or ("default" in _deg_conc_keys and q.get("current")
-                            and not _is_slot_backend(cfg)))
-                    if _checking_now and not q.get("_pending"):
-                        meta3.append(("  ⏳ " + s("degrade_conc_running", cfg), theme.warn))
-                    left3.append(("  ", theme.text))
-                    left3.extend(meta3)
 
                     if q.get("_pending"):
                         if q.get("_running"):
@@ -11886,11 +11931,45 @@ def run_tui():
                         else:
                             right2 = []
 
-                    cv.segs(y, 0, left1, right_pad=max(rpad, w - right_start + 1))
-                    cv.segs(y, right_start, right1, right_pad=rpad)
-                    cv.segs(y + 1, 0, left2, right_pad=max(rpad, w - right_start + 1))
-                    cv.segs(y + 1, right_start, right2, right_pad=rpad)
-                    cv.segs(y + 2, 0, left3, right_pad=rpad)
+                    _rev = theme.sel_row if is_sel else 0
+
+                    def _sx(segs):
+                        if not _rev:
+                            return segs
+                        return [(t, (a | _rev)) for t, a in segs if t]
+
+                    if is_sel:
+                        _fill = " " * max(0, w - rpad)
+                        for _ry in (y, y + 1, y + 2):
+                            cv.safe(_ry, 0, _fill, theme.sel_row)
+                    cv.segs(y, 0, _sx(left1), right_pad=max(rpad, w - right_start + 1))
+                    cv.segs(y, right_start, _sx(right1), right_pad=rpad)
+                    cv.segs(y + 1, 0, _sx(left2), right_pad=max(rpad, w - right_start + 1))
+                    cv.segs(y + 1, right_start, _sx(right2), right_pad=rpad)
+                    cv.segs(y + 2, 0, _sx([rail]), right_pad=rpad)
+                    if _acct_cols and not q.get("_pending"):
+                        _c = _acct_cols
+                        if _pre["sub2"] and _c["meta"] > 0:
+                            cv.segs(y + 2, _c["x_meta"],
+                                    _sx([(trunc_disp(_pre["sub2"], _c["meta"]),
+                                          theme.muted)]), right_pad=rpad)
+                        if _pre["state"] and _c["state"] > 0:
+                            cv.segs(y + 2, _c["x_state"],
+                                    _sx([(trunc_disp(_pre["state"], _c["state"]),
+                                          _pre["sattr"])]), right_pad=rpad)
+                        if _c["prio"] > 0:
+                            _ptxt = trunc_disp(f"p{_pre['prio']}", _c["prio"])
+                            cv.segs(y + 2, _c["x_prio"],
+                                    _sx([(_ptxt, theme.accent if _pre["prio"] > 0
+                                          else theme.muted)]), right_pad=rpad)
+                        if _c["mark"] > 0 and _pre["mark"]:
+                            cv.segs(y + 2, _c["x_mark"],
+                                    _sx([(trunc_disp(_pre["mark"], _c["mark"]),
+                                          _pre["mark_attr"])]), right_pad=rpad)
+                        if _c["chk"] > 0 and _pre["check"]:
+                            cv.segs(y + 2, _c["x_chk"],
+                                    _sx([(trunc_disp(_pre["check"], _c["chk"]),
+                                          theme.warn)]), right_pad=rpad)
                     y += 3
                     continue
 
