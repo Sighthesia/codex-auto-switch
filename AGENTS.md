@@ -86,9 +86,10 @@ usage limit, restart the Codex app-server daemon, and resume Herdr panes.
   mark while a fresh detection re-marks the account immediately.
   `save_state` unions on-disk `flagged_accounts` with the in-memory copy so a
   stale watcher process cannot clear a fresh flag. `mark_history`
-  (`[ts, pid, reason]`, 90 d, appended by `_mark_flagged` and the
+  (`[ts, pid, reason]`, long-term 3650 d, appended by `_mark_flagged` and the
   auto-disable path, union-merged in `save_state`) is the audit timeline used
-  by `pool report` correlation waves — a stale writer cannot erase it either. Stdlib-only, CLI +
+  by `pool report` correlation waves and per-account month/total mark stats —
+  a stale writer cannot erase it either. Stdlib-only, CLI +
   `--json`/`--plan`/`--describe`. The main script only
   persists config, invokes it via `_invoke_degrade_plan`, notifies, and
   renders results (`format_check_evidence_rich`, `_verdict_ui`); TUI
@@ -421,15 +422,24 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   timestamp archived_at/disabled_at/last mark in the current local week —
   expired logins carry no timestamp and count only in total), `加号数 {week}/{total}
   （本周/总）` (accounts added since local Monday 00:00 via
-  `_overview_week_adds`: slot.json `created_at` for slots, token `login_at`
-  proxy for cc-switch; total = all accounts incl. archived), then
+  `_overview_add_stats` — returns week/month/total; overview shows week/total
+  only; slot.json `created_at` for slots, token `login_at` proxy for
+  cc-switch; total = all accounts incl. archived), then
   no-data/shelved/pending when non-zero and `并发数 {now}/{peak}
   （当前/最大）`. `用量`: `切号次数 {today}/{week}（今日/本周）` (since
-  local midnight / Monday 00:00, from state `switch_history`) — 90-day
-  `[ts, kind]` ring appended by
+  local midnight / Monday 00:00, from state `switch_history`) — long-term
+  (3650 d) `[ts, kind, pid]` history appended by
   `switch_and_resume` (auto), `_record_switch_event` (manual) and the
   watcher's external-switch detection (manual, de-duped within 120 s),
-  union-merged in `save_state`; `今日用量 ≈N×` = today's switches + current
+  union-merged in `save_state` (pid = target account); the overview keeps
+  only today/week (no month/total): month and total are shown in the
+  detail views instead — `pool detail` / TUI `i` adds `切号统计 今日/本周/本月/总`
+  and `标记统计 本周/本月/总` via `_account_window_stats` (history plus
+  legacy `account_events` totals as lower bound), and `pool report` / TUI
+  `e` (`_pool_report_data` `long_stats`, JSON included) prints a
+  `长期统计（月/总）` block with switches, adds and dead counts
+  (week/month/total + expired/auto-off/archived breakdown).
+  `今日用量 ≈N×` = today's switches + current
   account's consumed 5h fraction (estimate: each limit switch spent one
   window); pool capacity (`总余量`) in full-window units (sum of remaining
   %/100 over enabled healthy accounts, 5h and 7d); `使用/恢复比 r5/r7

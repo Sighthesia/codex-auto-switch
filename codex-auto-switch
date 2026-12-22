@@ -1279,15 +1279,16 @@ def save_state(st):
             merged = [t for t in merged if now_s - t < 3600]
             if merged or st.get("switch_times") or disk.get("switch_times"):
                 st["switch_times"] = merged
-            # Switch history (90d): union disk+memory so a stale watcher
-            # copy cannot erase switches recorded by a manual/TUI process.
+            # Switch history (long-term): union disk+memory so a stale
+            # watcher copy cannot erase switches recorded by a manual/TUI
+            # process. Entries carry the target pid for per-account stats.
             _hist_pairs = set()
             for _src in (disk.get("switch_history"), st.get("switch_history")):
-                for _ts, _kind in _switch_history_normalize(_src, now_s):
-                    _hist_pairs.add((round(_ts, 3), _kind))
+                for _ts, _kind, _pid in _switch_history_normalize(_src, now_s):
+                    _hist_pairs.add((round(_ts, 3), _kind, _pid))
             if _hist_pairs or disk.get("switch_history") or st.get("switch_history"):
-                st["switch_history"] = [[t, k] for t, k in sorted(_hist_pairs)]
-            # Mark history (90d): same union so detection marks recorded by a
+                st["switch_history"] = [[t, k, p] for t, k, p in sorted(_hist_pairs)]
+            # Mark history (long-term): same union so detection marks recorded by a
             # manual check/TUI are never erased by a stale watcher copy.
             _mark_pairs = set()
             for _src in (disk.get("mark_history"), st.get("mark_history")):
@@ -5558,8 +5559,8 @@ def _enable_account(provider_id):
     save_state(st)
 
 
-SWITCH_HISTORY_RETENTION_SEC = 90 * 86400
-MARK_HISTORY_RETENTION_SEC = 90 * 86400
+SWITCH_HISTORY_RETENTION_SEC = 3650 * 86400  # long-term: month/total stats stay viewable
+MARK_HISTORY_RETENTION_SEC = 3650 * 86400
 MARK_WAVE_GAP_SEC = 1800  # marks within 30 min are treated as one correlated wave
 
 
@@ -5613,55 +5614,106 @@ def _mark_waves(hist, gap_sec=None):
 
 
 def _switch_history_normalize(hist, now=None):
-    """Normalize state switch_history entries to sorted [ts, kind] pairs."""
+    """Normalize state switch_history entries to sorted [ts, kind, pid]."""
     now = time.time() if now is None else now
     out = []
     for e in hist or []:
         try:
             if isinstance(e, (list, tuple)) and len(e) >= 2:
                 ts, kind = float(e[0]), str(e[1])
+                pid = str(e[2]) if len(e) >= 3 and e[2] else ""
             else:
-                ts, kind = float(e), "auto"
+                ts, kind, pid = float(e), "auto", ""
         except (TypeError, ValueError):
             continue
         if kind not in ("auto", "manual"):
             kind = "auto"
         if 0 <= now - ts < SWITCH_HISTORY_RETENTION_SEC:
-            out.append([ts, kind])
+            out.append([ts, kind, pid])
     out.sort()
     return out
 
 
-def _record_switch_history(st, kind="auto", ts=None):
-    """Append a switch timestamp (retained 90d) for dashboard 24h/7d counts."""
+def _record_switch_history(st, kind="auto", ts=None, pid=""):
+    """Append a switch timestamp + target pid (retention long-term)."""
     if not isinstance(st, dict):
         return
     ts = time.time() if ts is None else float(ts)
     # Prune against the real clock, not the appended ts: entries newer
     # than ts (out-of-order backfill in tests) must survive.
     hist = _switch_history_normalize(st.get("switch_history"))
-    hist.append([ts, kind if kind in ("auto", "manual") else "auto"])
+    hist.append([ts, kind if kind in ("auto", "manual") else "auto", str(pid or "")])
     hist.sort()
     st["switch_history"] = hist
 
 
 def switch_history_stats(st, now=None):
-    """Today (since local midnight) / this week (since Monday 00:00) switch
-    counts split auto/manual."""
+    """Switch counts for today (local midnight), this week (Monday 00:00),
+    this month (1st 00:00) and all retained history (total); today is also
+    split auto/manual."""
     now = time.time() if now is None else now
     lt = time.localtime(now)
     day_start = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday,
                              0, 0, 0, 0, 0, -1))
     week_start = day_start - lt.tm_wday * 86400
+    month_start = time.mktime((lt.tm_year, lt.tm_mon, 1, 0, 0, 0, 0, 0, -1))
     hist = _switch_history_normalize((st or {}).get("switch_history"), now)
-    stats = {"today": 0, "today_auto": 0, "today_manual": 0, "week": 0}
-    for ts, kind in hist:
+    stats = {"today": 0, "today_auto": 0, "today_manual": 0,
+             "week": 0, "month": 0, "total": 0}
+    for ts, kind, _pid in hist:
+        stats["total"] += 1
+        if ts >= month_start:
+            stats["month"] += 1
         if ts >= week_start:
             stats["week"] += 1
         if ts >= day_start:
             stats["today"] += 1
             stats["today_auto" if kind == "auto" else "today_manual"] += 1
     return stats
+
+
+def _account_window_stats(st, pid, now=None):
+    """Per-account time-window counts from history: switches
+    (today/week/month/total) and marks (week/month/total). Totals also keep
+    legacy account_events counters when larger."""
+    now = time.time() if now is None else now
+    lt = time.localtime(now)
+    day0 = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1))
+    week0 = day0 - lt.tm_wday * 86400
+    month0 = time.mktime((lt.tm_year, lt.tm_mon, 1, 0, 0, 0, 0, 0, -1))
+    pid = str(pid or "")
+    sw = {"today": 0, "week": 0, "month": 0, "total": 0}
+    mk = {"week": 0, "month": 0, "total": 0}
+    for ts, _kind, p in _switch_history_normalize((st or {}).get("switch_history"), now):
+        if p != pid:
+            continue
+        sw["total"] += 1
+        if ts >= month0:
+            sw["month"] += 1
+        if ts >= week0:
+            sw["week"] += 1
+        if ts >= day0:
+            sw["today"] += 1
+    for ts, p, _reason in _mark_history_normalize((st or {}).get("mark_history"), now):
+        if p != pid:
+            continue
+        mk["total"] += 1
+        if ts >= month0:
+            mk["month"] += 1
+        if ts >= week0:
+            mk["week"] += 1
+    ev = ((st or {}).get("account_events") or {}).get(pid) or {}
+    try:
+        sw["total"] = max(sw["total"], int(ev.get("switches_to") or 0))
+    except (TypeError, ValueError):
+        pass
+    try:
+        _mk_ev = (int(ev.get("degraded_marks") or 0) + int(ev.get("capacity_marks") or 0)
+                  + int(ev.get("flagged_marks") or 0))
+        mk["total"] = max(mk["total"], _mk_ev)
+    except (TypeError, ValueError):
+        pass
+    return {"switches": sw, "marks": mk}
 
 
 def _bump_account_event(st, pid, counter, ts_field=None, extra=None):
@@ -5693,7 +5745,7 @@ def _record_switch_event(provider_id):
     try:
         st = load_state()
         _bump_account_event(st, provider_id, "switches_to", "last_switch_at")
-        _record_switch_history(st, "manual")
+        _record_switch_history(st, "manual", pid=provider_id)
         save_state(st)
     except Exception:
         pass
@@ -8308,7 +8360,7 @@ def switch_and_resume(candidate, pane_ids, st, cfg, previous_email="", exec_sess
         return False
     recent.append(now)
     st["switch_times"] = recent
-    _record_switch_history(st, "auto", now)
+    _record_switch_history(st, "auto", now, pid=candidate.get("id"))
     st["_last_current_account"] = candidate["id"]
     _bump_account_event(st, candidate["id"], "switches_to", "last_switch_at")
     _invalidate_quota_snapshot()
@@ -9998,13 +10050,16 @@ def _overview_dead_stats(cfg, results, now=None):
     """Dead-account stats over ALL known accounts (archived included, and
     archived counts as dead; shelved is not dead).
 
-    Returns {"total", "week", "expired", "marked", "archived"}; `week`
-    counts deaths whose timestamp (archived_at / disabled_at / last mark)
-    falls in the current local week — expired logins carry no timestamp, so
-    they only count in `total`."""
+    Returns {"total", "week", "month", "expired", "marked", "archived"};
+    `week`/`month` count deaths whose timestamp (archived_at / disabled_at /
+    last mark) falls in the current local week / month — expired logins
+    carry no timestamp, so they only count in `total`."""
     now = time.time() if now is None else now
     week0 = _local_week_start(now)
-    out = {"total": 0, "week": 0, "expired": 0, "marked": 0, "archived": 0}
+    _lt = time.localtime(now)
+    month0 = time.mktime((_lt.tm_year, _lt.tm_mon, 1, 0, 0, 0, 0, 0, -1))
+    out = {"total": 0, "week": 0, "month": 0,
+           "expired": 0, "marked": 0, "archived": 0}
     try:
         evs = (load_state() or {}).get("account_events") or {}
     except Exception:
@@ -10034,8 +10089,11 @@ def _overview_dead_stats(cfg, results, now=None):
         out["total"] += 1
         out[kind] += 1
         try:
-            if isinstance(ts, (int, float)) and not isinstance(ts, bool) and float(ts) >= week0:
-                out["week"] += 1
+            if isinstance(ts, (int, float)) and not isinstance(ts, bool):
+                if float(ts) >= month0:
+                    out["month"] += 1
+                if float(ts) >= week0:
+                    out["week"] += 1
         except (TypeError, ValueError):
             pass
     return out
@@ -10049,41 +10107,56 @@ def _local_week_start(now=None):
     return day0 - lt.tm_wday * 86400
 
 
-def _overview_week_adds(cfg, now=None, results=None):
-    """Accounts added since local Monday 00:00.
+def _overview_add_stats(cfg, now=None, results=None):
+    """Account-add counts: {"week", "month", "total"}.
 
     Slot backend: slot.json `created_at` (survives archive). cc-switch
     backend: token login time (`login_at`) of the scanned rows as a proxy
-    for when the account was added.
+    for when the account was added. Boundaries: local Monday 00:00 / 1st 00:00.
     """
     now = time.time() if now is None else now
-    week0 = _local_week_start(now)
-    n = 0
+    lt = time.localtime(now)
+    day0 = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1))
+    week0 = day0 - lt.tm_wday * 86400
+    month0 = time.mktime((lt.tm_year, lt.tm_mon, 1, 0, 0, 0, 0, 0, -1))
+    out = {"week": 0, "month": 0, "total": 0}
+    stamps = []
     try:
         if _is_slot_backend(cfg):
             for sid in _slot_ids():
                 meta = _load_slot_meta(sid) or {}
                 ca = meta.get("created_at")
                 dt = parse_iso(ca) if isinstance(ca, str) else None
-                try:
-                    if dt is not None and dt.timestamp() >= week0:
-                        n += 1
-                except (TypeError, ValueError, OSError):
-                    continue
+                ts = None
+                if dt is not None:
+                    try:
+                        ts = dt.timestamp()
+                    except (TypeError, ValueError, OSError):
+                        ts = None
+                stamps.append(ts)
         else:
-            seen = set()
+            seen = {}
             for q in results or []:
+                pid = str(q.get("id") or "")
+                if not pid:
+                    continue
                 try:
                     ts = float(q.get("login_at") or 0)
                 except (TypeError, ValueError):
-                    continue
-                pid = q.get("id") or ""
-                if ts >= week0 and pid not in seen:
-                    seen.add(pid)
-                    n += 1
+                    ts = None
+                if pid not in seen or (ts and ts > seen[pid]):
+                    seen[pid] = ts
+            stamps.extend(seen.values())
     except Exception:
         pass
-    return n
+    for ts in stamps:
+        out["total"] += 1
+        if isinstance(ts, (int, float)) and not isinstance(ts, bool):
+            if ts >= month0:
+                out["month"] += 1
+            if ts >= week0:
+                out["week"] += 1
+    return out
 
 
 def _overview_dep_flags():
@@ -10921,6 +10994,7 @@ def _account_detail_data(q, cfg, st=None):
                                             - (time.time() - flagged_active[pid])))
                                   if pid in flagged_active else None),
         "events": dict(evts),
+        "windows": _account_window_stats(st, pid, time.time()),
         "five_used": q.get("five"), "seven_used": q.get("seven"),
         "resets5": q.get("resets5"), "resets7": q.get("resets7"),
         "queried_at": q.get("queried_at"),
@@ -11088,11 +11162,20 @@ def _pool_report_data(cfg, st=None, days=30, now=None):
         if g["n"] >= 2 and g["dead"] == g["n"] and g["key"] not in ("直连", "direct"):
             hints.append({"tone": "warn", "kind": "exit_all_dead",
                           "exit": g["key"], "n": g["n"]})
+    try:
+        _long_stats = {
+            "switches": switch_history_stats(st, now),
+            "adds": _overview_add_stats(cfg, now, results),
+            "dead": _overview_dead_stats(cfg, results, now),
+        }
+    except Exception:
+        _long_stats = {}
     return {
         "generated_at": now, "days": days,
         "totals": totals, "rows": rows,
         "groups_iso": groups_iso, "groups_exit": groups_exit,
         "groups_plan": groups_plan, "waves": waves, "hints": hints,
+        "long_stats": _long_stats,
         "window_start": window_start,
         "history_since": (hist_all[0][0] if hist_all else None),
     }
@@ -11145,6 +11228,30 @@ def _pool_report_lines(cfg, days=30, st=None):
          f"·flagged {t['flagged_off']}·archived {t['archived']})"
          f" · shelved {t['shelved']} · exhausted {t['exhausted']}"
          f" · no-data {t['nodata']} · disabled {t['disabled']}"), "text")
+    _ls = d.get("long_stats") or {}
+    if _ls:
+        _lsw = _ls.get("switches") or {}
+        _lad = _ls.get("adds") or {}
+        _lde = _ls.get("dead") or {}
+        add("")
+        add("长期统计（月/总）" if zh else "Long-term stats (month/total)", "accent_bold")
+        add((f"  {pad_disp('切号次数', 10)}今日 {_lsw.get('today', 0)} · 本周 {_lsw.get('week', 0)}"
+             f" · 本月 {_lsw.get('month', 0)} · 总 {_lsw.get('total', 0)}" if zh else
+             f"  {pad_disp('switches', 10)}today {_lsw.get('today', 0)} · week {_lsw.get('week', 0)}"
+             f" · month {_lsw.get('month', 0)} · total {_lsw.get('total', 0)}"), "text")
+        add((f"  {pad_disp('加号数', 10)}本周 {_lad.get('week', 0)} · 本月 {_lad.get('month', 0)}"
+             f" · 总 {_lad.get('total', 0)}" if zh else
+             f"  {pad_disp('added', 10)}week {_lad.get('week', 0)} · month {_lad.get('month', 0)}"
+             f" · total {_lad.get('total', 0)}"), "text")
+        _lde_txt = (f"失效 {_lde.get('expired', 0)}·降智停用 {_lde.get('marked', 0)}"
+                    f"·归档 {_lde.get('archived', 0)}" if zh else
+                    f"expired {_lde.get('expired', 0)}·auto-off {_lde.get('marked', 0)}"
+                    f"·archived {_lde.get('archived', 0)}")
+        add((f"  {pad_disp('废号数', 10)}本周 {_lde.get('week', 0)} · 本月 {_lde.get('month', 0)}"
+             f" · 总 {_lde.get('total', 0)}（{_lde_txt}）" if zh else
+             f"  {pad_disp('dead', 10)}week {_lde.get('week', 0)} · month {_lde.get('month', 0)}"
+             f" · total {_lde.get('total', 0)} ({_lde_txt})"),
+            "err" if _lde.get("expired") else ("warn" if _lde.get("total") else "muted"))
     if d.get("history_since"):
         add((f"标记历史起始 {_fmt_detail_ts(d['history_since'])}（更早的标记只有累计计数）"
              if zh else
@@ -11422,6 +11529,21 @@ def _account_detail_rows(d, cfg):
         last_bits.append(t("切换 ", "switch ") + _fmt_detail_ts(ev.get("last_switch_at")))
     kv(t("上次", "Last"), " · ".join(last_bits) if last_bits else "—",
        "text" if last_bits else "muted")
+    _win = d.get("windows") or {}
+    if _win:
+        _ws = _win.get("switches") or {}
+        _wm = _win.get("marks") or {}
+        kv(t("切号统计", "Switches"),
+           t(f"今日 {_ws.get('today', 0)} · 本周 {_ws.get('week', 0)} · "
+             f"本月 {_ws.get('month', 0)} · 总 {_ws.get('total', 0)}",
+             f"today {_ws.get('today', 0)} · week {_ws.get('week', 0)} · "
+             f"month {_ws.get('month', 0)} · total {_ws.get('total', 0)}"), "text")
+        kv(t("标记统计", "Marks"),
+           t(f"本周 {_wm.get('week', 0)} · 本月 {_wm.get('month', 0)} · "
+             f"总 {_wm.get('total', 0)}",
+             f"week {_wm.get('week', 0)} · month {_wm.get('month', 0)} · "
+             f"total {_wm.get('total', 0)}"),
+           "warn" if _wm.get("total") else "muted")
 
     # Quota & floors
     section(t("额度", "Quota"))
@@ -14515,15 +14637,18 @@ def run_tui():
                 if _dstat["archived"]:
                     _parts.append(s("dash_dead_archived", cfg_now).format(n=_dstat["archived"]))
                 status_cells.append((s("dash_dead", cfg_now).format(
-                    w=_dstat["week"], n=_dstat["total"], detail="·".join(_parts)),
+                    w=_dstat["week"], n=_dstat["total"],
+                    detail="·".join(_parts)),
                     theme.err if _dstat["expired"] else theme.warn))
             else:
                 status_cells.append((s("dash_dead_zero", cfg_now), theme.muted))
-            _week_adds = _overview_week_adds(cfg_now, _now, results)
-            _all_total = len({str(_q.get("id") or "") for _q in results
-                              if isinstance(_q, dict) and _q.get("id")})
+            _astat = _overview_add_stats(cfg_now, _now, results)
             status_cells.append((s("dash_week_adds", cfg_now).format(
-                n=_week_adds, total=_all_total or total), theme.text))
+                n=_astat["week"], total=_astat["total"] or total), theme.text))
+            # 并发数 before the optional counters so narrow terminals keep it.
+            status_cells.append((s("dash_conc", cfg_now).format(
+                pair=_degrade_concurrency_pair(conc or {})),
+                theme.warn if conc_cur else theme.muted))
             if nodata_n:
                 status_cells.append((s("dash_nodata", cfg_now).format(n=nodata_n), theme.warn))
             if shelved_n:
@@ -14531,9 +14656,6 @@ def run_tui():
             if pend_n:
                 status_cells.append((s("dash_pending", cfg_now).format(n=pend_n),
                                      theme.warn if pend_paused else theme.accent))
-            status_cells.append((s("dash_conc", cfg_now).format(
-                pair=_degrade_concurrency_pair(conc or {})),
-                theme.warn if conc_cur else theme.muted))
 
             # Usage row: switch counts (today/this week) + today's quota
             # consumption multiple, pool capacity in "one full account window"
@@ -14586,7 +14708,8 @@ def run_tui():
             try:
                 _sw = switch_history_stats(load_state(), _now)
             except Exception:
-                _sw = {"today": 0, "today_auto": 0, "today_manual": 0, "week": 0}
+                _sw = {"today": 0, "today_auto": 0, "today_manual": 0,
+                       "week": 0, "month": 0, "total": 0}
             usage_cells.append((s("dash_switches", cfg_now).format(
                 d=_sw["today"], w=_sw["week"]), theme.text))
             # Today's usage ≈ one window per switch today + current account's
@@ -17122,7 +17245,7 @@ def cycle(st, cfg, from_start=False):
         # process; don't double-count when the watcher notices afterwards.
         _hist = _switch_history_normalize(st.get("switch_history"))
         if not _hist or time.time() - _hist[-1][0] > 120:
-            _record_switch_history(st, "manual")
+            _record_switch_history(st, "manual", pid=_cur_now)
         st["_last_current_account"] = _cur_now
         # An external switch means another client/UI may have used the
         # pool since our ledger was written; drop it so the next decision
