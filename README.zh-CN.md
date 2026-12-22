@@ -132,6 +132,7 @@ codex-auto-switch slot add 'email---password---2FA'   # 一条命令：分配槽
 codex-auto-switch slot list                          # iso=bwrap · home=...
 codex-auto-switch slot verify|activate|sync slot-01
 codex-auto-switch slot import-host --dry-run         # 预览把宿主旧会话导入槽位
+codex-auto-switch slot import-legacy --dry-run       # 预览把隔离前旧账号（含检测记录）作为归档接入统计
 ```
 
 ## 配置简述

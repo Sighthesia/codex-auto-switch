@@ -637,7 +637,7 @@ _STR = {
         "col_account": "账号", "col_reset5": "5h 重置", "col_reset7": "7d 重置", "col_status": "状态",
         "col_five_rem": "5h 剩余", "col_seven_rem": "7d 剩余",
         "col_five_used": "5h用量", "col_seven_used": "7d用量", "col_updated": "上次更新",
-        "st_usable": "可用", "st_pinned": "可用·置顶", "st_current": "当前·可用", "st_shelved": "静置",
+        "st_usable": "可用", "st_pinned": "可用·置顶", "st_current": "当前·可用", "st_shelved": "静置", "st_archived": "已归档",
         "st_disabled": "已停用", "st_full": "额度不足",
         "disabled_mark_degraded": "已停用·降智", "disabled_mark_capacity": "已停用·capacity标记",
         "disabled_mark_flagged": "已停用·已标记",
@@ -891,7 +891,7 @@ _STR = {
         "col_account": "Account", "col_reset5": "5h reset", "col_reset7": "7d reset", "col_status": "Status",
         "col_five_rem": "5h left", "col_seven_rem": "7d left",
         "col_five_used": "5h used", "col_seven_used": "7d used", "col_updated": "Updated",
-        "st_usable": "Available", "st_pinned": "Available·pinned", "st_current": "Current·available", "st_shelved": "Shelved",
+        "st_usable": "Available", "st_pinned": "Available·pinned", "st_current": "Current·available", "st_shelved": "Shelved", "st_archived": "Archived",
         "st_disabled": "Disabled", "st_full": "Below quota",
         "disabled_mark_degraded": "Disabled·degraded", "disabled_mark_capacity": "Disabled·capacity",
         "disabled_mark_flagged": "Disabled·marked",
@@ -1750,6 +1750,231 @@ def _slot_allocate_for_email(email):
                 continue
             raise
     raise ValueError(f"could not allocate a slot for {email}")
+
+def _legacy_cc_accounts():
+    """Pre-slot CC-Switch official accounts (deduped by email).
+
+    Sources: the CC Switch OAuth store (`email`, `account_id`,
+    `chatgpt_account_id`) and official provider cards (provider id,
+    `created_at` ms, authBinding accountId, email parsed from the card name
+    or matched via the OAuth store). Old config annotations only contribute
+    archive timestamps. Returns sorted dicts:
+    {email, provider_ids, account_id, chatgpt_account_id, created_ts,
+     archived_at, archived_source}.
+    """
+    out = {}
+
+    def _acc(email):
+        em = str(email or "").strip().lower()
+        if not em or "@" not in em:
+            return None
+        return out.setdefault(em, {
+            "email": em, "provider_ids": [], "account_id": "",
+            "chatgpt_account_id": "", "created_ts": None,
+            "archived_at": None, "archived_source": False})
+
+    oauth_by_aid = {}
+    try:
+        raw = json.loads(Path(OAUTH_DB).read_text(encoding="utf-8"))
+        accs = raw.get("accounts") if isinstance(raw, dict) else None
+        if isinstance(accs, dict):
+            for k, v in accs.items():
+                if not isinstance(v, dict):
+                    continue
+                em = str(v.get("email") or "").strip().lower()
+                aid = str(v.get("account_id") or k or "")
+                chatgpt_id = str(v.get("chatgpt_account_id") or "")
+                if aid:
+                    oauth_by_aid[aid] = (em, chatgpt_id)
+                r = _acc(em)
+                if r:
+                    if not r["account_id"]:
+                        r["account_id"] = aid
+                    if not r["chatgpt_account_id"]:
+                        r["chatgpt_account_id"] = chatgpt_id
+    except Exception:
+        pass
+    try:
+        con = sqlite3.connect(f"file:{CC_DB}?mode=ro", uri=True)
+        try:
+            rows = con.execute(
+                "SELECT id,name,meta,created_at FROM providers "
+                "WHERE app_type='codex' AND category='official'").fetchall()
+        finally:
+            con.close()
+    except Exception:
+        rows = []
+    for pid, name, meta, created in rows:
+        try:
+            m = json.loads(meta or "{}")
+            if not isinstance(m, dict):
+                m = {}
+        except Exception:
+            m = {}
+        aid = str(((m.get("authBinding") or {}).get("accountId")) or "")
+        em = ""
+        mm = re.search(r"[\w.+-]+@[\w.-]+", str(name or ""))
+        if mm:
+            em = mm.group(0).lower()
+        if not em and aid and aid in oauth_by_aid:
+            em = oauth_by_aid[aid][0]
+        if not em:
+            mm = re.search(r"[\w.+-]+@[\w.-]+", json.dumps(m, ensure_ascii=False))
+            if mm:
+                em = mm.group(0).lower()
+        r = _acc(em)
+        if not r:
+            continue
+        if pid and pid not in r["provider_ids"]:
+            r["provider_ids"].append(str(pid))
+        if not r["account_id"] and aid:
+            r["account_id"] = aid
+        if not r["chatgpt_account_id"] and aid in oauth_by_aid:
+            r["chatgpt_account_id"] = oauth_by_aid[aid][1]
+        try:
+            raw_ts = float(created)
+            ts = raw_ts / 1000.0 if raw_ts > 1e11 else raw_ts
+            if ts > 0 and (r["created_ts"] is None or ts < r["created_ts"]):
+                r["created_ts"] = ts
+        except (TypeError, ValueError):
+            pass
+    try:
+        raw_accs = load_raw_config().get("accounts") or {}
+    except Exception:
+        raw_accs = {}
+    for r in out.values():
+        for sel in list(r["provider_ids"]) + [r["email"], r.get("account_id") or ""]:
+            if not sel:
+                continue
+            ac = raw_accs.get(sel)
+            if isinstance(ac, dict) and ac.get("archived"):
+                r["archived_source"] = True
+                at = ac.get("archived_at")
+                if isinstance(at, (int, float)) and not isinstance(at, bool) and at > 0:
+                    r["archived_at"] = float(at)
+    return sorted(out.values(), key=lambda r: r["email"])
+
+
+def _slot_import_legacy(cfg=None, dry_run=False):
+    """Import legacy CC-Switch official accounts as ARCHIVED slot shells.
+
+    Each legacy account without an existing slot (matched by email) gets a
+    metadata-only slot (no auth.json, enabled=false) pinned with the legacy
+    card's created_at, then is marked archived (archive_reason
+    `legacy-import`) so it stays hidden from the TUI list but participates
+    in statistics / reports. Legacy per-account counters (account_events)
+    are merged into the new slot id and switch/mark history entries keyed by
+    old provider ids are remapped/copied; degrade-check evidence files match
+    by account email automatically. Existing slots and old data are untouched;
+    a backup of config/state/slots index is written first.
+    """
+    cfg = cfg if cfg is not None else load_config()
+    accounts = _legacy_cc_accounts()
+    existing = {}
+    for sid in _slot_ids():
+        meta = _load_slot_meta(sid) or {}
+        em = str(meta.get("account_email") or "").strip().lower()
+        if em:
+            existing[em] = sid
+    used = set(_slot_ids()) | set(_load_slots_index().get("slots") or [])
+    n = 1
+    plans, skipped = [], []
+    for r in accounts:
+        em = r["email"]
+        if em in existing:
+            skipped.append({"email": em, "slot_id": existing[em], "reason": "existing-slot"})
+            continue
+        while f"slot-{n:02d}" in used:
+            n += 1
+        sid = f"slot-{n:02d}"
+        used.add(sid)
+        plans.append((sid, r))
+    imported = [{"slot_id": sid, "email": r["email"], "created_ts": r["created_ts"],
+                 "archived_at": r["archived_at"], "provider_ids": list(r["provider_ids"])}
+                for sid, r in plans]
+    if dry_run:
+        return {"accounts": len(accounts), "imported": imported, "skipped": skipped,
+                "backup": None, "dry_run": True}
+    backup = None
+    if plans:
+        ts = time.strftime("%Y%m%d-%H%M%S")
+        bdir = STATE_DIR / "backups" / f"legacy-import-{ts}"
+        try:
+            bdir.mkdir(parents=True, exist_ok=True)
+            for src, name in ((CONFIG_FILE, "config.json"),
+                              (STATE_FILE, "state.json"),
+                              (_slots_index_path(), "slots.json")):
+                try:
+                    if Path(src).is_file():
+                        shutil.copy2(src, bdir / name)
+                except Exception:
+                    pass
+            backup = str(bdir)
+        except Exception:
+            backup = None
+    st = load_state()
+    changed_state = False
+    for sid, r in plans:
+        label = r["email"].split("@")[0] or sid
+        slot_init(sid, email=r["email"],
+                  account_id=(r.get("chatgpt_account_id") or r.get("account_id") or ""),
+                  label=label, enabled=False)
+        patch = {"enabled": False}
+        if r.get("created_ts"):
+            try:
+                patch["created_at"] = datetime.fromtimestamp(
+                    float(r["created_ts"]), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            except (TypeError, ValueError, OSError):
+                pass
+        try:
+            _slot_update_meta(sid, patch)
+        except Exception:
+            pass
+        save_account_cfg(sid, {"archived": True, "archived_at": r.get("archived_at"),
+                               "archive_reason": "legacy-import"})
+        old_ids = {str(x) for x in (list(r.get("provider_ids") or [])
+                                    + [r.get("account_id") or ""]) if x}
+        if not old_ids:
+            continue
+        if not isinstance(st.get("account_events"), dict):
+            st["account_events"] = {}
+        evs = st["account_events"]
+        new_ev = dict(evs.get(sid) or {}) if isinstance(evs.get(sid), dict) else {}
+        for oid in old_ids:
+            oev = evs.get(oid)
+            if not isinstance(oev, dict):
+                continue
+            for k, v in oev.items():
+                if k.endswith("_marks") or k == "switches_to":
+                    try:
+                        new_ev[k] = max(int(new_ev.get(k) or 0), int(v or 0))
+                    except (TypeError, ValueError):
+                        pass
+                elif k.endswith("_at"):
+                    try:
+                        new_ev[k] = max(float(new_ev.get(k) or 0), float(v or 0))
+                    except (TypeError, ValueError):
+                        pass
+                elif k == "last_mark_reason" and v:
+                    new_ev[k] = v
+        if new_ev:
+            evs[sid] = new_ev
+            changed_state = True
+        sh = _switch_history_normalize(st.get("switch_history"))
+        add_sw = [[t, k, sid] for t, k, pid in sh if pid in old_ids and pid != sid]
+        if add_sw:
+            st["switch_history"] = _switch_history_normalize(sh + add_sw)
+            changed_state = True
+        mh = _mark_history_normalize(st.get("mark_history"))
+        add_mk = [[t, sid, rsn] for t, pid, rsn in mh if pid in old_ids and pid != sid]
+        if add_mk:
+            st["mark_history"] = _mark_history_normalize(mh + add_mk)
+            changed_state = True
+    if changed_state:
+        save_state(st)
+    return {"accounts": len(accounts), "imported": imported, "skipped": skipped,
+            "backup": backup, "dry_run": False}
+
 
 def _slot_add_via_relogin(slot_id, credential, cfg=None):
     """Run relogin --slot <id> --add with the credential on stdin."""
@@ -4204,7 +4429,7 @@ def cmd_slot(args):
     cfg = load_config()
     CFG = cfg
     if not args:
-        print("用法: codex-auto-switch slot init|add|resume|import-host|list|inspect|verify|start|stop|activate|update|sync ...", file=sys.stderr)
+        print("用法: codex-auto-switch slot init|add|resume|import-host|import-legacy|list|inspect|verify|start|stop|activate|update|sync ...", file=sys.stderr)
         return 2
     cmd = args[0]
     rest = args[1:]
@@ -4228,6 +4453,27 @@ def cmd_slot(args):
                 skip_next = True
             continue
         pos.append(a)
+    if cmd == "import-legacy":
+        # Import pre-slot CC Switch accounts as archived slot shells (stats
+        # only: hidden from the TUI list, included in reports/statistics).
+        try:
+            res = _slot_import_legacy(cfg, dry_run=_flag("--dry-run"))
+        except Exception as e:
+            print(f"slot import-legacy 失败: {type(e).__name__}: {e}", file=sys.stderr)
+            return 1
+        if _flag("--json"):
+            print(json.dumps(res, ensure_ascii=False, indent=1))
+        else:
+            verb = "将导入" if res["dry_run"] else "已导入"
+            print(f"旧 CC Switch 官方账号 {res['accounts']} 个 · 已有槽位跳过 "
+                  f"{len(res['skipped'])} 个 · {verb} {len(res['imported'])} 个（归档，仅统计用）")
+            for it in res["imported"]:
+                print(f"  {it['slot_id']}  {it['email']}")
+            if res.get("backup"):
+                print(f"备份: {res['backup']}")
+            if res["dry_run"] and res["imported"]:
+                print("（dry-run：未写入；去掉 --dry-run 执行导入）")
+        return 0
     if cmd == "add":
         # 一键新增账号入隔离池：分配/复用槽位 -> relogin --slot --add（浏览器 OAuth）
         cred = pos[0] if pos else ""
@@ -10958,7 +11204,9 @@ def _account_detail_data(q, cfg, st=None):
         if "capacity" in reasons or "at capacity" in reasons or "overload" in reasons:
             capacity_checks += 1
     five_min, seven_min = effective_thresholds(q, cfg)
-    if acfg.get("shelved"):
+    if acfg.get("archived"):
+        state_key = "st_archived"
+    elif acfg.get("shelved"):
         state_key = "st_shelved"
     elif not q.get("ok"):
         state_key = q.get("snap_state") or _unavail_key(q)
@@ -10981,6 +11229,9 @@ def _account_detail_data(q, cfg, st=None):
         "providers": q.get("providers"), "current": bool(q.get("current")),
         "ok": q.get("ok"), "error": q.get("error"),
         "state_key": state_key,
+        "archived": bool(acfg.get("archived")),
+        "archived_at": acfg.get("archived_at"),
+        "archive_reason": acfg.get("archive_reason"),
         "enabled": acfg.get("enabled", True),
         "shelved": bool(acfg.get("shelved")),
         "shelved_at": acfg.get("shelved_at"),
@@ -11387,14 +11638,14 @@ def _detail_state(d, cfg):
         label = s(key, cfg)
     tone = {"st_current": "accent_bold", "st_usable": "ok", "st_pinned": "ok",
             "st_disabled_mark": "warn", "st_disabled": "muted", "st_shelved": "muted",
-            "st_loading": "warn"}.get(key, "err")
+            "st_archived": "muted", "st_loading": "warn"}.get(key, "err")
     return key, label, tone
 
 
 def _detail_state_glyph(key):
     return {"st_current": "▶", "st_usable": "●", "st_pinned": "★",
             "st_disabled_mark": "○", "st_disabled": "○", "st_shelved": "○",
-            "st_loading": "…"}.get(key, "✕")
+            "st_archived": "○", "st_loading": "…"}.get(key, "✕")
 
 
 def _detail_reset(iso, queried_at, cfg):
@@ -11451,6 +11702,15 @@ def _account_detail_rows(d, cfg):
     enabled = d.get("enabled", True)
     kv(t("启用", "Enabled"), t("是", "yes") if enabled else t("否", "no"),
        "ok" if enabled else "muted")
+    if d.get("archived"):
+        _arc_at = d.get("archived_at")
+        _arc_bits = []
+        if isinstance(_arc_at, (int, float)) and not isinstance(_arc_at, bool):
+            _arc_bits.append(_fmt_detail_ts(_arc_at))
+        if d.get("archive_reason"):
+            _arc_bits.append(str(d.get("archive_reason")))
+        kv(t("归档", "Archived"), " · ".join(_arc_bits) if _arc_bits else t("是", "yes"),
+           "muted")
     if d.get("error"):
         kv(t("错误", "Error"), str(d.get("error"))[:120], "err")
 

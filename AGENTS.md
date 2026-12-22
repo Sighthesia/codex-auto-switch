@@ -211,7 +211,22 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   `slot_migrate_session("host", ...)`, skipping destination-existing ids
   (use `--repair` to re-migrate them and refresh lineage/offsets) and
   rollouts modified within 10 min; `--dry-run` previews; the active slot
-  daemon is stopped/re-activated around a real import).
+  daemon is stopped/re-activated around a real import). Pre-slot CC Switch
+  official accounts are brought into slot statistics with
+  `slot import-legacy [--dry-run] [--json]` (`_legacy_cc_accounts` /
+  `_slot_import_legacy`): each legacy email (OAuth store + official cards,
+  deduped, skipping emails already bound to a slot) gets a metadata-only
+  slot shell (no auth, `enabled=false`) with `created_at` from the oldest
+  card, then is marked archived (`archived_at` only from old config if set,
+  `archive_reason: "legacy-import"`) so it stays hidden from the TUI list
+  yet counts in reports/stats (加号数/废号数, report rows). Legacy
+  `account_events` counters are merged into the new slot id, switch/mark
+  history entries keyed by old provider ids are copied to the slot id, and
+  old degrade-check evidence matches by email automatically; existing slots
+  and old data are untouched, config/state/slots index are backed up to
+  `STATE_DIR/backups/legacy-import-*`, and re-running is idempotent.
+  Archived accounts report `st_archived` ("已归档") + a 归档 row in
+  `pool detail`/TUI detail.
 - `account_backend: "slot"` dispatches `official_providers`,
   `current_provider_id`, `cc_quota`/`_live_quota_raw`, `account_email`/
   `account_profile`, `account_cfg_for` (slot.json `enabled`/disabled marks),

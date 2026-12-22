@@ -154,6 +154,7 @@ codex-auto-switch slot add 'email---password---2FA'   # one shot: allocate slot 
 codex-auto-switch slot list                          # iso=bwrap · home=...
 codex-auto-switch slot verify|activate|sync slot-01
 codex-auto-switch slot import-host --dry-run         # preview importing host sessions
+codex-auto-switch slot import-legacy --dry-run       # preview importing pre-slot accounts (with check history) as archived for stats
 ```
 
 ## Configuration in brief
