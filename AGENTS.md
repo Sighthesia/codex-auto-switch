@@ -386,19 +386,18 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   `建议` / `检测` / `环境` with cells joined by ` │ `; cells that do not fit the width are
   dropped whole). `检测`: degrade-check script update date + configured
   detection method label (e.g. `降智检测 12-22 │ 方式 音频→指纹+连接→能力`;
-  latency without fingerprint shows `连接(探针)`). `环境`: account-ops
-  (relogin) script update date + `codex-auto-switch vX.Y.Z·MM-DD` +
-  isolation method (`隔离 bwrap/<proxy label>` for slot backend or
-  `隔离 无（CC Switch）`). `环境` leads with a dependency-readiness checklist
-  instead of online/offline status: `cc-switch ✓/✗`, `codex ✓/✗`,
-  `续跑(herdr) ✓/✗`, `bwrap ✓/✗` (slot backend only), Moltskin
-  `Moltskin {ver}` when the local manager answers `/api/v1/health`
-  (localhost manager-port, never starts the service), else `Moltskin ✓`
-  when installed (binary on PATH or non-empty data dir,
-  `_overview_dep_flags`) and `Moltskin ✗` when missing — never an
-  online/offline label. Then SMS balance (`接码 ¥x.00` via smszaoci
-  `/api/session` login, warns when below price_fen), app version/date,
-  account-ops script date. Terminology: Moltskin keeps its product name,
+  latency without fingerprint shows `连接(探针)`). `环境`: starts with
+  `codex-auto-switch vX.Y.Z·MM-DD` (first cell so width truncation never
+  hides the version), then a dependency-readiness checklist instead of
+  online/offline status: `cc-switch ✓/✗`, `codex ✓/✗`, `续跑(herdr) ✓/✗`,
+  `bwrap ✓/✗` (slot backend only), Moltskin `Moltskin {ver}` when the
+  local manager answers `/api/v1/health` (localhost manager-port, never
+  starts the service), else `Moltskin ✓` when installed (binary on PATH or
+  non-empty data dir, `_overview_dep_flags`) and `Moltskin ✗` when missing —
+  never an online/offline label. Then isolation method (`隔离
+  bwrap/<proxy label>` or `隔离 无（CC Switch）`), SMS balance (`接码 ¥x.00`
+  via smszaoci `/api/session` login, warns when below price_fen), account-ops
+  script update date. Terminology: Moltskin keeps its product name,
   `resume_backend=herdr` as "续跑" (enum labels),
   and slot proxy mode `shared` as "共享出口" (shared egress, NOT shared
   conversation — sessions are controlled by `share_sessions`). The Accounts
@@ -407,8 +406,11 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   scrolling. Dynamic Moltskin/SMS data is refreshed in a daemon
   thread with a 60 s TTL (`_overview_external_status`, included in TUI busy
   state so completion redraws; placeholders while loading, failure keeps
-  last good data). `状态`: availability/dead(expired+auto-disabled)/no-data/
-  shelved/pending/concurrency (`并发数`) counters. `用量`: `切号次数` today
+  last good data). `状态`: `可用 n/总数`, always-visible `废号数` (expired +
+  auto-disabled + archived; archived counts as dead), `本周加号数` (accounts
+  added since local Monday 00:00 via `_overview_week_adds`: slot.json
+  `created_at` for slots, token `login_at` proxy for cc-switch), then
+  no-data/shelved/pending when non-zero and `并发数` counters. `用量`: `切号次数` today
   (since local midnight, split auto/manual) + this week (since Monday 00:00)
   from state `switch_history` — 90-day `[ts, kind]` ring appended by
   `switch_and_resume` (auto), `_record_switch_event` (manual) and the

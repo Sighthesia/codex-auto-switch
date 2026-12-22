@@ -825,7 +825,9 @@ _STR = {
         "dash_avail": "可用 {n}/{total}",
         "dash_expired": "失效 {n}",
         "dash_marked": "异常停用 {n}",
-        "dash_dead": "废号 {n}（失效 {a}·降智停用 {b}）",
+        "dash_dead": "废号数 {n}（失效 {a}·降智停用 {b}·归档 {c}）",
+        "dash_dead_zero": "废号数 0",
+        "dash_week_adds": "本周加号数 {n}",
         "dash_nodata": "无数据 {n}",
         "dash_capacity": "总余量 ≈{five:.1f}×(5h) / {seven:.1f}×(周)",
         "dash_recovery": "最早恢复 {when}",
@@ -1066,7 +1068,9 @@ _STR = {
         "dash_avail": "avail {n}/{total}",
         "dash_expired": "expired {n}",
         "dash_marked": "auto-off {n}",
-        "dash_dead": "dead {n} (expired {a}·auto-off {b})",
+        "dash_dead": "dead {n} (expired {a}·auto-off {b}·archived {c})",
+        "dash_dead_zero": "dead 0",
+        "dash_week_adds": "added this week {n}",
         "dash_nodata": "no-data {n}",
         "dash_capacity": "pool ≈{five:.1f}×(5h) / {seven:.1f}×(7d)",
         "dash_recovery": "earliest recovery {when}",
@@ -9943,6 +9947,51 @@ _OVERVIEW_EXT = {"ts": 0.0, "data": None, "thread": None}
 _OVERVIEW_EXT_TTL = 60.0
 
 
+def _local_week_start(now=None):
+    """Local Monday 00:00 epoch for `now` (matches switch_history_stats)."""
+    now = time.time() if now is None else now
+    lt = time.localtime(now)
+    day0 = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1))
+    return day0 - lt.tm_wday * 86400
+
+
+def _overview_week_adds(cfg, now=None, results=None):
+    """Accounts added since local Monday 00:00.
+
+    Slot backend: slot.json `created_at` (survives archive). cc-switch
+    backend: token login time (`login_at`) of the scanned rows as a proxy
+    for when the account was added.
+    """
+    now = time.time() if now is None else now
+    week0 = _local_week_start(now)
+    n = 0
+    try:
+        if _is_slot_backend(cfg):
+            for sid in _slot_ids():
+                meta = _load_slot_meta(sid) or {}
+                ca = meta.get("created_at")
+                dt = parse_iso(ca) if isinstance(ca, str) else None
+                try:
+                    if dt is not None and dt.timestamp() >= week0:
+                        n += 1
+                except (TypeError, ValueError, OSError):
+                    continue
+        else:
+            seen = set()
+            for q in results or []:
+                try:
+                    ts = float(q.get("login_at") or 0)
+                except (TypeError, ValueError):
+                    continue
+                pid = q.get("id") or ""
+                if ts >= week0 and pid not in seen:
+                    seen.add(pid)
+                    n += 1
+    except Exception:
+        pass
+    return n
+
+
 def _overview_dep_flags():
     """Installed/available checks for the overview 环境 row (no network)."""
     def _has(cmd):
@@ -14262,10 +14311,13 @@ def run_tui():
             capacity in full-window units, earliest recovery; 建议 =
             prioritized advice (no shortcut hints for disabled/shelved);
             检测 = degrade-check script update date + configured method;
-            环境 = dependency readiness (cc-switch/codex/续跑(herdr)/bwrap ✓ or
-            ✗, Moltskin version or ✓/✗ — installed check, not online/offline) +
-            isolation method + SMS balance + app version/date + account-ops
-            script date.
+            环境 = app version/date first (never truncated away) + dependency
+            readiness (cc-switch/codex/续跑(herdr)/bwrap ✓ or ✗, Moltskin
+            version or ✓/✗ — installed check, not online/offline) + isolation
+            method + SMS balance + account-ops script date. 状态 always shows
+            `废号数` (expired + auto-disabled + archived) and `本周加号数`
+            (accounts added since local Monday 00:00: slot.json created_at
+            for slots, token login_at proxy for cc-switch).
             """
             pool = [q for q in results if not is_archived(q, cfg_now)]
             total = len(pool)
@@ -14336,11 +14388,17 @@ def run_tui():
 
             status_cells = [(s("dash_avail", cfg_now).format(n=usable_n, total=total),
                              theme.ok if usable_n > 0 else (theme.muted if loading_n else theme.err))]
-            _dead_n = expired_n + marked_n
+            _archived_n = sum(1 for _q in results if is_archived(_q, cfg_now))
+            _dead_n = expired_n + marked_n + _archived_n
             if _dead_n:
                 status_cells.append((s("dash_dead", cfg_now).format(
-                    n=_dead_n, a=expired_n, b=marked_n),
+                    n=_dead_n, a=expired_n, b=marked_n, c=_archived_n),
                     theme.err if expired_n else theme.warn))
+            else:
+                status_cells.append((s("dash_dead_zero", cfg_now), theme.muted))
+            _week_adds = _overview_week_adds(cfg_now, time.time(), results)
+            status_cells.append((s("dash_week_adds", cfg_now).format(n=_week_adds),
+                                 theme.text))
             if nodata_n:
                 status_cells.append((s("dash_nodata", cfg_now).format(n=nodata_n), theme.warn))
             if shelved_n:
@@ -14490,6 +14548,8 @@ def run_tui():
             line4 = _row(_lbls[3], check_cells)
 
             env_cells = []
+            # App version first so width truncation never hides it.
+            env_cells.append((f"codex-auto-switch {_app_version_label()}", theme.muted))
             _ext = _overview_external_status()
             _deps = _ext.get("deps")
             _ms = _ext.get("moltskin")
@@ -14532,7 +14592,6 @@ def run_tui():
                     env_cells.append((s("dash_sms_error", cfg_now), theme.warn))
             else:
                 env_cells.append((s("dash_sms_loading", cfg_now), theme.muted))
-            env_cells.append((f"codex-auto-switch {_app_version_label()}", theme.muted))
             _ops_date = _script_update_date(_relogin_script_path())
             if _ops_date:
                 env_cells.append((s("dash_account_ops", cfg_now).format(date=_ops_date),
