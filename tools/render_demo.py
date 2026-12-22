@@ -1,23 +1,25 @@
 #!/usr/bin/env python3
-"""Render docs/tui-demo.png: the TUI layout on fake accounts (dev tool).
+"""Render docs/tui-demo.png: a screenshot of the real TUI on fake accounts.
 
 Builds a throwaway HOME with a fake CC Switch database + OAuth store and a
-stub `cc-switch` CLI returning canned quotas, loads the real program as a
-module (same state/format helpers the TUI uses), composes the screen lines
-for the main view, and renders them to PNG with PIL. No real accounts,
-tokens, or network quota calls are involved (the stub answers locally).
+stub `cc-switch` CLI returning canned quotas, then runs the actual program's
+TUI under a pty at a fixed terminal size and renders the captured screen
+cells (characters + attributes) to PNG with PIL. Rendering the real TUI —
+instead of hand-mirroring its layout — keeps the image from drifting out of
+sync with the UI. No real accounts, tokens, or network quota calls are
+involved (the stub answers locally).
 
-Requires: pillow   (pip install pillow)
+Requires: pillow, pyte   (pip install pillow pyte)
 Usage: python3 tools/render_demo.py
 """
-import base64, json, os, sqlite3, sys, tempfile, time, unicodedata
+import base64, fcntl, glob, json, os, pty, select, sqlite3, struct, subprocess, sys, tempfile, termios, time, unicodedata
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "codex-auto-switch"
 OUT = ROOT / "docs" / "tui-demo.png"
-COLS = 124
+COLS, ROWS = 150, 32
 
 ACCOUNTS = [
     # email, five_used, seven_used, five_reset_h, seven_reset_d, stub_status, is_current, plan
@@ -130,209 +132,144 @@ def build_fixture(base: Path):
         "CODEX_STATE_DB": str(home / ".codex" / "state_5.sqlite"),
         "CODEX_AUTO_SWITCH_CONFIG": str(home / ".config" / "codex-auto-switch" / "config.json"),
         "CODEX_AUTO_SWITCH_STATE_DIR": str(base / "state"),
+        # Point the degrade helper at the repo copy so its script date shows.
+        "CODEX_AUTO_SWITCH_DEGRADE": str(ROOT / "tools" / "degrade-check.py"),
     }
     return env
 
 
-FG = (201, 209, 217)
+def capture_screen(env):
+    """Run the real TUI under a pty; return the settled pyte screen."""
+    import pyte
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
+    proc = subprocess.Popen(
+        [sys.executable, str(SCRIPT), "tui"],
+        stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True)
+    os.close(slave)
+    screen = pyte.Screen(COLS, ROWS)
+    stream = pyte.ByteStream(screen)
+    last_text, stable_since = "", time.time()
+    try:
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            r, _, _ = select.select([master], [], [], 0.2)
+            if r:
+                try:
+                    data = os.read(master, 65536)
+                except OSError:
+                    break
+                if not data:
+                    break
+                stream.feed(data)
+            text = "\n".join(screen.display)
+            if text == last_text:
+                # Settled: all demo accounts rendered and screen unchanged
+                # for 3 s (background version/SMS probes have filled in).
+                if ("alice@example.com" in text and "frank@example.com" in text
+                        and time.time() - stable_since > 3.0):
+                    break
+            else:
+                last_text, stable_since = text, time.time()
+            if proc.poll() is not None:
+                break
+        text = "\n".join(screen.display)
+        if "alice@example.com" not in text or "frank@example.com" not in text:
+            raise SystemExit("TUI capture never rendered the demo accounts; "
+                             "check the stub/environment")
+        return screen
+    finally:
+        try:
+            os.write(master, b"q")
+            proc.wait(timeout=5)
+        except Exception:
+            proc.kill()
+        os.close(master)
+
+
 BG = (13, 17, 23)
-CYAN = (57, 197, 207)
-GREEN = (63, 185, 80)
-RED = (229, 83, 83)
-YELLOW = (224, 174, 76)
-DIM = (110, 118, 129)
-SELECT_BG = (201, 209, 217)
-SELECT_FG = (13, 17, 23)
+DEFAULT_FG = (201, 209, 217)
+ANSI16 = {
+    "black": (72, 79, 88), "red": (229, 83, 83), "green": (63, 185, 80),
+    "yellow": (224, 174, 76), "blue": (88, 166, 255), "magenta": (188, 140, 255),
+    "cyan": (57, 197, 207), "white": (201, 209, 217),
+    "brightblack": (110, 118, 129), "brightred": (255, 123, 114),
+    "brightgreen": (86, 211, 100), "brightyellow": (240, 199, 94),
+    "brightblue": (121, 192, 255), "brightmagenta": (211, 139, 247),
+    "brightcyan": (86, 211, 222), "brightwhite": (240, 246, 252),
+}
 
 
-def build_lines(mod, cfg, results, cands):
-    """Compose screen lines as (segments) mirroring run_tui().draw() layout.
-
-    Each line: list of (text, fg, bg_or_None, start_col_or_None).
-    """
-    s = lambda k: mod.s(k, cfg)
-    cand_ids = {c["id"] for c in cands}
-    cur = mod.current_provider_id()
-    cur_email = ""
-    queried = []
-    for q in results:
-        if q.get("queried_at"):
-            queried.append(q["queried_at"])
-        if q["id"] == cur:
-            cur_email = q.get("email") or mod.account_email(q["id"], q.get("name", ""))
-    when = datetime.fromtimestamp(max(queried)).strftime("%H:%M:%S") if queried else "--:--:--"
-    lines = []
-    lines.append([(s("tui_title").format(ver=mod.VERSION, cur=cur_email or cur or "?") + f" · {when}", CYAN, None, None)])
-    lines.append([])  # blank
-
-    def section(label_key):
-        label = s(label_key)
-        txt = f"── {label} "
-        lines.append([(txt + "─" * max(0, COLS - 1 - mod._disp_width(txt)), CYAN, None, None)])
-
-    section("sec_accounts")
-
-    def flatten(segs):
-        out = ""
-        for text, _fg, _bg, sc in segs:
-            if sc is not None:
-                cur = mod._disp_width(out)
-                if cur < sc:
-                    out += " " * (sc - cur)
-            out += text
-        cur = mod._disp_width(out)
-        if cur < COLS:
-            out += " " * (COLS - cur)
-        return out
-
-    def sel_segs(segs, selected):
-        if selected:
-            return [(flatten(segs), SELECT_FG, SELECT_BG, 0)]
-        return segs
-
-    for idx, q in enumerate(results):
-        acfg = mod.account_cfg_for(q, cfg)
-        en = acfg.get("enabled", True)
-        prio = acfg.get("priority", 0)
-        email = q.get("email") or mod.account_email(q["id"], q.get("name", ""))
-        plan = q.get("plan") or mod.account_plan(q["id"])
-        if not q.get("ok"):
-            state, color = mod._unavail_label(q, cfg), RED
-        elif not en:
-            state, color = s("st_disabled"), YELLOW
-        elif q["id"] == cur and mod.usable(q, cfg):
-            state, color = s("st_current"), YELLOW
-        elif q["id"] in cand_ids:
-            pinned = cfg.get("pinned_account") and mod.matches_selector(q, cfg.get("pinned_account"))
-            state, color = (s("st_pinned") if pinned else s("st_usable")), GREEN
-        else:
-            state, color = mod._ineligible_reason(q, cfg), RED
-        cursor = "› " if idx == 0 else "  "
-        avatar = f"({(email[:1] or '?').upper()})"
-        login_date = mod._fmt_login_date(q.get("login_at"), cfg)
-        sub2 = " · ".join(x for x in (plan, login_date) if x)
-        sub3 = mod._providers_text(q.get("providers"), cfg)
-        age = mod._fmt_rel_age(q.get("queried_at"), cfg)
-        right_start = max(34, COLS - 62)
-        left_w = right_start - 2
-        left1 = f"{cursor}{avatar} {mod.trunc_disp(email, max(12, left_w - 8))}"
-        left2 = f"      {mod.trunc_disp(sub2, max(12, left_w - 6))}"
-        left3 = f"      {mod.trunc_disp(sub3, max(12, left_w - 6))}"
-
-        def bar_segs(rem, color):
-            width = 10
-            filled = int(round(max(0.0, min(100.0, rem)) / 100.0 * width))
-            return [("━" * filled, color, None, right_start + 7),
-                    ("─" * (width - filled), DIM, None, right_start + 7 + filled)]
-
-        segs1 = [(left1, FG, None, None)]
-        if q.get("ok"):
-            rem5 = max(0, 100 - (q.get("five") or 0))
-            rst5 = mod.reset_countdown(q.get("resets5"), q.get("queried_at"), cfg)
-            segs1 += [
-                (mod.pad_disp(s("col_five_label"), 6), DIM, None, right_start),
-            ] + bar_segs(rem5, CYAN) + [
-                ("  " + s("left_remaining").format(pct=f"{rem5:.0f}%"), FG, None, right_start + 18),
-                ("  " + rst5, DIM, None, right_start + 31),
-                ("   " + age, DIM, None, right_start + 38),
-            ]
-        else:
-            segs1 += [
-                (s("col_five_label"), DIM, None, right_start),
-                ("  —", FG, None, right_start + 7),
-            ]
-        lines.append(sel_segs(segs1, idx == 0))
-
-        segs2 = [(left2, FG, None, None)]
-        if q.get("ok") and q.get("seven") is not None:
-            rem7 = max(0, 100 - q["seven"])
-            rst = mod.reset_countdown(q.get("resets7"), q.get("queried_at"), cfg)
-            bar_color = GREEN if rem7 > 20 else (YELLOW if rem7 > 5 else RED)
-            segs2 += [
-                (mod.pad_disp(s("col_seven_label"), 6), DIM, None, right_start),
-            ] + bar_segs(rem7, bar_color) + [
-                ("  " + s("left_remaining").format(pct=f"{rem7:.0f}%"), FG, None, right_start + 18),
-                ("  " + rst, DIM, None, right_start + 31),
-            ]
-        elif not q.get("ok"):
-            segs2 += [
-                (s("col_seven_label"), DIM, None, right_start),
-                ("  —", FG, None, right_start + 7),
-            ]
-        lines.append(sel_segs(segs2, idx == 0))
-
-        segs3 = [(left3, FG, None, None)]
-        status_x = mod._disp_width(left3) + 2
-        segs3.append((f"{state} p{prio}", color, None, status_x))
-        lines.append(sel_segs(segs3, idx == 0))
-
-    def prow(label, value, dim=False):
-        lines.append([(f"  {mod.pad_disp(label, 14)} {value}", DIM if dim else FG, None, None)])
-
-    section("sec_actions")
-    prow(s("row_check_update"), s("check_now"), dim=True)
-    prow(s("row_service_toggle"), s("running"))
-    prow(s("row_relogin"), s("relogin_hint"), dim=True)
-    prow(s("row_add_account"), s("add_hint"), dim=True)
-    section("sec_info")
-    prow(s("row_version"), f"v{mod.VERSION}", dim=True)
-    prow(s("row_autostart"), s("scheme_ondemand"))
-    section("sec_settings")
-    bool_items = [("auto_switch", "pol_auto_switch"), ("auto_continue", "pol_auto_continue"),
-                  ("restart_daemon", "pol_restart_daemon"),
-                  ("merge_sessions_on_switch", "pol_merge_sessions"), ("notify", "pol_notify")]
-    cellw = COLS // 2
-    for r in range(0, len(bool_items), 2):
-        segs = []
-        for ci, (key, lkey) in enumerate(bool_items[r:r + 2]):
-            val = s("on") if cfg.get(key) else s("off")
-            segs.append((f"  {mod.pad_disp(s(lkey), 14)} {val}", FG, None, ci * cellw))
-        lines.append(segs)
-    prow(s("pol_selection"), str(cfg.get("selection")))
-    prow(s("pol_resume_backend"), str(cfg.get("resume_backend")))
-    prow(s("pol_five_floor"), mod.fmt_floor(cfg.get("min_five_hour_remaining"), cfg))
-    prow(s("pol_weekly_floor"), mod.fmt_floor(cfg.get("min_weekly_remaining"), cfg))
-    prow(s("pol_continue_prompt"), repr(cfg.get("continue_prompt")))
-    prow(s("pol_language"), s("lang_auto") if cfg.get("language") is None else str(cfg.get("language")).upper())
-    lines.append([])
-    lines.append([(s("loaded"), FG, None, None)])
-    lines.append([(s("footer_help"), FG, None, None)])
-    return lines
+def _resolve(color, is_fg):
+    """pyte color (name / '#rrggbb' / 'default') -> RGB tuple."""
+    if color in (None, "default"):
+        return DEFAULT_FG if is_fg else BG
+    if isinstance(color, str) and color.startswith("#"):
+        return tuple(int(color[i:i + 2], 16) for i in (1, 3, 5))
+    if color in ANSI16:
+        return ANSI16[color]
+    return DEFAULT_FG if is_fg else BG
 
 
 def _font_candidates(size):
     from PIL import ImageFont
-    mono = None
-    for p in ("/usr/local/share/fonts/JetBrainsMapleMono-NF-XX-XX-XX/JetBrainsMapleMono-Regular.ttf",
-              "/usr/share/fonts/TTF/JetBrainsMono-Regular.ttf",
-              "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"):
-        if os.path.exists(p):
-            mono = ImageFont.truetype(p, size)
-            break
-    cjk = None
-    for p in ("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
-              "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc",
-              "/usr/local/share/fonts/JetBrainsMapleMono-NF-XX-XX-XX/JetBrainsMapleMono-Regular.ttf"):
-        if os.path.exists(p):
-            try:
-                cjk = ImageFont.truetype(p, size)
-                break
-            except Exception:
-                continue
-    return mono, cjk
+
+    def mono_path(bold):
+        names = (["JetBrainsMono-Bold.ttf", "JetBrainsMapleMono-Bold.ttf",
+                  "DejaVuSansMono-Bold.ttf"] if bold else
+                 ["JetBrainsMono-Regular.ttf", "JetBrainsMapleMono-Regular.ttf",
+                  "DejaVuSansMono.ttf"])
+        for pat in ("/usr/share/fonts/TTF/", "/usr/local/share/fonts/JetBrainsMapleMono-NF-XX-XX-XX/",
+                    "/usr/share/fonts/truetype/dejavu/"):
+            for n in names:
+                p = pat + n
+                if os.path.exists(p):
+                    return ImageFont.truetype(p, size)
+        return None
+
+    def cjk_font(bold):
+        # Pick the SC face out of the Noto CJK collection (index 0 is JP).
+        want = "Bold" if bold else "Regular"
+        for p in sorted(glob.glob("/usr/share/fonts/noto-cjk/NotoSansCJK-*.ttc")
+                        + glob.glob("/usr/share/fonts/opentype/noto/NotoSansCJK-*.ttc")):
+            for idx in range(8):
+                try:
+                    f = ImageFont.truetype(p, size, index=idx)
+                except Exception:
+                    break
+                fam, style = f.getname()
+                if fam.endswith("SC") and style == want:
+                    return f
+        for p in ("/usr/local/share/fonts/JetBrainsMapleMono-NF-XX-XX-XX/JetBrainsMapleMono-Regular.ttf",):
+            if os.path.exists(p):
+                return ImageFont.truetype(p, size)
+        return None
+
+    return {"mono": mono_path(False), "mono_bold": mono_path(True),
+            "cjk": cjk_font(False), "cjk_bold": cjk_font(True)}
 
 
-def render(lines, out_path):
+def _cells_of_line(line):
+    """Yield (x, Char) for a pyte buffer line (dict- or list-backed)."""
+    if isinstance(line, dict):
+        for x in sorted(line):
+            yield x, line[x]
+    else:
+        for x, ch in enumerate(line):
+            yield x, ch
+
+
+def render(screen, out_path):
     from PIL import Image, ImageDraw
     size = 20
-    mono, cjk = _font_candidates(size)
-    if mono is None:
+    fonts = _font_candidates(size)
+    if fonts["mono"] is None:
         raise SystemExit("no monospace font found; install JetBrains Mono / DejaVu Sans Mono")
-    cell_w = int(round(mono.getlength("M")))
+    cell_w = int(round(fonts["mono"].getlength("M")))
     cell_h = 28
     title_h, pad_x, pad_y = 38, 26, 14
     width = pad_x * 2 + COLS * cell_w
-    height = title_h + pad_y * 2 + len(lines) * cell_h
+    height = title_h + pad_y * 2 + ROWS * cell_h
     img = Image.new("RGB", (width, height), BG)
     draw = ImageDraw.Draw(img)
     draw.rectangle([0, 0, width, title_h], fill=(28, 35, 46))
@@ -340,52 +277,55 @@ def render(lines, out_path):
         cx = 22 + i * 22
         draw.ellipse([cx, title_h // 2 - 6, cx + 12, title_h // 2 + 6], fill=color)
     draw.text((pad_x + 70, title_h // 2 - 9), "codex-auto-switch — TUI (demo data)",
-              font=mono, fill=(160, 175, 195))
+              font=fonts["mono"], fill=(160, 175, 195))
 
-    def font_for(ch):
-        return cjk if (cjk is not None and ord(ch) > 0xFF) else mono
+    def font_for(ch, bold):
+        # Box/block-drawing glyphs (rails, bars) come from the intended
+        # monospace face; the CJK font's full-block forms would swamp cells.
+        if ord(ch) > 0xFF and not (0x2500 <= ord(ch) <= 0x259F) and fonts["cjk"] is not None:
+            return fonts["cjk_bold"] if (bold and fonts["cjk_bold"] is not None) else fonts["cjk"]
+        if bold and fonts["mono_bold"] is not None:
+            return fonts["mono_bold"]
+        return fonts["mono"]
 
-    for row_i, segs in enumerate(lines):
+    buffer = screen.buffer
+    rows = [buffer[y] for y in sorted(buffer)] if isinstance(buffer, dict) else buffer
+    for row_i, line in enumerate(rows[:ROWS]):
         y0 = title_h + pad_y + row_i * cell_h
-        x = pad_x
-        for text, fg, bg, start_col in segs:
-            if start_col is not None:
-                x = pad_x + start_col * cell_w
-            seg_start = x
-            for ch in text:
-                if ch == "":
-                    continue
-                adv = cell_w * (2 if unicodedata.east_asian_width(ch) in "WF" else 1)
-                if bg is not None:
-                    draw.rectangle([x, y0, x + adv, y0 + cell_h], fill=bg)
-                fnt = font_for(ch)
-                try:
-                    gw = fnt.getlength(ch)
-                except Exception:
-                    gw = adv
-                draw.text((x + max(0, (adv - gw) // 2), y0 + 3), ch, font=fnt, fill=fg)
-                x += adv
-            del seg_start
+        for x, ch in _cells_of_line(line):
+            text = ch.data
+            if text in ("", "\x00"):
+                continue  # second half of a wide char
+            adv = cell_w * (2 if unicodedata.east_asian_width(text[0]) in "WF" else 1)
+            px = pad_x + x * cell_w
+            fg = _resolve(getattr(ch, "fg", "default"), True)
+            bg = _resolve(getattr(ch, "bg", "default"), False)
+            if getattr(ch, "reverse", False):
+                fg, bg = bg, fg
+            if bg != BG:
+                draw.rectangle([px, y0, px + adv, y0 + cell_h], fill=bg)
+            if text == " ":
+                continue
+            if text == "▌":
+                # Selection rail: draw as a thin rule, not the font's block.
+                draw.rectangle([px, y0, px + max(2, cell_w // 3), y0 + cell_h], fill=fg)
+                continue
+            fnt = font_for(text[0], getattr(ch, "bold", False))
+            try:
+                gw = fnt.getlength(text)
+            except Exception:
+                gw = adv
+            draw.text((px + max(0, (adv - gw) // 2), y0 + 3), text, font=fnt, fill=fg)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     img.save(out_path)
     print(f"wrote {out_path} ({img.width}x{img.height})")
 
 
 def main():
-    import importlib.machinery, importlib.util
     with tempfile.TemporaryDirectory(prefix="cas-demo-") as td:
         env = build_fixture(Path(td))
-        os.environ.update(env)
-        loader = importlib.machinery.SourceFileLoader("cas", str(SCRIPT))
-        spec = importlib.util.spec_from_loader("cas", loader)
-        mod = importlib.util.module_from_spec(spec)
-        loader.exec_module(mod)
-        cfg = mod.load_config()
-        results, cands = mod.scan_candidates(cfg)
-        if not any(q.get("ok") for q in results):
-            raise SystemExit("demo fixture produced no usable accounts; check stub")
-        lines = build_lines(mod, cfg, results, cands)
-        render(lines, OUT)
+        screen = capture_screen(env)
+        render(screen, OUT)
 
 
 if __name__ == "__main__":
