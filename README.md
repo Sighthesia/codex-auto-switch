@@ -65,9 +65,10 @@ supporting feature so you can see why a switch happened (and to whom).
   banner ("Reconnecting... · Selected model is at capacity") triggers the
   same flag immediately without waiting for `task_complete`. Manual `check`
   / TUI checks apply the same annotation and auto-disable on a degraded
-  verdict; re-enabling the account (`pool enable` or TUI Space) clears the
-  annotation, and `pool unflag <account>` (CLI only) manually cancels a mark
-  either way; a fresh detection re-marks it. Run the full check or a single layer manually; every probe is
+  verdict; re-enabling the account (`pool enable` or TUI Space) restores it
+  as a candidate but keeps the mark (`已标记·降智` / `Marked·degraded`), and
+  only `pool unflag <account>` (CLI only) clears the mark and flag; a fresh
+  detection re-marks it. Run the full check or a single layer manually; every probe is
   serial, checks are single-flight per account across watcher/TUI/CLI
   (per-account lock files and per-account `degrade_check_min_interval_sec`,
   default 900 s between check starts; manual CLI/TUI/batch checks bypass the
@@ -274,7 +275,7 @@ codex-auto-switch check fingerprint <model>   # number fingerprint + official Du
 codex-auto-switch check capability [model...] # capability differential (luna control; Astra >= 6.3 at persistent effort)
 codex-auto-switch pool              # account pool: enabled/priority/thresholds + per-account isolation method/home
 codex-auto-switch pool disable <account>   # exclude from auto-switch candidates
-codex-auto-switch pool enable <account>
+codex-auto-switch pool enable <account>    # re-enable as candidate (keeps detection mark)
 codex-auto-switch pool unflag <account>    # manually cancel a degrade/capacity mark (re-detected marks reapply)
 codex-auto-switch pool shelve <account>   # shelve: sign out of CC Switch (revoke token) + Moltskin web, keep card
 codex-auto-switch pool unshelve <account> # unshelve: re-login via stored Moltskin credentials and re-enable
@@ -415,7 +416,7 @@ prefix), account email, or provider name.
 | `relogin_manual_timeout` | `600` | Seconds to wait for manual SMS/email/CAPTCHA verification during `--add` (TUI: Manual verify wait). |
 | `relogin_email_profile` | `null` | Moltskin mail-profile id/name for email-OTP autofill (TUI: Email OTP profile). |
 | `relogin_no_restart_gui` | `false` | Refuse to temporarily restart a running CC Switch GUI when writing (fails instead). |
-| `accounts.<id-or-email>` | — | Per-account overrides: `enabled` (false = never an auto-switch candidate; manual `switch` still allowed), `priority`, `min_five_hour_remaining`, `min_weekly_remaining` (explicit `null` = no floor for that account, overriding the global). Auto-detection also writes `disabled_reason` (`degraded` / `capacity` / `flagged`) and `disabled_at`; both are cleared when the account is re-enabled. |
+| `accounts.<id-or-email>` | — | Per-account overrides: `enabled` (false = never an auto-switch candidate; manual `switch` still allowed), `priority`, `min_five_hour_remaining`, `min_weekly_remaining` (explicit `null` = no floor for that account, overriding the global). Auto-detection also writes `disabled_reason` (`degraded` / `capacity` / `flagged`) and `disabled_at`; the mark persists across re-enable and is cleared only by `pool unflag`. |
 
 Example:
 
@@ -442,7 +443,7 @@ Environment variables: `CC_SWITCH_DB`, `CODEX_STATE_DB`,
 interactive terminal) with two tabs, **Accounts** and **Settings**
 (`Tab`/`Shift+Tab`/`1`-`2`). Accounts pins a two-line **advice overview**
 above the account cards: a status chip row (`可用 n/total`,
-`失效 n`, `异常停用 n`, `静置 n`, `新增中 n`, `并发 当前/峰值`, non-zero
+`失效 n`, `已标记 n`, `静置 n`, `新增中 n`, `并发 当前/峰值`, non-zero
 issues only) and a prioritized recommendation line (switch to the best
 account when the current one is unusable or its 5h quota is ≤20%, earliest
 recovery when no account is usable, re-login / enable / resume hints, or
@@ -462,7 +463,7 @@ adding/renaming a script option only requires editing the script. Keys:
 | Key | Action |
 |---|---|
 | `↑`/`↓` or `j`/`k` | select account or setting |
-| `Space` | account: enable/disable · bool setting: toggle |
+| `Space` | account: enable/disable (re-enabling keeps the detection mark, shown as `Marked·degraded` etc.; switch it off again or run `pool unflag` to clear) · bool setting: toggle |
 | `Enter` | account: manual switch (with confirmation) · bottom add row: add account · bool: toggle · enum/int: cycle · prompt text: edit (blank = auto/none) · action rows (check updates / service) run |
 | `a` | add a new account from the Accounts tab (focuses the bottom add row and opens the credential prompt) |
 | `g` | re-login the selected account directly in the background (`--auto --account <email>`, or `--slot <id> --auto` in slot mode); stage logs stream on the message line and that account's quota refreshes on success |

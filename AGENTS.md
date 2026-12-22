@@ -54,8 +54,9 @@ usage limit, restart the Codex app-server daemon, and resume Herdr panes.
   check (`_FLAGGED_SIGNAL`) by flagging the account in state
   (`flagged_accounts`, 6h TTL via `FLAGGED_ACCOUNT_TTL_SEC`), annotating and
   auto-disabling it in config (`enabled:false`, `disabled_reason`
-  `degraded`/`capacity`, `disabled_at`; shown as e.g. "已停用·降智" in
-  status/TUI/pool), excluding it from candidate selection, and switching to
+  `degraded`/`capacity`, `disabled_at`; shown as "已停用·降智" when disabled
+  or "已标记·降智" when re-enabled, in status/TUI/pool), excluding
+  still-disabled flagged accounts from candidate selection, and switching to
   the best unflagged account and resuming affected sessions (`handle_flagged`)
   only when the per-reason policy allows: `auto_switch_on_degraded` (default
   `false` — a plain degraded verdict marks + auto-disables but does not
@@ -71,12 +72,13 @@ usage limit, restart the Codex app-server daemon, and resume Herdr panes.
   resume gates accept both usage-limit and capacity/flag completion errors
   (`_error_is_resumable`). Manual checks (TUI/CLI) apply the same annotation
   + auto-disable on a degraded verdict. Manual re-enable (`pool enable` / TUI
-  Space) clears the annotation and mark; the CLI `pool unflag` cancels only
-  the mark (re-enabling an auto-disabled account, keeping a plain manual
-  disable). There is no per-account unflag key in the TUI. Both clear paths
-  leave an explicit clear tombstone (`flagged_cleared`) and
-  drop related trigger cooldowns, so a stale writer cannot revive the old
-  mark while a fresh detection re-marks the account immediately.
+  Space) sets `enabled:true` (restoring candidacy) but keeps the annotation
+  and the flagged state, so the mark stays visible ("已标记·降智" etc.); only
+  `pool unflag` (CLI only; no per-account unflag key in the TUI) clears the
+  mark and flag (re-enabling an auto-disabled account and keeping a plain
+  manual disable), leaving a `flagged_cleared` tombstone and dropping
+  related trigger cooldowns so a stale writer cannot revive the old mark,
+  while a fresh detection re-marks/re-disables the account immediately.
   `save_state` unions on-disk `flagged_accounts` with the in-memory copy so a
   stale watcher process cannot clear a fresh flag. Stdlib-only, CLI +
   `--json`/`--plan`/`--describe`. The main script only
@@ -345,7 +347,7 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   (`_open_containing_folder`). Resize re-wraps entries.
 - TUI layout: two tabs, Accounts and Settings (`Tab`/`Shift+Tab`/`1`-`2`).
   The Accounts tab pins a two-line advice overview board above the account
-  list (`建议总览`: availability/expired/auto-disabled/shelved/pending/
+  list (`建议总览`: availability/expired/marked/shelved/pending/
   concurrency chips and prioritized advice such as the switch target,
   earliest recovery, expired re-login hints, or all-clear). Body clipped
   above the tip/message/footer lines with automatic scrolling so the

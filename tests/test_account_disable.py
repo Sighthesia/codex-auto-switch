@@ -222,29 +222,41 @@ with contextlib.redirect_stdout(buf):
     cas.cmd_pool([])
 assert "降智" in buf.getvalue() and "@" in buf.getvalue(), buf.getvalue()
 
-# 7. manual re-enable clears annotation + flag, tombstone blocks stale writers
+# 7. manual re-enable keeps the mark (reason annotation + flag state) and
+#    restores candidacy; only `pool unflag` clears the mark.
 buf = io.StringIO()
 with contextlib.redirect_stdout(buf):
     assert cas.cmd_pool(["enable", "one@example.com"]) == 0
-assert "已启用自动切换候选（并清除标记）" in buf.getvalue(), buf.getvalue()
+assert "已启用自动切换候选（标记保留）" in buf.getvalue(), buf.getvalue()
 entry = merged_acfg()
 assert entry.get("enabled") is True
-assert "disabled_reason" not in entry and "disabled_at" not in entry
+assert entry.get("disabled_reason") == "degraded"
+assert isinstance(entry.get("disabled_at"), (int, float))
 st_after = cas.load_state()
-assert "acct-1" not in cas._flagged_active(st_after)
-assert "acct-1" in (st_after.get("flagged_cleared") or {})
-assert cas._disabled_mark_key(cas.account_cfg_for(q1, cas.load_config())) is None
+assert "acct-1" in cas._flagged_active(st_after)
+assert "acct-1" not in (st_after.get("flagged_cleared") or {})
+mk_on = cas._disabled_mark_key(cas.account_cfg_for(q1, cas.load_config()))
+assert mk_on == "marked_degraded", mk_on
+assert cas._disabled_mark_key(cas.account_cfg_for(q1, cas.load_config()), short=True) == "mark_degraded"
+assert cas.s(mk_on, {"language": "zh"}) == "已标记·降智"
+assert cas.s(mk_on, {"language": "en"}) == "Marked·degraded"
+# re-enabled means selectable again (flag no longer blocks it)
+assert "acct-1" not in cas._flagged_blocked(cas.load_config(), st_after)
 
-# stale watcher copy holding the older flag cannot revive it on save
-old_ts = time.time() - 10
-stale = {}
-cas._mark_flagged(stale, "acct-1", now=old_ts)
-cas.save_state(stale)
-st_back = cas.load_state()
-assert "acct-1" not in cas._flagged_active(st_back), st_back
-assert "acct-1" in (st_back.get("flagged_cleared") or {})
+# status text + JSON show the retained mark while enabled
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    cas.print_status(cfg_now)
+assert "已标记·降智" in buf.getvalue(), buf.getvalue()
+assert "已停用·降智" not in buf.getvalue(), buf.getvalue()
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    cas.print_status(cfg_now, json_only=True)
+row_on = json.loads(buf.getvalue())["results"][0]
+assert row_on.get("marked") is True and row_on.get("disabled_reason") == "degraded", row_on
+assert row_on.get("disabled") is not True, row_on
 
-# a fresh flag after re-enable wins and clears the tombstone
+# a fresh flag after re-enable updates the mark timestamp
 fresh = cas.load_state()
 cas._mark_flagged(fresh, "acct-1", now=time.time() + 1)
 cas.save_state(fresh)
@@ -273,6 +285,15 @@ assert "acct-1" not in cas._flagged_active(st_m)
 assert "acct-1" in (st_m.get("flagged_cleared") or {})
 assert "cap:p1" not in (st_m.get("trigger_cooldown") or {})
 assert "flaggedcur:acct-1" not in (st_m.get("trigger_cooldown") or {})
+
+# stale watcher copy holding the older flag cannot revive it on save
+old_ts = time.time() - 10
+stale = {}
+cas._mark_flagged(stale, "acct-1", now=old_ts)
+cas.save_state(stale)
+st_back = cas.load_state()
+assert "acct-1" not in cas._flagged_active(st_back), st_back
+assert "acct-1" in (st_back.get("flagged_cleared") or {})
 
 # plain manual disable (no annotation) is preserved by unflag
 write_config({"accounts": {"one@example.com": {"enabled": False}}})

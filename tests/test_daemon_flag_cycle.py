@@ -181,4 +181,17 @@ acct = cas.account_cfg_for({"id": "cur", "name": "Current"}, cas.load_config())
 assert acct["enabled"] is False and acct["disabled_reason"] == "capacity"
 assert "cur" in cas._flagged_active(st_cap)
 
+# Re-enable marks the account active again but keeps the mark; the cycle must
+# not re-disable it or switch away from it.
+cas._enable_account("cur")
+acct = cas.account_cfg_for({"id": "cur", "name": "Current"}, cas.load_config())
+assert acct["enabled"] is True and acct["disabled_reason"] == "capacity"
+st_cap = cas.load_state()
+cas.cycle(st_cap, cfg_cycle)
+assert switched == ["next", "next"], switched
+acct = cas.account_cfg_for({"id": "cur", "name": "Current"}, cas.load_config())
+assert acct["enabled"] is True and acct["disabled_reason"] == "capacity"
+assert "cur" in cas._flagged_active(st_cap)
+assert cas._flagged_blocked(cas.load_config(), st_cap) == set()
+
 print("ALL DAEMON/RECONCILE TESTS PASSED")

@@ -88,7 +88,7 @@ try:
     assert cas.cmd_pool(["shelve", "two@example.com"]) == 1
     assert not merged("acct-2", "two").get("shelved"), merged("acct-2", "two")
 
-    # ---- 4. pool unshelve: re-login success clears shelve+marks ----------
+    # ---- 4. pool unshelve: re-login success clears shelve, keeps the mark --
     write_config({"language": "zh",
                   "accounts": {"acct-2": {"shelved": True, "shelved_at": 100.0,
                                           "enabled": False,
@@ -99,7 +99,8 @@ try:
     assert "--auto" in calls[-1] and "--account" in calls[-1], calls[-1]
     entry = merged("acct-2", "two")
     assert entry.get("enabled", True) is True and not entry.get("shelved"), entry
-    assert not entry.get("disabled_reason"), entry
+    assert entry.get("disabled_reason") == "capacity", entry
+    assert entry.get("disabled_at") == 90.0, entry
 
     # unshelve failure keeps the shelve
     write_config({"language": "zh",

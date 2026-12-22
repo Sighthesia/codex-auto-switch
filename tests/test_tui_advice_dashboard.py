@@ -245,7 +245,7 @@ assert "操作" not in header, header
 # dashboard rows sit right under the tab bar
 dash1 = rows[2]
 dash2 = rows[3]
-for piece in ("建议总览", "可用 3/6", "失效 1", "异常停用 1", "静置 1"):
+for piece in ("建议总览", "可用 3/6", "失效 1", "已标记 1", "静置 1"):
     assert piece in dash1, (piece, dash1)
 assert "建议切换到 two@example.com" in dash2, dash2
 assert "当前 5h 剩 12%" in dash2 and "对方 80%" in dash2, dash2
@@ -268,6 +268,21 @@ cfg_after = json.loads(CFG.read_text(encoding="utf-8"))
 a4 = cfg_after["accounts"]["a4"]
 assert a4.get("enabled") is False and a4.get("disabled_reason") == "degraded", a4
 assert "已启用" not in "\n".join(rows), "\n".join(rows[-4:])
+
+# ---- 2b. Space re-enables a marked account but keeps its mark ------------
+write_snapshot(MIXED, ["a2", "a6"])
+rows = run_session(110, 24, [("WAIT", 0.25),
+                             (KEYS["KEY_DOWN"], 0.0), (KEYS["KEY_DOWN"], 0.0),
+                             (KEYS["KEY_DOWN"], 0.0), (32, 0.15),
+                             ("WAIT", 0.15), (ord("q"), 0.0)])
+cfg_after = json.loads(CFG.read_text(encoding="utf-8"))
+a4 = cfg_after["accounts"]["a4"]
+assert a4.get("enabled") is True and a4.get("disabled_reason") == "degraded", a4
+assert "disabled_at" in a4, a4
+text = "\n".join(rows)
+assert "已启用（标记保留）" in text, text[-800:]
+assert "已标记·降智" in text, text[-800:]
+assert "已标记 1" in rows[2], rows[2]
 
 # ---- 3. Settings tab hosts account-ops + system/service rows -------------
 write_cfg("zh")
@@ -296,7 +311,7 @@ assert "…" not in dash2, dash2  # width-aware packing, no clipped half-phrase
 write_cfg("en")
 rows = run_session(110, 24, [("WAIT", 0.35), (ord("q"), 0.0)])
 assert "Advice" in rows[2] and "avail 3/6" in rows[2], rows[2]
-assert "expired 1" in rows[2] and "auto-off 1" in rows[2], rows[2]
+assert "expired 1" in rows[2] and "marked 1" in rows[2], rows[2]
 assert "Switch to two@example.com" in rows[3], rows[3]
 
 # ---- 5. healthy and exhausted pool advice ---------------------------------
