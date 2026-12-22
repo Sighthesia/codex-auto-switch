@@ -7460,9 +7460,14 @@ def _resume_herdr_panes(pane_ids, candidate, previous_email, cfg, st=None,
                 # allow_interrupted carries sessions we interrupted
                 # ourselves before switching away from a degraded account;
                 # their turn_aborted ending must not block the continue.
-                if (sid_for_watch not in (allow_interrupted or set())
-                        and _last_completion_resumable(rollout_path_watch) is False):
-                    _last = _last_completion_code(rollout_path_watch)
+                _resumable = _last_completion_resumable(rollout_path_watch)
+                _last = _last_completion_code(rollout_path_watch)
+                # allow_interrupted only excuses an *interrupted* ending
+                # (our own abort before a degrade switch, or the daemon stop
+                # interrupting a busy turn during any switch); a clean or
+                # otherwise-finished last turn must never be continued.
+                if _resumable is False and not (sid_for_watch in (allow_interrupted or set())
+                                                and _last == "interrupted"):
                     log(f"SKIP continue pane={pane} session={sid_for_watch[:8]} last completion code={_last or 'ok'} not resumable")
                     continue
         log(f"ACTION {'new session + handoff' if fresh_watch else 'continue'} -> pane={pane} prompt={text!r}")
@@ -7578,7 +7583,7 @@ def _notify_switch_guard(st):
             st["last_switch_guard_warn"] = now
 
 def switch_and_resume(candidate, pane_ids, st, cfg, previous_email="", exec_sessions=(),
-                      pane_sessions=None):
+                      pane_sessions=None, allow_interrupted_sids=()):
     now = time.time()
     if _switch_guard_tripped(st, cfg):
         log("GUARD too many switches in last hour; pausing")
@@ -7592,7 +7597,7 @@ def switch_and_resume(candidate, pane_ids, st, cfg, previous_email="", exec_sess
     # Sessions in degrade_carry are the exception: we interrupted them
     # ourselves before switching away from a degraded account, and they
     # must be continued once the healthy account is active.
-    _carry_sids = _degrade_carry_sids(st)
+    _carry_sids = _degrade_carry_sids(st) | {str(s) for s in (allow_interrupted_sids or ()) if s}
     _interrupted_sids = set()
     for _sid in {s for s in list((pane_sessions or {}).values()) + list(exec_sessions or ()) if s}:
         if _sid in _carry_sids:
@@ -15944,7 +15949,22 @@ def cycle(st, cfg, from_start=False):
                 if _cands:
                     _prev_name = next((n for pid_, n in official_providers() if pid_ == cur), "")
                     _prev_email = account_email(cur, _prev_name) if cur else ""
-                    _switched = switch_and_resume(_cands[0], [], st, cfg, _prev_email)
+                    # Busy panes lose their in-flight turn when the daemon
+                    # stops for the switch: register them for continue after
+                    # the switch (their interrupted ending is excused via
+                    # allow_interrupted_sids). Idle/finished panes are left
+                    # alone - continuing them would start spurious turns.
+                    _busy_panes = {}
+                    try:
+                        for _p in codex_panes():
+                            if _p.get("status") == "working" and _p.get("session"):
+                                _busy_panes[_p["pane"]] = _p["session"]
+                    except Exception:
+                        pass
+                    _switched = switch_and_resume(
+                        _cands[0], list(_busy_panes), st, cfg, _prev_email,
+                        pane_sessions=_busy_panes,
+                        allow_interrupted_sids=set(_busy_panes.values()))
                     save_state(st)
                     if _switched and st.get("waiting"):
                         st["waiting"] = None
