@@ -187,7 +187,7 @@ Windows `%APPDATA%\codex-auto-switch\config.json`（可用
 
 ## 界面用语
 
-- **浏览器** = Moltskin 浏览器配置（加号/重登/静置用）。
+- **Moltskin** = 浏览器配置（加号/重登/静置用）。
 - **续跑** = Herdr 原 pane 续跑（配置 `resume_backend=herdr`）；无 Herdr 时用无头 `codex exec resume`。
 - **共享出口** = 槽位代理模式 `shared` 的共享网络出口（共享代理），不是对话共享；会话是否跨槽共享由 `share_sessions` 控制。
 

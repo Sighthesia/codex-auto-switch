@@ -734,7 +734,7 @@ _STR = {
         "pend_removed": "已删除占位: {email}",
         "pend_no_cred": "占位记录缺少凭据，请删除后重新新增",
         "pend_resuming": "正在继续新增 {email}…",
-        "confirm_delete": "删除 {email}？（保留浏览器配置） [y/N]",
+        "confirm_delete": "删除 {email}？（保留 Moltskin） [y/N]",
         "delete_running": "正在删除账号 {email}…",
         "delete_done": "已删除账号：{summary}",
         "delete_failed": "删除账号失败: {err}",
@@ -811,9 +811,9 @@ _STR = {
         "dash_account_ops": "账号管理 {date}",
         "dash_account_ops_missing": "账号管理 未安装",
         "dash_isolation": "隔离 {method}",
-        "dash_moltskin_up": "浏览器 {ver}",
-        "dash_moltskin_loading": "浏览器 …",
-        "dash_moltskin_down": "浏览器 离线",
+        "dash_moltskin_up": "Moltskin {ver}",
+        "dash_moltskin_loading": "Moltskin …",
+        "dash_moltskin_down": "Moltskin 离线",
         "dash_sms_balance": "接码 ¥{amount:.2f}",
         "dash_sms_loading": "接码 …",
         "dash_sms_unconfigured": "接码 未配置",
@@ -971,7 +971,7 @@ _STR = {
         "pend_removed": "Placeholder removed: {email}",
         "pend_no_cred": "Placeholder has no stored credential — remove it and add again",
         "pend_resuming": "Resuming add for {email}…",
-        "confirm_delete": "Delete {email}? (keep browser profile) [y/N]",
+        "confirm_delete": "Delete {email}? (keep Moltskin) [y/N]",
         "delete_running": "Deleting account {email}…",
         "delete_done": "Deleted account: {summary}",
         "delete_failed": "Delete account failed: {err}",
@@ -1048,9 +1048,9 @@ _STR = {
         "dash_account_ops": "account mgmt {date}",
         "dash_account_ops_missing": "account mgmt n/a",
         "dash_isolation": "isolation {method}",
-        "dash_moltskin_up": "Browser {ver}",
-        "dash_moltskin_loading": "Browser …",
-        "dash_moltskin_down": "Browser down",
+        "dash_moltskin_up": "Moltskin {ver}",
+        "dash_moltskin_loading": "Moltskin …",
+        "dash_moltskin_down": "Moltskin down",
         "dash_sms_balance": "SMS ¥{amount:.2f}",
         "dash_sms_loading": "SMS …",
         "dash_sms_unconfigured": "SMS n/a",
@@ -9466,7 +9466,7 @@ def cmd_pool(args):
         _argv += ["--shelve", _email] + _extras
         r = subprocess.run(_argv, timeout=900)
         if r.returncode == 0:
-            print(f"已静置（退出 CC Switch 与浏览器登录）: {_email}")
+            print(f"已静置（退出 CC Switch 与 Moltskin 登录）: {_email}")
             return 0
         save_account_cfg(pid, {"shelved": None, "shelved_at": None})
         print(f"静置失败 rc={r.returncode}，已回滚静置标记: {_email}", file=sys.stderr)

@@ -220,7 +220,7 @@ them in Settings (see Development below).
 
 ## UI terminology
 
-- **Browser** = the Moltskin browser profile (used for onboarding/re-login/shelving).
+- **Moltskin** = the browser profile manager (used for onboarding/re-login/shelving).
 - **Resume** = in-pane resume via Herdr (`resume_backend=herdr`); without Herdr, headless `codex exec resume` is used.
 - **Shared egress** = the shared network proxy of slot proxy mode `shared` — not conversation sharing, which is controlled by `share_sessions`.
 
