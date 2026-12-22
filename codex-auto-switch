@@ -12653,13 +12653,51 @@ def run_tui():
                 q.setdefault("login_at", prof["login_at"])
                 q.setdefault("providers", prof["providers"])
         worker = {"thread": None, "results": None, "cands": None, "error": None,
-                  "initial": True, "full": False}
+                  "initial": True, "full": False, "partial": [], "partial_seen": 0}
         loading_ids = set()
         single_jobs = {}
 
         def _load_worker(force=False):
+            # Progressive load: query accounts one by one and publish each
+            # row into worker["partial"] as soon as it lands, so the main
+            # loop can merge+show it immediately instead of waiting for the
+            # whole scan. Same number of quota queries as a full scan.
             try:
-                r, c, _from_cache = scan_candidates_cached(load_config(), force=force)
+                cfg = load_config()
+                ttl = cfg.get("quota_cache_ttl_sec", 120) or 0
+                if not force and ttl > 0:
+                    snap = _load_quota_snapshot(fallback_ttl=ttl)
+                    if snap and time.time() < snap[3]:
+                        _SNAP_META.update({"saved_at": snap[0], "valid_until": snap[3],
+                                           "from_cache": True,
+                                           "queried_at_max": snap[4].get("queried_at_max", 0),
+                                           "cfg_snapshot": snap[4].get("cfg_snapshot")})
+                        worker["results"], worker["cands"] = snap[1], snap[2]
+                        return
+                raw = []
+                for pid, name in official_providers():
+                    try:
+                        q = query_one_live(pid)
+                    except Exception as e:  # noqa: BLE001 - one bad account must not stall the rest
+                        q = {"id": pid, "name": name, "ok": False, "five": None,
+                             "seven": None, "resets5": None, "resets7": None,
+                             "error": str(e)[:160]}
+                    if q:
+                        raw.append(q)
+                        worker["partial"].append(q)
+                _SCAN_CACHE["ts"] = time.time()
+                _SCAN_CACHE["raw"] = raw
+                r, c = _quota_view(raw, cfg)
+                _SNAP_META.update({"saved_at": 0, "valid_until": 0, "from_cache": False,
+                                   "queried_at_max": 0, "cfg_snapshot": None})
+                if ttl > 0:
+                    _save_quota_snapshot(r, c, fallback_ttl=ttl, cfg=cfg)
+                    snap = _load_quota_snapshot(fallback_ttl=ttl)
+                    if snap:
+                        _SNAP_META.update({"saved_at": snap[0], "valid_until": snap[3],
+                                           "from_cache": False,
+                                           "queried_at_max": snap[4].get("queried_at_max", 0),
+                                           "cfg_snapshot": snap[4].get("cfg_snapshot")})
                 worker["results"], worker["cands"] = r, c
             except Exception as e:  # noqa: BLE001 - surfaced in UI message
                 worker["error"] = str(e)
@@ -12668,6 +12706,8 @@ def run_tui():
             worker["initial"] = initial
             worker["full"] = bool(force)
             worker["error"] = None
+            worker["partial"] = []
+            worker["partial_seen"] = 0
             loading_ids.update(q["id"] for q in results)
             for pid, _name in official_providers():
                 loading_ids.add(pid)
@@ -14577,6 +14617,19 @@ def run_tui():
                                                    "cfg_snapshot": _snap2[4].get("cfg_snapshot")})
                         if not _job.get("auto"):
                             message = s("refreshed_one", cfg_now).format(email=raw["email"])
+            # Progressive load: merge each freshly queried row as it lands,
+            # so accounts appear one by one instead of all-at-once at the end.
+            if worker["thread"] is not None and worker["partial"]:
+                _new_rows = worker["partial"][worker["partial_seen"]:]
+                if _new_rows:
+                    worker["partial_seen"] = len(worker["partial"])
+                    for _raw in _new_rows:
+                        _row, _changed = merge_live_quota_row(results, _raw)
+                        if _row is not None:
+                            _row.pop("_loading", None)
+                        loading_ids.discard(_raw.get("id"))
+                    cands = rebuild_quota_view(results, _cfg_now())
+                    dirty = True
             if worker["thread"] is not None and not worker["thread"].is_alive():
                 worker["thread"].join()
                 worker["thread"] = None
