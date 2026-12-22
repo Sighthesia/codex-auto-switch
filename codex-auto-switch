@@ -5868,7 +5868,7 @@ def scan_rollouts(st, session_ids, from_start=False):
             log(f"WARN rollout read {sid[:8]}: {e}")
             continue
         for raw in data.splitlines():
-            if b"codex_error_info" not in raw:
+            if b"codex_error_info" not in raw and b"turn_aborted" not in raw:
                 continue
             try:
                 obj = json.loads(raw)
@@ -5877,6 +5877,17 @@ def scan_rollouts(st, session_ids, from_start=False):
             if obj.get("type") != "event_msg":
                 continue
             payload = obj.get("payload") or {}
+            if payload.get("type") == "turn_aborted":
+                # A manually interrupted later turn supersedes an earlier
+                # limit/capacity completion in this chunk: the user has
+                # taken the session over, so it must not trigger a switch
+                # or an auto-continue.
+                if sid in hit or sid in flagged:
+                    log(f"EVENT turn_aborted session={sid} supersedes earlier "
+                        f"limit/capacity completion in scan window")
+                    hit.discard(sid)
+                    flagged.discard(sid)
+                continue
             if payload.get("type") != "task_complete":
                 continue
             err = payload.get("error")
@@ -5990,21 +6001,26 @@ def _error_is_resumable(err):
     return (_is_usage_limit_code(err.get("codex_error_info") or "")
             or _error_is_capacity(err))
 
-def _last_completion_error(path):
-    """(found, error_dict) of the most recent task_complete in the rollout
-    tail. found=False when none/unreadable; error_dict={} for a clean turn."""
+def _last_turn_terminal(path):
+    """(kind, error_dict) of the last turn-ending event in the rollout tail:
+    ("complete", err) for task_complete, ("aborted", {}) for turn_aborted
+    (a manually interrupted turn ends this way instead of task_complete),
+    (None, None) when none found / unreadable. The last terminal event in
+    file order wins: a turn_aborted after a usage-limit task_complete means
+    a later turn started and the user stopped it, so the earlier limit
+    completion no longer describes the session."""
     if not path:
-        return False, None
+        return None, None
     try:
         size = os.path.getsize(path)
         with open(path, "rb") as f:
             f.seek(max(0, size - 2_000_000))
             data = f.read()
     except OSError:
-        return False, None
-    found, err = False, None
+        return None, None
+    kind, err = None, None
     for raw in data.splitlines():
-        if b"task_complete" not in raw:
+        if b"task_complete" not in raw and b"turn_aborted" not in raw:
             continue
         try:
             obj = json.loads(raw)
@@ -6013,35 +6029,54 @@ def _last_completion_error(path):
         if obj.get("type") != "event_msg":
             continue
         payload = obj.get("payload") or {}
-        if payload.get("type") != "task_complete":
-            continue
-        found = True
-        e = payload.get("error")
-        err = e if isinstance(e, dict) else {}
-    return (found, err) if found else (False, None)
+        ptype = payload.get("type")
+        if ptype == "task_complete":
+            kind = "complete"
+            e = payload.get("error")
+            err = e if isinstance(e, dict) else {}
+        elif ptype == "turn_aborted":
+            kind = "aborted"
+            err = {}
+    return kind, err
+
+def _last_completion_error(path):
+    """(found, error_dict) of the most recent turn-ending event in the
+    rollout tail. found=False when none/unreadable; error_dict={} for a
+    clean turn and for a turn_aborted (interrupted) turn, which supersedes
+    any earlier task_complete."""
+    kind, err = _last_turn_terminal(path)
+    if kind is None:
+        return False, None
+    return True, err
 
 def _last_completion_code(path):
     """codex_error_info of the most recent task_complete in the rollout
-    tail; '' = completed ok, None = none found / unreadable. Used as a
-    final gate so continue is only sent to sessions whose last turn
-    actually ended on a usage limit."""
-    found, err = _last_completion_error(path)
-    if not found:
+    tail; '' = completed ok, "interrupted" = last turn was manually
+    aborted, None = none found / unreadable. Used as a final gate so
+    continue is only sent to sessions whose last turn actually ended on
+    a usage limit."""
+    kind, err = _last_turn_terminal(path)
+    if kind is None:
         return None
+    if kind == "aborted":
+        return "interrupted"
     return (err or {}).get("codex_error_info") or ""
 
 def _last_completion_resumable(path):
-    """None if no task_complete/unreadable; True if the last turn ended on a
-    usage-limit or flagged/capacity error (resumable after a switch); False
-    for a clean turn or any other error."""
-    found, err = _last_completion_error(path)
-    if not found:
+    """None if no turn-ending event/unreadable; True if the last turn ended
+    on a usage-limit or flagged/capacity error (resumable after a switch);
+    False for a clean turn, any other error, or a manually interrupted
+    (turn_aborted) turn."""
+    kind, err = _last_turn_terminal(path)
+    if kind is None:
         return None
+    if kind == "aborted":
+        return False
     return _error_is_resumable(err)
 
 def _rollout_completion_error_since(path, offset):
-    """None if no new task_complete event; {} for a clean turn, else the
-    payload error dict."""
+    """None if no new turn-ending event; {} for a clean turn or a manually
+    interrupted (turn_aborted) turn, else the payload error dict."""
     if not path:
         return None
     try:
@@ -6055,7 +6090,7 @@ def _rollout_completion_error_since(path, offset):
     except OSError:
         return None
     for raw in data.splitlines():
-        if b"task_complete" not in raw:
+        if b"task_complete" not in raw and b"turn_aborted" not in raw:
             continue
         try:
             obj = json.loads(raw)
@@ -6064,6 +6099,8 @@ def _rollout_completion_error_since(path, offset):
         if obj.get("type") != "event_msg":
             continue
         payload = obj.get("payload") or {}
+        if payload.get("type") == "turn_aborted":
+            return {}
         if payload.get("type") != "task_complete":
             continue
         e = payload.get("error")
@@ -6071,8 +6108,9 @@ def _rollout_completion_error_since(path, offset):
     return None
 
 def _rollout_completion_since(path, offset):
-    """Return None if no new task_complete event; '' for success, or the
-    codex_error_info code for a failed turn."""
+    """Return None if no new turn-ending event; '' for success or a
+    manually interrupted turn, or the codex_error_info code for a failed
+    turn."""
     err = _rollout_completion_error_since(path, offset)
     if err is None:
         return None
@@ -6318,8 +6356,10 @@ def cleanup_exec_running(st):
         save_state(st)
 
 def _tail_last_completion(path):
-    """(error_dict, epoch_ts) of the LAST task_complete in the rollout tail,
-    or (None, 0) when none/unreadable. error_dict={} for a clean turn."""
+    """(error_dict, epoch_ts) of the LAST turn-ending event in the rollout
+    tail, or (None, 0) when none/unreadable. error_dict={} for a clean turn
+    and for a manually interrupted (turn_aborted) turn, which supersedes
+    any earlier task_complete."""
     try:
         size = os.path.getsize(path)
         with open(path, "rb") as f:
@@ -6329,7 +6369,7 @@ def _tail_last_completion(path):
         return None, 0
     found, last_err, last_ts = False, None, 0
     for raw in data.splitlines():
-        if b"task_complete" not in raw:
+        if b"task_complete" not in raw and b"turn_aborted" not in raw:
             continue
         try:
             obj = json.loads(raw)
@@ -6338,6 +6378,15 @@ def _tail_last_completion(path):
         if obj.get("type") != "event_msg":
             continue
         payload = obj.get("payload") or {}
+        if payload.get("type") == "turn_aborted":
+            found = True
+            last_err = {}
+            ts_raw = obj.get("timestamp") or ""
+            try:
+                last_ts = datetime.fromisoformat(str(ts_raw).replace("Z", "+00:00")).timestamp()
+            except Exception:
+                last_ts = 0
+            continue
         if payload.get("type") != "task_complete":
             continue
         found = True
@@ -6354,8 +6403,9 @@ def _tail_last_completion(path):
 def _tail_has_fresh_limit_event(path, since_ts):
     """True iff the LAST task_complete in the rollout tail is a usage-limit
     completion at/after since_ts. An earlier limit followed by a normal
-    completion (user resumed and finished meanwhile) must not re-trigger:
-    the last-completion gate used before every continue applies here too."""
+    completion or a manual interrupt (user resumed meanwhile) must not
+    re-trigger: the last-completion gate used before every continue
+    applies here too."""
     err, ts = _tail_last_completion(path)
     if err is None:
         return False
@@ -7475,6 +7525,21 @@ def switch_and_resume(candidate, pane_ids, st, cfg, previous_email="", exec_sess
         log("GUARD too many switches in last hour; pausing")
         _notify_switch_guard(st)
         return False
+    # A manually interrupted session (last turn ended turn_aborted) asked
+    # to stop: never auto-continue it after the switch — in migrate mode
+    # the per-pane/exec gates below already skip it, but slot safe-mode
+    # fresh handoffs have no destination thread to gate on, so drop it
+    # here while the source slot's thread/rollout is still readable.
+    _interrupted_sids = set()
+    for _sid in {s for s in list((pane_sessions or {}).values()) + list(exec_sessions or ()) if s}:
+        _ti_i = thread_info(_sid)
+        if _ti_i and _last_completion_code(_ti_i[0]) == "interrupted":
+            _interrupted_sids.add(_sid)
+    if _interrupted_sids:
+        log(f"SKIP auto-continue for manually interrupted session(s) "
+            f"{sorted(s[:8] for s in _interrupted_sids)}")
+        pane_ids = [p for p in pane_ids if (pane_sessions or {}).get(p) not in _interrupted_sids]
+        exec_sessions = tuple(s for s in exec_sessions if s not in _interrupted_sids)
     recent = st.get("switch_times", [])
     log(f"ACTION switch -> {candidate['name']} ({candidate['id']}) five={candidate['five']} seven={candidate['seven']}")
     if DRY_RUN:
