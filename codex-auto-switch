@@ -7254,7 +7254,7 @@ def process_exec_pending(st, cfg):
             # may have resumed and finished the session meanwhile, and a
             # parked entry (backend was "none") must not fire days later.
             _ti = thread_info(sid)
-            if _ti and _last_completion_resumable(_ti[0]) is False:
+            if _ti and not e.get("force") and _last_completion_resumable(_ti[0]) is False:
                 _last_sp = _last_completion_code(_ti[0])
                 log(f"SKIP exec resume spawn session={sid[:8]} last completion code={_last_sp or 'ok'} not resumable; dropping pending")
                 del pending[sid]
@@ -7271,7 +7271,7 @@ def process_exec_pending(st, cfg):
     if changed:
         save_state(st)
 
-def exec_resume_session(sid, candidate, previous_email, st, cfg, handoff=None):
+def exec_resume_session(sid, candidate, previous_email, st, cfg, handoff=None, force=False):
     """Queue a headless continuation: terminate the TUI holding the
     session, then spawn detached `codex exec resume` (with retries while
     the daemon still holds the active-writer registration). The new turn
@@ -7298,7 +7298,10 @@ def exec_resume_session(sid, candidate, previous_email, st, cfg, handoff=None):
         return False
     rollout = info[0] if info else ""
     cwd = (str((handoff or {}).get("cwd") or "") if fresh else (info[1] if info else "")) or ""
-    if not fresh and _last_completion_resumable(rollout) is False:
+    # force: the turn was interrupted by us because the account it was
+    # continued onto was judged degraded; its turn_aborted ending is the
+    # expected result of that interrupt, not a user stop.
+    if not fresh and not force and _last_completion_resumable(rollout) is False:
         _last = _last_completion_code(rollout)
         log(f"SKIP exec resume session={sid[:8]} last completion code={_last or 'ok'} not resumable")
         return False
@@ -7325,7 +7328,7 @@ def exec_resume_session(sid, candidate, previous_email, st, cfg, handoff=None):
     pending[sid] = {"prompt": prompt, "cwd": cwd, "attempts": 0,
                     "next_try": now, "first_try": now,
                     "email": email, "title": ((handoff or {}).get("title") if fresh else _session_title(sid)) or _session_title(sid),
-                    "fresh": fresh}
+                    "fresh": fresh, "force": bool(force)}
     save_state(st)
     log(f"ACTION exec resume queued session={sid[:8]} fresh={int(fresh)} prompt={prompt!r}")
     _try_spawn_exec(sid, st)
@@ -7347,7 +7350,7 @@ def _resume_dispatch(affected, cfg):
     return pane_ids, exec_sids
 
 def _resume_herdr_panes(pane_ids, candidate, previous_email, cfg, st=None,
-                        pane_sessions=None, handoffs=None):
+                        pane_sessions=None, handoffs=None, allow_interrupted=None):
     """Dismiss limit dialogs and prompt each pane to continue (Herdr).
 
     With a handoff entry for the pane's old session (safe slot handoff mode),
@@ -7403,7 +7406,11 @@ def _resume_herdr_panes(pane_ids, candidate, previous_email, cfg, st=None,
                 # Final gate: only continue a session whose last completed
                 # turn actually ended on a usage limit (e.g. not one the
                 # user already resumed and finished normally meanwhile).
-                if _last_completion_resumable(rollout_path_watch) is False:
+                # allow_interrupted carries sessions we interrupted
+                # ourselves before switching away from a degraded account;
+                # their turn_aborted ending must not block the continue.
+                if (sid_for_watch not in (allow_interrupted or set())
+                        and _last_completion_resumable(rollout_path_watch) is False):
                     _last = _last_completion_code(rollout_path_watch)
                     log(f"SKIP continue pane={pane} session={sid_for_watch[:8]} last completion code={_last or 'ok'} not resumable")
                     continue
@@ -7446,6 +7453,7 @@ def _resume_herdr_panes(pane_ids, candidate, previous_email, cfg, st=None,
                 st_now = pane_status(pane).get("agent_status")
             if st_now in ("idle", "done") and (fresh_watch or not _rollout_grew()):
                 if (not fresh_watch
+                        and sid_for_watch not in (allow_interrupted or set())
                         and _last_completion_resumable(rollout_path_watch) is False):
                     _last_r2 = _last_completion_code(rollout_path_watch)
                     log(f"SKIP continue resend pane={pane} last completion code={_last_r2 or 'ok'} not resumable")
@@ -7530,8 +7538,14 @@ def switch_and_resume(candidate, pane_ids, st, cfg, previous_email="", exec_sess
     # the per-pane/exec gates below already skip it, but slot safe-mode
     # fresh handoffs have no destination thread to gate on, so drop it
     # here while the source slot's thread/rollout is still readable.
+    # Sessions in degrade_carry are the exception: we interrupted them
+    # ourselves before switching away from a degraded account, and they
+    # must be continued once the healthy account is active.
+    _carry_sids = _degrade_carry_sids(st)
     _interrupted_sids = set()
     for _sid in {s for s in list((pane_sessions or {}).values()) + list(exec_sessions or ()) if s}:
+        if _sid in _carry_sids:
+            continue
         _ti_i = thread_info(_sid)
         if _ti_i and _last_completion_code(_ti_i[0]) == "interrupted":
             _interrupted_sids.add(_sid)
@@ -7681,10 +7695,12 @@ def switch_and_resume(candidate, pane_ids, st, cfg, previous_email="", exec_sess
         log("SKIP resume (resume_backend=none)")
         return True
     _resume_herdr_panes(herdr_panes, candidate, previous_email, cfg, st=st,
-                        pane_sessions=pane_sessions, handoffs=safe_handoffs)
+                        pane_sessions=pane_sessions, handoffs=safe_handoffs,
+                        allow_interrupted=_carry_sids)
     for sid in exec_sids:
         exec_resume_session(sid, candidate, previous_email, st, cfg,
-                            handoff=safe_handoffs.get(sid))
+                            handoff=safe_handoffs.get(sid),
+                            force=sid in _carry_sids)
     return True
 
 def handle_exhausted(st, affected, cfg):
@@ -7883,6 +7899,90 @@ def _flag_switch_policy(cfg, reason):
     return "auto_switch_on_capacity", bool(cfg.get("auto_switch_on_capacity", True)), True
 
 
+def _degrade_carry_sids(st):
+    """Session ids interrupted by us before a degrade switch-away and
+    queued to continue on the healthy account (persisted in state so a
+    failed switch attempt can retry on a later cycle)."""
+    carry = (st or {}).get("degrade_carry") or {}
+    sessions = carry.get("sessions") or {}
+    return {sid for sid in sessions.values() if sid}
+
+def _collect_degrade_carry(st):
+    """Sessions already continued onto the current account (resume-watch
+    panes, exec running/pending) plus any carry persisted from a failed
+    earlier attempt, as an affected-style dict {pane|'sess:<id>': sid}.
+    A watch session whose last turn already ended turn_aborted before we
+    act was stopped by the user and is not carried; a persisted carry entry
+    whose session has since completed a turn normally is dropped."""
+    prev = dict(((st.get("degrade_carry") or {}).get("sessions") or {}))
+    prev_sids = {s for s in prev.values() if s}
+    carry = {k: v for k, v in prev.items() if v}
+    for w in (st.get("resume_watch") or {}).values():
+        if not isinstance(w, dict) or w.get("kind") != "herdr":
+            continue
+        pane, sid = w.get("pane") or "", w.get("sid") or ""
+        if pane:
+            carry[pane] = sid
+    for sid in list((st.get("exec_running") or {}).keys()) + list((st.get("exec_pending") or {}).keys()):
+        if sid:
+            carry[f"sess:{sid}"] = sid
+    for key, sid in list(carry.items()):
+        if not sid:
+            continue
+        ti = thread_info(sid)
+        if not ti:
+            continue
+        kind, err = _last_turn_terminal(ti[0])
+        if kind == "aborted" and sid not in prev_sids:
+            log(f"degrade carry: session={sid[:8]} pane={key} already manually "
+                f"interrupted; not carrying")
+            del carry[key]
+        elif kind == "complete" and not _error_is_resumable(err):
+            log(f"degrade carry: session={sid[:8]} pane={key} last turn ended "
+                f"{'ok' if not err else 'error'} meanwhile; not carrying")
+            del carry[key]
+    return carry
+
+def _interrupt_carried_sessions(st, carry):
+    """Stop turns continued onto the flagged account so no work keeps
+    running on it during the switch: Esc for working Herdr panes,
+    terminate for exec-resume processes (their state entries are dropped
+    so the post-switch requeue starts clean and no bogus done notice
+    fires). The caller persists the carry before switching."""
+    for key, sid in list(carry.items()):
+        if key.startswith("sess:"):
+            continue
+        status = pane_status(key).get("agent_status")
+        if status in ("idle", "done", "blocked", None, ""):
+            log(f"degrade carry pane={key} session={(sid or '')[:8]} status={status}; no interrupt needed")
+            continue
+        if DRY_RUN:
+            log(f"DRY-RUN would interrupt continued turn pane={key} session={(sid or '')[:8]}")
+            continue
+        try:
+            r = run(["herdr", "agent", "send-keys", key, "esc"], timeout=20)
+            log(f"ACTION degrade interrupt pane={key} session={(sid or '')[:8]} "
+                f"status={status} rc={r.returncode}")
+        except Exception as e:
+            log(f"WARN degrade interrupt pane={key}: {e}")
+        time.sleep(1)
+    pids = []
+    for key, sid in list(carry.items()):
+        if not key.startswith("sess:") or not sid:
+            continue
+        for src_name in ("exec_running", "exec_pending"):
+            src = st.get(src_name) or {}
+            entry = src.pop(sid, None)
+            if entry and entry.get("pid"):
+                pids.append(entry["pid"])
+        log(f"degrade carry exec session={sid[:8]} stopped for switch-away")
+    if pids:
+        if DRY_RUN:
+            log(f"DRY-RUN would terminate exec resume pid(s) {pids}")
+        else:
+            log(f"ACTION degrade interrupt exec resume pid(s) {pids}")
+            _terminate_pids(pids)
+
 def handle_flagged(st, affected, cfg, reason="capacity"):
     """Current account is flagged (Selected model is at capacity / degrade
     check degraded): mark it out of auto-picks for the cooldown and, when the
@@ -7954,10 +8054,40 @@ def handle_flagged(st, affected, cfg, reason="capacity"):
                               title=_flag_title + "，暂无可用账号"):
             save_state(st)
         return False
+    # Sessions we already continued onto this flagged account must not
+    # keep running on it: interrupt them now (before the switch), persist
+    # the carry, and let switch_and_resume continue them only once the
+    # healthy candidate is active. Only when a resume will actually be
+    # dispatched after the switch (auto_continue/backend/prompt mirror
+    # switch_and_resume's own gates), and only kinds the backend will
+    # dispatch. On a failed switch the carry stays persisted so a later
+    # cycle re-dispatches without re-interrupting.
+    _will_resume = (cfg.get("auto_continue", True)
+                    and bool(str(cfg.get("continue_prompt", "continue")).strip())
+                    and cfg.get("resume_backend", "auto") != "none")
+    if _will_resume:
+        _carry = _collect_degrade_carry(st)
+        if _carry:
+            _cp, _ce = _resume_dispatch(_carry, cfg)
+            _carry = {k: v for k, v in _carry.items()
+                      if (v in _ce if k.startswith("sess:")
+                          else (k in _cp or bool(v) and v in _ce))}
+        if _carry:
+            _interrupt_carried_sessions(st, _carry)
+            st["degrade_carry"] = {"sessions": dict(_carry),
+                                    "ts": time.time(),
+                                    "from_account": cur_id or ""}
+            affected = {**affected, **_carry}
+            pane_ids, exec_sessions = _resume_dispatch(affected, cfg)
+            log(f"degrade carry: interrupted continued sessions before switch "
+                f"panes={[k for k in _carry if not k.startswith('sess:')]} "
+                f"exec={[v[:8] for k, v in _carry.items() if k.startswith('sess:')]}")
     pane_sessions = {pane: sid for pane, sid in affected.items()
                      if not pane.startswith("sess:")}
     ok = switch_and_resume(cands[0], pane_ids, st, cfg, previous_email,
                            exec_sessions=exec_sessions, pane_sessions=pane_sessions)
+    if ok:
+        st.pop("degrade_carry", None)
     save_state(st)
     return ok
 
