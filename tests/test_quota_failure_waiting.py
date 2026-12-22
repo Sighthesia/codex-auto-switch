@@ -22,7 +22,7 @@ cas.log = lambda *a, **k: None
 cas.DRY_RUN = False
 
 PROVIDERS = [("slot-06", "cur"), ("slot-01", "one"), ("slot-07", "seven")]
-EMAILS = {"slot-06": "sighthesia@qq.com", "slot-01": "one@example.com",
+EMAILS = {"slot-06": "user@example.com", "slot-01": "one@example.com",
           "slot-07": "seven@example.com"}
 CASES = {"results": []}
 cas.official_providers = lambda: list(PROVIDERS)

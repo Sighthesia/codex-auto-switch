@@ -36,7 +36,7 @@ cas.log = lambda *a, **k: None
 cas.DRY_RUN = False
 
 SLOTS = Path(os.environ["CODEX_SLOTS_DIR"])
-SLOPS_EMAIL = "slops.foxfire_4q+3uqm8w38w@icloud.com"
+SLOPS_EMAIL = "slops@example.com"
 SLOPS_ID = "6d5eb73b-8037-452a-95ba-f5f3ce14ad35"
 slot_dir = SLOTS / "slot-13"
 (slot_dir / "codex-home").mkdir(parents=True, exist_ok=True)

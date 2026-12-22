@@ -32,7 +32,7 @@ def disp_w(s):
 def ev_title(verdict="degraded"):
     return {
         "ts": "20261221-141010", "kind": "full", "trigger": "tui-manual",
-        "account_suffix": "91cbb6", "account_email": "auteurs-glues6u@icloud.com",
+        "account_suffix": "91cbb6", "account_email": "alice@example.com",
         "check_models": ["gpt-6.3-astra"], "control_model": "gpt-5.6-luna",
         "auto_model": "gpt-6.3-astra", "verdict": verdict,
         "reasons": [
@@ -63,7 +63,7 @@ def ev_title(verdict="degraded"):
 def ev_suspicious():
     return {
         "ts": "20261221-141719", "kind": "full", "trigger": "tui-manual",
-        "account_suffix": "96ec15", "account_email": "sheer_bayous9s@icloud.com",
+        "account_suffix": "96ec15", "account_email": "bob@example.com",
         "check_models": ["gpt-6.3-astra"], "control_model": "gpt-5.6-luna",
         "verdict": "suspicious",
         "reasons": [
@@ -131,7 +131,7 @@ def ev_healthy():
     ev = ev_suspicious()
     ev["verdict"] = "healthy"
     ev["ts"] = "20261221-133010"
-    ev["account_email"] = "speedy.53chipper@icloud.com"
+    ev["account_email"] = "carol@example.com"
     ev["account_suffix"] = "4bb129"
     ev["reasons"] = [
         "音频层 gpt-6.3-astra: input_audio 被接受（音频输入可用）",
@@ -246,9 +246,9 @@ assert any(t.startswith(" " * tbl[0][0].index("Outcome")) and "rejected" in t fo
 # ---- 6. masking: emails, suffix, tokens, paths; idempotent ----------------
 mrows = cas.format_check_evidence_rich(ev_title(), "zh", width=96, masked=True)
 mtext = "\n".join(t for t, _ in mrows)
-assert "auteurs-glues6u@icloud.com" not in mtext
+assert "alice@example.com" not in mtext
 assert "91cbb6" not in mtext
-assert "a***@i***.com" in mtext, mtext
+assert "a***@e***.com" in mtext, mtext
 assert "…******" in mtext
 masked_secret = cas._mask_check_text(
     "contact foo.bar@example.com id 91cbb6 Bearer abc.def.ghi "
@@ -270,7 +270,7 @@ assert cas._mask_email("a@b.co") == "a***@b***.co"
 # copy text respects masking and includes the file path
 ct = cas.format_check_evidence_text(ev_title(), "/home/alice/state/checks/check-x.json",
                                     "zh", width=96, masked=True)
-assert "auteurs-glues6u@icloud.com" not in ct
+assert "alice@example.com" not in ct
 assert "文件: ~" in ct and "/home/alice" not in ct
 ct2 = cas.format_check_evidence_text(ev_title(), "/tmp/check-x.json", "en", width=96)
 assert ct2.startswith("  ✕ degraded") and "File: /tmp/check-x.json" in ct2

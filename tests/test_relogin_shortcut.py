@@ -214,7 +214,7 @@ joined = "\n".join("\n".join(s) for s in snapshots)
 assert len(relogin_calls) == 2, relogin_calls
 for argv in relogin_calls:
     assert "--auto" in argv and "--account" in argv and "expired@example.com" in argv, argv
-assert "g 重登录" in joined, joined[-2500:]
+assert "g/G 重登录" in joined, joined[-2500:]
 assert "重登录完成" in joined, joined[-2500:]
 assert "登录未失效，无需重登录" not in joined, joined[-2500:]
 assert quota_calls and all(c == "acct-expired" for c in quota_calls), quota_calls

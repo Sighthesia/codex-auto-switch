@@ -56,7 +56,7 @@ def make_slot(sid, email, active=False, profile_id="pf_slot"):
 
 
 make_slot("slot-01", "other@example.com")
-slot2 = make_slot("slot-02", "auteurs-glues6u@icloud.com")
+slot2 = make_slot("slot-02", "auteurs@example.com")
 SLOTS.joinpath("slots.json").write_text(json.dumps({
     "schema_version": 1, "active_slot": "slot-01",
     "slots": ["slot-01", "slot-02"],
@@ -78,7 +78,7 @@ class FakeMK:
         pass
 
     def get_profile(self, pid):
-        return {"id": pid, "name": "auteurs-glues6u@icloud.com"}
+        return {"id": pid, "name": "auteurs@example.com"}
 
     def find_profile_optional(self, name):
         return ("pf_slot", name)
@@ -146,7 +146,7 @@ auth1 = json.loads((SLOTS / "slot-01/codex-home/auth.json").read_text(encoding="
 assert auth1["tokens"]["refresh_token"] == "RT-SECRET"
 
 # ---- 2. slot shelve: revoke + blank slot auth.json + backup + Moltskin ---
-aid = helper.shelve_account_flow(args, "auteurs-glues6u@icloud.com")
+aid = helper.shelve_account_flow(args, "auteurs@example.com")
 assert aid == "slot-02", aid
 assert revoked == ["RT-SECRET"], revoked
 assert revoke_proxies[-1] is None  # direct slot
@@ -165,7 +165,7 @@ assert oct(backups[0].stat().st_mode)[-3:] == "600"
 assert oct(auth2_path.stat().st_mode)[-3:] == "600"
 # slot metadata intact
 meta2 = json.loads((SLOTS / "slot-02/slot.json").read_text(encoding="utf-8"))
-assert meta2["account_email"] == "auteurs-glues6u@icloud.com"
+assert meta2["account_email"] == "auteurs@example.com"
 assert meta2["moltskin_profile_id"] == "pf_slot"
 
 # ---- 3. selector auto-detects the slot when the OAuth store has no match --
@@ -235,7 +235,7 @@ try:
     assert cas.cmd_pool(["shelve", "auteurs"]) == 0
     argv = calls[-1]
     assert "--slot" in argv and argv[argv.index("--slot") + 1] == "slot-02", argv
-    assert "--shelve" in argv and "auteurs-glues6u@icloud.com" in argv, argv
+    assert "--shelve" in argv and "auteurs@example.com" in argv, argv
     cfg = cas.load_config()
     acfg = cas.account_cfg_for({"id": "slot-02", "name": "auteurs-slot02"}, cfg)
     assert acfg.get("shelved") is True, acfg
@@ -255,10 +255,10 @@ seen = []
 orig_stream = cas._run_streaming
 cas._run_streaming = lambda holder, argv, **k: (seen.append(list(argv)), 0)[1]
 try:
-    cas._shelve_worker({}, fake_script, "auteurs-glues6u@icloud.com", [], "slot-02")
+    cas._shelve_worker({}, fake_script, "auteurs@example.com", [], "slot-02")
     a = seen[-1]
     assert a[:5] == [cas.sys.executable, fake_script, "--slot", "slot-02", "--shelve"], a
-    cas._relogin_worker({}, fake_script, "auteurs-glues6u@icloud.com", [], "slot-02")
+    cas._relogin_worker({}, fake_script, "auteurs@example.com", [], "slot-02")
     a = seen[-1]
     assert a[:5] == [cas.sys.executable, fake_script, "--slot", "slot-02", "--auto"], a
     # non-slot keeps the legacy OAuth-store arguments
@@ -284,8 +284,8 @@ def fake_parse(self, argv=None):
 
 helper.shelve_slot_flow = lambda args, sid, selector="": (routed.append((sid, selector)), sid)[1]
 try:
-    assert helper.main(["--slot", "slot-02", "--shelve", "auteurs-glues6u@icloud.com"]) == 0
-    assert routed == [("slot-02", "auteurs-glues6u@icloud.com")], routed
+    assert helper.main(["--slot", "slot-02", "--shelve", "auteurs@example.com"]) == 0
+    assert routed == [("slot-02", "auteurs@example.com")], routed
 finally:
     helper.shelve_slot_flow = orig_slot_shelve
 

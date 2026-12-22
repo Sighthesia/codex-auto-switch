@@ -40,16 +40,16 @@ cfg = cas.load_config()
 # ---- 1. slot isolation info + card line --------------------------------
 iso1 = cas._account_isolation({"id": "slot-01"}, cfg)
 assert iso1["backend"] == "slot" and iso1["slot_id"] == "slot-01", iso1
-assert "bwrap 沙箱" in iso1["method"] and "代理=共享代理" in iso1["method"], iso1
-assert iso1["method_short"] == "bwrap/共享代理", iso1
+assert "bwrap 沙箱" in iso1["method"] and "代理=共享出口" in iso1["method"], iso1
+assert iso1["method_short"] == "bwrap/共享出口", iso1
 assert iso1["location_abs"] == os.path.join(tmp, "slots", "slot-01", "codex-home"), iso1
 assert iso1["location"].endswith("slots/slot-01/codex-home"), iso1
 assert iso1["exists"] is True
 assert iso1["hostname"] == "ws-slot-01" and len(iso1["machine_id"]) >= 32, iso1
-assert iso1["proxy_label"].startswith("共享代理 (http://127.0.0.1:10808)"), iso1
+assert iso1["proxy_label"].startswith("共享出口 (http://127.0.0.1:10808)"), iso1
 
 card1 = cas._isolation_card_line(iso1, cfg)
-assert card1 == "slot-01 · " + iso1["location"] + " · bwrap/共享代理", card1
+assert card1 == "slot-01 · " + iso1["location"] + " · bwrap/共享出口", card1
 
 iso2 = cas._account_isolation({"id": "slot-02"}, cfg)
 assert iso2["proxy_label"] == "直连" and iso2["method_short"] == "bwrap/直连", iso2
@@ -107,7 +107,7 @@ rows = cas._account_detail_rows(data, cfg)
 kvs = {r["label"]: r["value"] for r in rows if r.get("kind") == "kv"}
 assert "bwrap 沙箱" in kvs["隔离方式"], kvs
 assert kvs["环境位置"].endswith("slot-01/codex-home"), kvs
-assert "slot-01" in kvs["槽位目录"] and "共享代理" in kvs["代理"], kvs
+assert "slot-01" in kvs["槽位目录"] and "共享出口" in kvs["代理"], kvs
 assert "ws-slot-01" in kvs["主机身份"] and "machine-id" in kvs["主机身份"], kvs
 assert any(r.get("kind") == "section" and r.get("title") == "隔离" for r in rows)
 text = "\n".join(cas._format_account_detail(data, cfg))

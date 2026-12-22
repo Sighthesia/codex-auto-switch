@@ -90,6 +90,8 @@ def write_cfg(lang="zh", accounts=None, backend="cc-switch"):
     cas._OVERVIEW_EXT = {
         "ts": time.time(), "thread": None,
         "data": {"moltskin": {"ok": True, "version": "1.0.8"},
+                 "deps": {"cc-switch": "5.13.0", "codex": "0.179.0",
+                          "herdr": "0.9.5", "bwrap": "0.13.1", "moltskin": True},
                  "sms": {"ok": True, "configured": True,
                          "balance_fen": 928, "price_fen": 109}}}
 
@@ -244,32 +246,36 @@ def find_row(rows, needle):
 # ---- 1. mixed pool: dashboard, removed Actions tab, removed unflag key ----
 write_cfg("zh")
 write_snapshot(MIXED, ["a2", "a6"])
-rows = run_session(110, 24, [("WAIT", 0.35), (ord("q"), 0.0)])
+rows = run_session(150, 28, [("WAIT", 0.35), (ord("q"), 0.0)])
 header = rows[0]
 assert "账号" in header and "设置" in header, header
 assert "操作" not in header, header
-# dashboard rows sit right under the tab bar: title / status / usage / advice / check / env
+# dashboard rows sit right under the tab bar: title / status / usage / advice / ops / env
 title_row, status_row, adv_row = rows[2], rows[3], rows[5]
 check_row, env_row = rows[6], rows[7]
 assert "总览" in title_row, title_row
-for piece in ("可用 3/6", "废号 2（失效 1·降智停用 1）", "静置 1"):
+for piece in ("可用 3/6", "废号数 1/2（本周/总；失效 1·降智停用 1）",
+              "加号数 0/6（本周/总）", "静置 1"):
     assert piece in status_row, (piece, status_row)
 assert "建议切换到 two@example.com" in adv_row, adv_row
 assert "当前 5h 剩 12%" in adv_row and "对方 80%" in adv_row, adv_row
 assert "1 个账号登录失效" in adv_row and "G 全部" in adv_row, adv_row
-assert "检测" in check_row and "方式 音频→指纹+连接→能力" in check_row, check_row
+assert "操作" in check_row and "方式 音频→指纹+连接→能力" in check_row, check_row
 assert re.search(r"降智检测 \d{2}-\d{2}", check_row), check_row
-assert "账号管理" not in check_row and "codex-auto-switch" not in check_row, check_row
+assert re.search(r"账号管理 \d{2}-\d{2}", check_row), check_row
+assert "环境隔离 无（CC Switch）·对话共享" in check_row, check_row
+assert "接码 ¥9.28" in check_row, check_row
+assert "codex-auto-switch" not in check_row, check_row
 assert "环境" in env_row, env_row
-assert re.search(r"账号管理 \d{2}-\d{2}", env_row), env_row
 assert re.search(r"codex-auto-switch v\d+\.\d+\.\d+·\d{2}-\d{2}", env_row), env_row
-assert "隔离 无（CC Switch）" in env_row, env_row
-assert "Moltskin 1.0.8" in env_row, env_row
-assert "接码 ¥9.28" in env_row, env_row
+assert "cc-switch 5.13.0" in env_row and "codex 0.179.0" in env_row, env_row
+assert "续跑(herdr) 0.9.5" in env_row and "浏览器(Moltskin) 1.0.8" in env_row, env_row
+assert "bwrap" not in env_row and "接码" not in env_row, env_row
 _, sec_row = find_row(rows, "下选 two@example.com")
 assert "账号" in sec_row, sec_row
 keybar = rows[-1]
-assert "a 新增" in keybar and "g 重登录" in keybar and "G 全部重登" in keybar, keybar
+assert "a 新增" in keybar and "g/G 重登录" in keybar, keybar
+assert "G 全部重登" not in keybar, keybar
 assert "取消标记" not in keybar and " u " not in keybar, keybar
 
 # ---- 2. `u` no longer unflags the selected marked account ----------------
@@ -308,24 +314,26 @@ rows = run_session(80, 24, [("WAIT", 0.35), (ord("q"), 0.0)])
 adv_row = rows[5]
 assert "建议切换到 two@example.com" in adv_row, adv_row
 assert "…" not in adv_row, adv_row  # width-aware packing, no clipped half-phrase
-assert "检测" in rows[6] and "指纹+连接" in rows[6], rows[6]
-assert "环境" in rows[7] and "账号管理" in rows[7] and "隔离 无" in rows[7], rows[7]
+assert "操作" in rows[6] and "指纹+连接" in rows[6], rows[6]
+assert "环境" in rows[7] and "codex-auto-switch v" in rows[7], rows[7]
 
 write_cfg("en")
-rows = run_session(110, 24, [("WAIT", 0.35), (ord("q"), 0.0)])
+rows = run_session(150, 28, [("WAIT", 0.35), (ord("q"), 0.0)])
 assert "status" in rows[3] and "avail 3/6" in rows[3], rows[3]
-assert "dead 2 (expired 1·auto-off 1)" in rows[3], rows[3]
+assert "dead 1/2 (week/total; expired 1·auto-off 1)" in rows[3], rows[3]
+assert "added 0/6 (week/total)" in rows[3], rows[3]
 assert "Switch to two@example.com" in rows[5], rows[5]
-assert "check" in rows[6] and "method" in rows[6], rows[6]
+assert "ops" in rows[6] and "method" in rows[6], rows[6]
 assert "Audio→Fingerprint+Link→Capability" in rows[6], rows[6]
 assert re.search(r"degrade \d{2}-\d{2}", rows[6]), rows[6]
-assert re.search(r"account mgmt \d{2}-\d{2}", rows[7]), rows[7]
-assert "isolation none (CC Switch)" in rows[7], rows[7]
-assert "Moltskin 1.0.8" in rows[7], rows[7]
+assert re.search(r"account mgmt \d{2}-\d{2}", rows[6]), rows[6]
+assert "isolation none (CC Switch)·sessions shared" in rows[6], rows[6]
+assert "SMS ¥9.28" in rows[6], rows[6]
+assert "browser(Moltskin) 1.0.8" in rows[7], rows[7]
+assert "cc-switch 5.13.0" in rows[7] and "resume(herdr) 0.9.5" in rows[7], rows[7]
 
-rows = run_session(130, 24, [("WAIT", 0.35), (ord("q"), 0.0)])
+rows = run_session(150, 28, [("WAIT", 0.35), (ord("q"), 0.0)])
 assert re.search(r"codex-auto-switch v\d+\.\d+\.\d+·\d{2}-\d{2}", rows[7]), rows[7]
-assert "SMS ¥9.28" in rows[7], rows[7]
 
 
 # ---- 5. healthy and exhausted pool advice ---------------------------------
@@ -367,7 +375,7 @@ cas._is_slot_backend = lambda cfg=None: (cfg or {}).get("account_backend") == "s
 try:
     assert cas._isolation_overview_method({
         "account_backend": "slot", "language": "zh",
-        "slot_proxy_mode_default": "shared"}) == "bwrap/共享代理"
+        "slot_proxy_mode_default": "shared"}) == "bwrap/共享出口"
     assert cas._isolation_overview_method({
         "account_backend": "slot", "language": "en",
         "slot_proxy_mode_default": "direct"}) == "bwrap/direct"
