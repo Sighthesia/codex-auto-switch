@@ -81,12 +81,17 @@ BASE_ACCOUNTS = {
 }
 
 
-def write_cfg(lang="zh", accounts=None):
+def write_cfg(lang="zh", accounts=None, backend="cc-switch"):
     CFG.write_text(json.dumps({
         "language": lang, "quota_cache_ttl_sec": 3600,
-        "account_backend": "cc-switch",
+        "account_backend": backend,
         "accounts": BASE_ACCOUNTS if accounts is None else accounts,
     }, ensure_ascii=False), encoding="utf-8")
+    cas._OVERVIEW_EXT = {
+        "ts": time.time(), "thread": None,
+        "data": {"moltskin": {"ok": True, "version": "1.0.8"},
+                 "sms": {"ok": True, "configured": True,
+                         "balance_fen": 928, "price_fen": 109}}}
 
 
 def mk_row(pid, cur, ok, five, seven, error=None, resets5=None):
@@ -243,8 +248,9 @@ rows = run_session(110, 24, [("WAIT", 0.35), (ord("q"), 0.0)])
 header = rows[0]
 assert "账号" in header and "设置" in header, header
 assert "操作" not in header, header
-# dashboard rows sit right under the tab bar: title / status / usage / advice / check
-title_row, status_row, adv_row, check_row = rows[2], rows[3], rows[5], rows[6]
+# dashboard rows sit right under the tab bar: title / status / usage / advice / check / env
+title_row, status_row, adv_row = rows[2], rows[3], rows[5]
+check_row, env_row = rows[6], rows[7]
 assert "总览" in title_row, title_row
 for piece in ("可用 3/6", "废号 2（失效 1·降智停用 1）", "静置 1"):
     assert piece in status_row, (piece, status_row)
@@ -253,8 +259,13 @@ assert "当前 5h 剩 12%" in adv_row and "对方 80%" in adv_row, adv_row
 assert "1 个账号登录失效" in adv_row and "G 全部" in adv_row, adv_row
 assert "检测" in check_row and "方式 音频→指纹+连接→能力" in check_row, check_row
 assert re.search(r"降智检测 \d{2}-\d{2}", check_row), check_row
-assert re.search(r"账号管理 \d{2}-\d{2}", check_row), check_row
-assert re.search(r"codex-auto-switch v\d+\.\d+\.\d+·\d{2}-\d{2}", check_row), check_row
+assert "账号管理" not in check_row and "codex-auto-switch" not in check_row, check_row
+assert "环境" in env_row, env_row
+assert re.search(r"账号管理 \d{2}-\d{2}", env_row), env_row
+assert re.search(r"codex-auto-switch v\d+\.\d+\.\d+·\d{2}-\d{2}", env_row), env_row
+assert "隔离 无（CC Switch）" in env_row, env_row
+assert "Moltskin 1.0.8" in env_row, env_row
+assert "接码 ¥9.28" in env_row, env_row
 _, sec_row = find_row(rows, "下选 two@example.com")
 assert "账号" in sec_row, sec_row
 keybar = rows[-1]
@@ -298,6 +309,7 @@ adv_row = rows[5]
 assert "建议切换到 two@example.com" in adv_row, adv_row
 assert "…" not in adv_row, adv_row  # width-aware packing, no clipped half-phrase
 assert "检测" in rows[6] and "指纹+连接" in rows[6], rows[6]
+assert "环境" in rows[7] and "账号管理" in rows[7] and "隔离 无" in rows[7], rows[7]
 
 write_cfg("en")
 rows = run_session(110, 24, [("WAIT", 0.35), (ord("q"), 0.0)])
@@ -307,10 +319,14 @@ assert "Switch to two@example.com" in rows[5], rows[5]
 assert "check" in rows[6] and "method" in rows[6], rows[6]
 assert "Audio→Fingerprint+Link→Capability" in rows[6], rows[6]
 assert re.search(r"degrade \d{2}-\d{2}", rows[6]), rows[6]
-assert re.search(r"account mgmt \d{2}-\d{2}", rows[6]), rows[6]
+assert re.search(r"account mgmt \d{2}-\d{2}", rows[7]), rows[7]
+assert "isolation none (CC Switch)" in rows[7], rows[7]
+assert "Moltskin 1.0.8" in rows[7], rows[7]
 
 rows = run_session(130, 24, [("WAIT", 0.35), (ord("q"), 0.0)])
-assert re.search(r"codex-auto-switch v\d+\.\d+\.\d+·\d{2}-\d{2}", rows[6]), rows[6]
+assert re.search(r"codex-auto-switch v\d+\.\d+\.\d+·\d{2}-\d{2}", rows[7]), rows[7]
+assert "SMS ¥9.28" in rows[7], rows[7]
+
 
 # ---- 5. healthy and exhausted pool advice ---------------------------------
 write_cfg("zh")
@@ -342,6 +358,21 @@ os.utime(_fake_dg, (_t, _t))
 assert cas._degrade_script_update_date(_fake_dg) == "12-01"
 assert cas._degrade_script_update_date(_tmp / "missing-degrade.py") is None
 assert re.fullmatch(r"v\d+\.\d+\.\d+·\d{2}-\d{2}", cas._app_version_label())
+assert cas._isolation_overview_method({
+    "account_backend": "cc-switch", "language": "zh"}) == "无（CC Switch）"
+assert cas._isolation_overview_method({
+    "account_backend": "cc-switch", "language": "en"}) == "none (CC Switch)"
+_orig_slot_backend = cas._is_slot_backend
+cas._is_slot_backend = lambda cfg=None: (cfg or {}).get("account_backend") == "slot"
+try:
+    assert cas._isolation_overview_method({
+        "account_backend": "slot", "language": "zh",
+        "slot_proxy_mode_default": "shared"}) == "bwrap/共享代理"
+    assert cas._isolation_overview_method({
+        "account_backend": "slot", "language": "en",
+        "slot_proxy_mode_default": "direct"}) == "bwrap/direct"
+finally:
+    cas._is_slot_backend = _orig_slot_backend
 
 # ---- 6. `G` re-logs in all expired accounts; no-op message when none ------
 write_cfg("zh")

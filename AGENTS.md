@@ -376,14 +376,21 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   token JSON/home paths), `o` open containing folder
   (`_open_containing_folder`). Resize re-wraps entries.
 - TUI layout: two tabs, Accounts and Settings (`Tab`/`Shift+Tab`/`1`-`2`).
-  The Accounts tab pins a five-line table-style overview board above the
+  The Accounts tab pins a six-line table-style overview board above the
   account list (`总览`: title line, then fixed-label rows `状态` / `用量` /
-  `建议` / `检测` with cells joined by ` │ `; cells that do not fit the width are
+  `建议` / `检测` / `环境` with cells joined by ` │ `; cells that do not fit the width are
   dropped whole). `检测`: degrade-check script update date + configured
-  detection method label (e.g. `降智检测 12-22 │ 方式 音频→指纹+连接→能力`,
-  latency without fingerprint shows `连接(探针)`) + account-ops (relogin)
-  script update date + `codex-auto-switch vX.Y.Z·MM-DD` version/date.
-  `状态`: availability/dead(expired+auto-disabled)/no-data/
+  detection method label (e.g. `降智检测 12-22 │ 方式 音频→指纹+连接→能力`;
+  latency without fingerprint shows `连接(探针)`). `环境`: account-ops
+  (relogin) script update date + `codex-auto-switch vX.Y.Z·MM-DD` +
+  isolation method (`隔离 bwrap/<proxy label>` for slot backend or
+  `隔离 无（CC Switch）`) + Moltskin health/version
+  (`/api/v1/health`, localhost manager-port, never starts the service) +
+  SMS balance (`接码 ¥x.xx` via smszaoci `/api/session` login, warns when
+  below price_fen). Dynamic Moltskin/SMS data is refreshed in a daemon
+  thread with a 60 s TTL (`_overview_external_status`, included in TUI busy
+  state so completion redraws; placeholders while loading, failure keeps
+  last good data). `状态`: availability/dead(expired+auto-disabled)/no-data/
   shelved/pending/concurrency (`并发数`) counters. `用量`: `切号次数` today
   (since local midnight, split auto/manual) + this week (since Monday 00:00)
   from state `switch_history` — 90-day `[ts, kind]` ring appended by

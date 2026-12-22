@@ -19,6 +19,7 @@ See README "Configuration".
 """
 import argparse, base64, contextlib, json, os, re, shutil, signal, socket, sqlite3, stat, statistics, subprocess, sys, tempfile, threading, time, unicodedata, uuid
 import urllib.request, urllib.error, urllib.parse
+import http.cookiejar
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -803,11 +804,20 @@ _STR = {
         "dash_row_usage": "用量",
         "dash_row_advice": "建议",
         "dash_row_check": "检测",
+        "dash_row_env": "环境",
         "dash_check_degrade": "降智检测 {date}",
         "dash_check_degrade_missing": "降智检测 未安装",
         "dash_check_method": "方式 {method}",
         "dash_account_ops": "账号管理 {date}",
         "dash_account_ops_missing": "账号管理 未安装",
+        "dash_isolation": "隔离 {method}",
+        "dash_moltskin_up": "Moltskin {ver}",
+        "dash_moltskin_loading": "Moltskin …",
+        "dash_moltskin_down": "Moltskin 离线",
+        "dash_sms_balance": "接码 ¥{amount:.2f}",
+        "dash_sms_loading": "接码 …",
+        "dash_sms_unconfigured": "接码 未配置",
+        "dash_sms_error": "接码 查询失败",
         "dash_avail": "可用 {n}/{total}",
         "dash_expired": "失效 {n}",
         "dash_marked": "异常停用 {n}",
@@ -1031,11 +1041,20 @@ _STR = {
         "dash_row_usage": "usage",
         "dash_row_advice": "advice",
         "dash_row_check": "check",
+        "dash_row_env": "env",
         "dash_check_degrade": "degrade {date}",
         "dash_check_degrade_missing": "degrade n/a",
         "dash_check_method": "method {method}",
         "dash_account_ops": "account mgmt {date}",
         "dash_account_ops_missing": "account mgmt n/a",
+        "dash_isolation": "isolation {method}",
+        "dash_moltskin_up": "Moltskin {ver}",
+        "dash_moltskin_loading": "Moltskin …",
+        "dash_moltskin_down": "Moltskin down",
+        "dash_sms_balance": "SMS ¥{amount:.2f}",
+        "dash_sms_loading": "SMS …",
+        "dash_sms_unconfigured": "SMS n/a",
+        "dash_sms_error": "SMS error",
         "dash_avail": "avail {n}/{total}",
         "dash_expired": "expired {n}",
         "dash_marked": "auto-off {n}",
@@ -9810,6 +9829,142 @@ def _app_version_label():
     return f"v{VERSION}" + (f"·{d}" if d else "")
 
 
+def _isolation_overview_method(cfg=None):
+    """Active isolation method for the overview env row."""
+    cfg = cfg if cfg is not None else CFG
+    if _is_slot_backend(cfg):
+        mode = cfg.get("slot_proxy_mode_default") or "shared"
+        return "bwrap/" + _slot_proxy_mode_label(mode, cfg)
+    return "无（CC Switch）" if ui_lang(cfg) != "en" else "none (CC Switch)"
+
+
+def _moltskin_data_dir():
+    raw = os.environ.get("MOLTSKIN_DATA_DIR")
+    return Path(raw).expanduser() if raw else Path.home() / ".local/share/Moltskin"
+
+
+def _probe_moltskin_status(timeout=0.6):
+    """Local Moltskin manager health + version (never starts the service)."""
+    d = _moltskin_data_dir()
+    port = 8765
+    try:
+        raw = (d / "manager-port").read_text(encoding="utf-8").strip()
+        if raw.isdigit():
+            port = int(raw)
+    except OSError:
+        pass
+    headers = {}
+    try:
+        tok = (d / "api.token").read_text(encoding="utf-8").strip()
+        if tok:
+            headers["Authorization"] = f"Bearer {tok}"
+    except OSError:
+        pass
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/v1/health", headers=headers)
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            data = json.loads(r.read().decode("utf-8") or "{}")
+        if str(data.get("status") or "").lower() == "ok":
+            return {"ok": True, "version": str(data.get("version") or "")}
+    except Exception:
+        pass
+    return {"ok": False}
+
+
+def _sms_zaoci_config():
+    path = os.environ.get("SMS_ZAOCI_CONFIG") or str(
+        Path.home() / ".config/codex-auto-switch/smszaoci.json")
+    try:
+        d = json.loads(Path(path).read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(d, dict) or not d.get("email") or not d.get("password"):
+        return None
+    return d
+
+
+def _probe_sms_balance(timeout=8):
+    """smszaoci web-session balance in fen; cached by the overview caller."""
+    cfg = _sms_zaoci_config()
+    if not cfg:
+        return {"ok": False, "configured": False}
+    base = str(cfg.get("base_url") or "https://sms.gpt-zaoci.top").rstrip("/")
+    try:
+        price_fen = int(cfg.get("price_fen") or 109)
+    except (TypeError, ValueError):
+        price_fen = 109
+    opener = urllib.request.build_opener(
+        urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+    headers = {
+        "Content-Type": "application/json", "Origin": base,
+        "Referer": base + "/",
+        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131 Safari/537.36",
+    }
+
+    def request(method, path, body=None):
+        req = urllib.request.Request(
+            base + path, method=method, headers=headers,
+            data=json.dumps(body).encode() if body is not None else None)
+        with opener.open(req, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8") or "{}")
+
+    try:
+        sess = request("GET", "/api/session")
+        if not sess.get("signedIn"):
+            request("POST", "/api/account/login",
+                    {"email": cfg.get("email"), "password": cfg.get("password")})
+            sess = request("GET", "/api/session")
+        bal = sess.get("balance")
+        if bal is None:
+            return {"ok": False, "configured": True}
+        return {"ok": True, "configured": True, "balance_fen": int(bal),
+                "price_fen": price_fen}
+    except Exception:
+        return {"ok": False, "configured": True}
+
+
+_OVERVIEW_EXT = {"ts": 0.0, "data": None, "thread": None}
+_OVERVIEW_EXT_TTL = 60.0
+
+
+def _overview_external_probe():
+    return {"moltskin": _probe_moltskin_status(),
+            "sms": _probe_sms_balance()}
+
+
+def _overview_external_status(ttl=None):
+    """Cached dynamic overview info (Moltskin health, SMS balance).
+
+    Refreshed in a daemon thread so a slow SMS login or dead service never
+    blocks the TUI draw loop; callers render placeholders while data is None.
+    """
+    ttl = _OVERVIEW_EXT_TTL if ttl is None else ttl
+    ext = _OVERVIEW_EXT
+    data = ext.get("data")
+    now = time.time()
+    if data is None or (now - float(ext.get("ts") or 0.0)) >= ttl:
+        th = ext.get("thread")
+        if th is None or not th.is_alive():
+            def _run():
+                try:
+                    fresh = _overview_external_probe()
+                    if not isinstance(fresh, dict):
+                        fresh = {}
+                except Exception:
+                    fresh = dict(ext.get("data") or {})
+                ext["data"] = fresh
+                ext["ts"] = time.time()
+                ext["thread"] = None
+            try:
+                th = threading.Thread(target=_run, daemon=True)
+                ext["thread"] = th
+                th.start()
+            except Exception:
+                ext["thread"] = None
+    return ext.get("data") or {}
+
+
 def _degrade_method_text(cfg, zh=True):
     """Compact overview label for the configured detection method.
 
@@ -14057,15 +14212,17 @@ def run_tui():
             return s("keys_info", cfg_now)
 
         def _dashboard_lines(cfg_now, cur, conc, avail_w):
-            """Accounts-tab overview: table-style title + 状态/用量/建议/检测 rows.
+            """Accounts-tab overview: table-style title + 状态/用量/建议/检测/环境 rows.
 
-            Always returns five lines (later ones may be empty) so the
+            Always returns six lines (later ones may be empty) so the
             layout height is stable; cells that do not fit `avail_w` are
             dropped whole instead of being clipped. 状态 = pool counters;
             用量 = switch counts today/this week, today's usage multiple,
             capacity in full-window units, earliest recovery; 建议 =
             prioritized advice (no shortcut hints for disabled/shelved);
-            检测 = degrade-check script update date and configured method.
+            检测 = degrade-check script update date + configured method;
+            环境 = account-ops script date, app version/date, isolation method,
+            Moltskin health and SMS balance.
             """
             pool = [q for q in results if not is_archived(q, cfg_now)]
             total = len(pool)
@@ -14110,13 +14267,14 @@ def run_tui():
             if loading_n and total - loading_n == 0 and not pend_n:
                 return [[(_dt, theme.accent_bold)],
                         [("  ", theme.text), ("⏳ " + s("dash_loading", cfg_now), theme.warn)],
-                        [], [], []]
+                        [], [], [], []]
             conc_cur = int((conc or {}).get("current") or 0)
             max_w = max(10, int(avail_w or 80))
             # Table-style rows: fixed label column + cells joined by " │ ";
             # cells that do not fit `avail_w` are dropped whole.
             _lbls = [s("dash_row_status", cfg_now), s("dash_row_usage", cfg_now),
-                     s("dash_row_advice", cfg_now), s("dash_row_check", cfg_now)]
+                     s("dash_row_advice", cfg_now), s("dash_row_check", cfg_now),
+                     s("dash_row_env", cfg_now)]
             lbl_w = max(_disp_width(x) for x in _lbls) + 2
 
             def _row(label, cells):
@@ -14286,15 +14444,45 @@ def run_tui():
                 check_cells.append((s("dash_check_degrade_missing", cfg_now), theme.warn))
             check_cells.append((s("dash_check_method", cfg_now).format(
                 method=_degrade_method_text(cfg_now, ui_lang(cfg_now) != "en")), theme.text))
+            line4 = _row(_lbls[3], check_cells)
+
+            env_cells = []
             _ops_date = _script_update_date(_relogin_script_path())
             if _ops_date:
-                check_cells.append((s("dash_account_ops", cfg_now).format(date=_ops_date),
-                                    theme.muted))
+                env_cells.append((s("dash_account_ops", cfg_now).format(date=_ops_date),
+                                  theme.muted))
             else:
-                check_cells.append((s("dash_account_ops_missing", cfg_now), theme.warn))
-            check_cells.append((f"codex-auto-switch {_app_version_label()}", theme.muted))
-            line4 = _row(_lbls[3], check_cells)
-            return [line0, line1, line2, line3, line4]
+                env_cells.append((s("dash_account_ops_missing", cfg_now), theme.warn))
+            env_cells.append((f"codex-auto-switch {_app_version_label()}", theme.muted))
+            env_cells.append((s("dash_isolation", cfg_now).format(
+                method=_isolation_overview_method(cfg_now)), theme.muted))
+            _ext = _overview_external_status()
+            _ms = _ext.get("moltskin")
+            if isinstance(_ms, dict):
+                if _ms.get("ok"):
+                    env_cells.append((s("dash_moltskin_up", cfg_now).format(
+                        ver=_ms.get("version") or "?"), theme.ok))
+                else:
+                    env_cells.append((s("dash_moltskin_down", cfg_now), theme.warn))
+            else:
+                env_cells.append((s("dash_moltskin_loading", cfg_now), theme.muted))
+            _sms = _ext.get("sms")
+            if isinstance(_sms, dict):
+                if _sms.get("ok"):
+                    _bal = _sms.get("balance_fen")
+                    _pf = _sms.get("price_fen")
+                    _low = isinstance(_pf, int) and isinstance(_bal, int) and _bal < _pf
+                    env_cells.append((s("dash_sms_balance", cfg_now).format(
+                        amount=float(_bal or 0) / 100.0),
+                        theme.warn if _low else theme.text))
+                elif _sms.get("configured") is False:
+                    env_cells.append((s("dash_sms_unconfigured", cfg_now), theme.muted))
+                else:
+                    env_cells.append((s("dash_sms_error", cfg_now), theme.warn))
+            else:
+                env_cells.append((s("dash_sms_loading", cfg_now), theme.muted))
+            line5 = _row(_lbls[4], env_cells)
+            return [line0, line1, line2, line3, line4, line5]
 
         def draw():
             nonlocal cfg, tab_hitboxes, row_hitboxes
@@ -14349,7 +14537,7 @@ def run_tui():
             _deg_conc_keys = ({str(a.get("key") or "")
                                for a in ((_conc_draw or {}).get("active") or [])}
                               if t_key == "accounts" else set())
-            content_top = body_top + (5 if t_key == "accounts" else 0)
+            content_top = body_top + (6 if t_key == "accounts" else 0)
             view_h = max(1, body_limit - content_top)
 
             span_by_si = {}
@@ -15515,13 +15703,18 @@ def run_tui():
         selectable = []
         sel = 0
 
+        def _overview_ext_busy():
+            th = _OVERVIEW_EXT.get("thread")
+            return bool(th is not None and th.is_alive())
+
         def _any_worker_active():
             return (worker["thread"] is not None or update_worker["thread"] is not None
                     or model_catalog["thread"] is not None
                     or relogin_worker["thread"] is not None or add_worker["thread"] is not None
                     or shelve_worker["thread"] is not None
                     or delete_worker["thread"] is not None or degrade_worker["thread"] is not None
-                    or switch_worker["thread"] is not None or bool(single_jobs))
+                    or switch_worker["thread"] is not None or bool(single_jobs)
+                    or _overview_ext_busy())
 
         last_auto_quota_at = time.time()
 
