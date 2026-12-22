@@ -37,9 +37,31 @@ and can run each account in an isolated slot so they never interfere.
   quota and reset times; the two-tab TUI (account cards + advice board /
   Settings) manages the pool, policies, checks and account ops.
 
+## Dependencies and why
+
+| Dependency | Required | Why this choice |
+|---|---|---|
+| Python 3.10+ (stdlib only) | yes | Single file, zero dependencies: easy to audit, port, and fork |
+| [CC Switch](https://github.com/farion1231/cc-switch) CLI/GUI | cc-switch backend | The single source of truth for accounts/quotas; official accounts never join its failover queue, so switching/quota must go through its CLI, and it owns token rotation |
+| [Codex CLI](https://github.com/openai/codex) (ChatGPT login) | yes | The actual client: it owns the daemon and session rollouts |
+| [Moltskin](https://github.com/yushui2022/Moltskin-Browser) | onboarding/re-login | One browser profile per account enables automatic web login (password+TOTP) + browser OAuth; device-code login is unavailable for Team accounts, so it is never used |
+| [Herdr](https://herdr.dev) | optional | Enables in-pane resume; without it, headless `codex exec resume` is used |
+| `bwrap` / sing-box | slot backend (Linux) | bwrap provides namespace isolation; sing-box provides a per-slot egress gateway (quota/credentials may also use a host proxy) |
+| Bun + `lmfpd` | fingerprint layer | The official Dubias fingerprint CLI, invoked via `bunx lmfpd@latest`; missing it only affects that layer |
+
 ## Isolation (slot backend, optional)
 
-The default backend is `cc-switch` (shared `~/.codex`, no isolation). With
+The trade-off between the two backends:
+
+| | `cc-switch` (default) | `slot` (optional, Linux) |
+|---|---|---|
+| Isolation | none: shared `~/.codex`, `auth.json`, state DB | private `codex-home` + sandbox per account, mutually invisible |
+| Account/quota source | CC Switch CLI and its token store | slot-local `auth.json` + `wham/usage`; never touches the CC Switch DB |
+| Switching | `provider switch` + daemon restart | stop old slot, start new one, atomically republish host symlinks |
+| Fit | simple, fully coexists with CC Switch | many accounts without cross-talk, or per-account proxy egress needed |
+
+Switching back to `cc-switch` never touches slot data; slots are Linux-only
+(`bwrap`), so other platforms should use the default backend. With
 `"account_backend": "slot"`, each account gets its own slot under
 `~/codex-slots/slot-XX/`:
 
@@ -81,24 +103,63 @@ rollout shows usage_limit_exceeded / capacity ─┐
 post-switch degrade check ─ degraded ─► annotate + disable ──┘
 ```
 
-## Install
+## Platform support and install
 
-Requires Python 3.10+ (stdlib only), the [Codex CLI](https://github.com/openai/codex)
-(ChatGPT login), and the [CC Switch](https://github.com/farion1231/cc-switch)
-CLI/GUI. Auto re-login/onboarding also needs
-[Moltskin](https://github.com/yushui2022/Moltskin-Browser).
-Linux is the reference platform (systemd user units); see
-[`packaging/macos/`](packaging/macos/) and
-[`packaging/windows/install.ps1`](packaging/windows/install.ps1) for macOS/Windows.
+Core logic (quota queries, switching, rollout parsing, TUI) is
+cross-platform; only service management, client detection, locking and
+notifications differ, behind platform helpers:
+
+| Platform | Service management | Client detection | Verified |
+|---|---|---|---|
+| Linux | systemd user units (`install.sh`) | `/proc` scan | reference platform, tested |
+| macOS | launchd templates in [`packaging/macos/`](packaging/macos/) | `pgrep`/`ps` | code paths reviewed, not run on real hardware |
+| Windows | Task Scheduler ([`packaging/windows/install.ps1`](packaging/windows/install.ps1)) | PowerShell CIM query | code paths reviewed, not run on real hardware |
 
 ```bash
+# Linux
 git clone https://github.com/Sighthesia/codex-auto-switch.git
-cd codex-auto-switch && ./install.sh   # installs script + units, enables the on-demand timer only
-./codex-auto-switch status             # or just run it without installing
+cd codex-auto-switch && ./install.sh   # installs the main script + 3 tools + units, enables the on-demand timer only
+./codex-auto-switch status             # or just run it without installing (also on macOS/Windows)
+# macOS: bootstrap the two launchd units per packaging/macos/*.plist
+# Windows: powershell -ExecutionPolicy Bypass -File packaging\windows\install.ps1
 ```
 
 On-demand by default: a minutely timer starts the watchdog only while a
-Codex client runs, and it exits after an idle grace period.
+Codex client runs, and it exits after an idle grace period instead of
+residing permanently. For always-on instead, run
+`systemctl --user enable --now codex-auto-switch.service` (Linux) and set
+`exit_when_idle: false` in the config.
+
+## Configuration in brief
+
+Config file: `~/.config/codex-auto-switch/config.json` on Linux/macOS,
+`%APPDATA%\codex-auto-switch\config.json` on Windows (override with
+`CODEX_AUTO_SWITCH_CONFIG`). The watcher hot-reloads it every cycle, so no
+restart is needed. No file = built-in defaults; `config show` prints the
+effective values. Only the most-used groups are summarized here (full keys
+and defaults: `config show` or the TUI Settings tab):
+
+| Group | Key keys | What they control |
+|---|---|---|
+| Switching policy | `auto_switch_on_limit` (on), `auto_switch_on_capacity` (on), `auto_switch_on_degraded` (off: annotate + disable only, no switch), `selection`, `min_five_hour_remaining` / `min_weekly_remaining` floors, `pinned_account` | when to switch and to whom |
+| Resume | `auto_continue`, `continue_prompt`, `merge_sessions_on_switch`, `resume_backend` (`auto/herdr/exec/none`) | how sessions reconnect after a switch |
+| Detection | `degrade_check_on_switch`, `degrade_check_layers`, `degrade_check_max_concurrent` (default 2), `degrade_check_min_interval_sec` (900 s) | strength and throttling of post-switch degrade checks |
+| Account pool | `accounts.<account>.enabled/priority/…`, `pool enable/disable/pin` | per-account enable, priority and floor overrides |
+| Backend/isolation | `account_backend` (`cc-switch`/`slot`), `slot_proxy_mode_default`, `slot_shared_proxy_url`, `slot_share_sessions_default` | slot mode only; see the isolation section |
+| UI | `notify`, `language` (`zh`/`en`/auto), `tui_live_refresh_sec` | notifications and TUI language/refresh |
+
+Onboarding/re-login and degrade-check parameters are not hardcoded in the
+main config: each helper publishes them via `--describe` and the TUI renders
+them in Settings (see Development below).
+
+```json
+{
+  "continue_prompt": "Continue the previous work, report progress first",
+  "selection": "combined",
+  "min_five_hour_remaining": 20,
+  "accounts": { "you@example.com": { "enabled": true, "priority": 1 } }
+}
+```
 
 ## Common commands
 
@@ -116,10 +177,40 @@ codex-auto-switch-relogin --add 'email---password---2FA'
 systemctl --user status codex-auto-switch    # service status (Linux)
 ```
 
-Full keybindings, config keys and check details: `codex-auto-switch config show`
-and the TUI Settings tab. Config lives in
-`~/.config/codex-auto-switch/config.json` (hot-reloaded each cycle); state and
-logs in `~/.local/state/codex-auto-switch/`.
+Full keybindings: the TUI Settings tab. State and logs live in
+`~/.local/state/codex-auto-switch/` (slot root overridable via
+`CODEX_SLOTS_DIR`).
+
+## Development and forking
+
+- **Layout**: the main program is the single stdlib-only file
+  `codex-auto-switch` in the repo root; `tools/` holds standalone helpers —
+  `relogin-moltskin.py` (onboarding/re-login/shelving),
+  `degrade-check.py` (degrade detection), `slot-gateway.py` (sing-box
+  gateway rendering), `slot-probe.py` (isolation probes). `install.sh`
+  installs them as same-named commands; the main program can override their
+  paths via env vars such as `CODEX_AUTO_SWITCH_DEGRADE`.
+- **Parameters live in the helpers**: each helper publishes a JSON schema
+  via `--describe`, cached by the main program and rendered into the TUI
+  Settings. Add/rename a parameter in the helper script only — never keep a
+  second copy in the main program. A helper that resolves slot proxies must
+  carry the slot proxy keys in its own config whitelist, or slot mode
+  fail-closes.
+- **Invariants not to break** (read [`AGENTS.md`](AGENTS.md) before changing
+  behavior): in the default backend CC Switch is the single source of truth
+  for accounts/quotas — the watcher never writes its DB or rotates tokens
+  (only the re-login helper may, under locks + backup); quota queries are
+  serialized under a cross-process lock; sessions/state are never shared
+  between slots; daemon restarts are verified and live sockets are never
+  unlinked; no real account IDs, emails, tokens or local paths in the repo.
+- **Verify before committing**: at least
+  `python3 -m py_compile codex-auto-switch && ./codex-auto-switch status`
+  plus `CODEX_AUTO_SWITCH_CONFIG=/tmp/test.json ./codex-auto-switch --once --dry-run`;
+  after editing the main script, re-run `./install.sh` and restart the
+  service for it to take effect.
+- Everything else — dev conventions, subcommand details, the slot directory
+  contract and acceptance criteria — is in the repo-root
+  [`AGENTS.md`](AGENTS.md); slot design detail in `.specs/slot-isolation.md`.
 
 ## Notes
 

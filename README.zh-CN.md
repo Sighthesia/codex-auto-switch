@@ -28,10 +28,32 @@ Codex 多账号看门狗：限流/降智时自动切号并续跑会话，登录�
 - **额度总览与 TUI** — `status` 看全部账号 5h/7d 余量与重置时间；TUI
   两页（账号卡片+建议总览 / 设置）管理池、策略、检测与账号运维。
 
+## 依赖与选型理由
+
+| 依赖 | 必需 | 为什么选它 |
+|---|---|---|
+| Python 3.10+（纯标准库） | 是 | 单文件零依赖：易审计、易移植、fork 后改一处即可 |
+| [CC Switch](https://github.com/farion1231/cc-switch) CLI/GUI | cc-switch 后端 | 账号与额度的唯一数据源；官方账号原生不进故障转移队列，只能经其 CLI 切号/查额度，令牌轮换由它负责 |
+| [Codex CLI](https://github.com/openai/codex)（ChatGPT 登录） | 是 | 实际客户端：daemon、会话 rollout 都归它管 |
+| [Moltskin](https://github.com/yushui2022/Moltskin-Browser) | 加号/重登时 | 每账号一个浏览器配置，才能自动网页登录（密码+TOTP）+浏览器 OAuth；设备码登录对 Team 账号不可用，故不用 |
+| [Herdr](https://herdr.dev) | 否 | 有它才能在原 pane 里续跑；没有则无头 `codex exec resume` |
+| `bwrap` / sing-box | slot 后端（Linux） | bwrap 做命名空间隔离；sing-box 做每槽独立出口网关，配额/凭据也可走本机代理 |
+| Bun + `lmfpd` | 指纹检测时 | 官方 Dubias 指纹判定 CLI，经 `bunx lmfpd@latest` 调用，缺失只影响指纹层 |
+
 ## 隔离运行（slot 后端，可选）
 
-默认 backend 是 `cc-switch`（共享 `~/.codex`，无隔离）。设置
-`"account_backend": "slot"` 后，每账号独占一个槽位 `~/codex-slots/slot-XX/`：
+两种后端的取舍：
+
+| | `cc-switch`（默认） | `slot`（可选，Linux） |
+|---|---|---|
+| 隔离 | 无：共享 `~/.codex`、`auth.json`、state DB | 每账号独立 `codex-home` + 沙箱，互不可见 |
+| 账号/额度来源 | CC Switch CLI 与其令牌库 | 槽内 `auth.json` + `wham/usage`，不碰 CC Switch 库 |
+| 切换方式 | `provider switch` + 重启 daemon | 停旧槽、启新槽并原子发布宿主软链 |
+| 适用 | 简单、与 CC Switch 完全共存 | 多账号防串扰、需独立代理出口时 |
+
+切回 `cc-switch` 不动任何槽位数据；slot 仅在 Linux 下基于 `bwrap`，其他
+平台请用默认后端。设置 `"account_backend": "slot"` 后，每账号独占一个
+槽位 `~/codex-slots/slot-XX/`：
 
 - **环境隔离**：`bwrap` 沙箱内独立 `codex-home/`（auth、会话、state DB）、
   双份 machine-id（系统 + dbus）、独立 hostname 与 `TZ`/`LANG`；
@@ -66,21 +88,59 @@ rollout 出现 usage_limit_exceeded / capacity ─┐
 切号后自动降智检测 ─ 判降智 ─► 标注停用该号 ────┘
 ```
 
-## 安装
+## 系统适配与安装
 
-要求：Python 3.10+（纯标准库）、[Codex CLI](https://github.com/openai/codex)
-（ChatGPT 登录）、[CC Switch](https://github.com/farion1231/cc-switch) CLI/GUI。
-自动重登/加号另需 [Moltskin](https://github.com/yushui2022/Moltskin-Browser)。
-Linux 为参考平台（systemd user 单元）；macOS / Windows 见
-[`packaging/macos/`](packaging/macos/) 与 [`packaging/windows/install.ps1`](packaging/windows/install.ps1)。
+核心逻辑（查额度、切号、读 rollout、TUI）跨平台；仅服务管理、客户端
+探测、加锁与通知按平台分开（均封装在平台辅助函数里）：
+
+| 平台 | 服务管理 | 客户端探测 | 验证状态 |
+|---|---|---|---|
+| Linux | systemd user 单元（`install.sh`） | `/proc` 扫描 | 参考平台，实测 |
+| macOS | launchd 模板 [`packaging/macos/`](packaging/macos/) | `pgrep`/`ps` | 代码路径已审，未在实机跑通 |
+| Windows | 任务计划程序 [`packaging/windows/install.ps1`](packaging/windows/install.ps1) | PowerShell CIM 查询 | 代码路径已审，未在实机跑通 |
 
 ```bash
+# Linux
 git clone https://github.com/Sighthesia/codex-auto-switch.git
-cd codex-auto-switch && ./install.sh   # 装脚本+单元，只启用按需启动的 timer
-./codex-auto-switch status             # 或不安装直接跑
+cd codex-auto-switch && ./install.sh   # 装主脚本+3 个工具+单元，只启用按需 timer
+./codex-auto-switch status             # 或不安装直接跑（macOS/Windows 亦然）
+# macOS：按 packaging/macos/*.plist 里的说明 bootstrap 两个 launchd 单元
+# Windows：powershell -ExecutionPolicy Bypass -File packaging\windows\install.ps1
 ```
 
-默认按需启动：timer 每分钟检查，有 Codex 客户端才拉起看门狗，没客户端宽限后自动退出。
+默认按需启动：timer 每分钟检查，有 Codex 客户端才拉起看门狗，没客户端
+宽限后自动退出、不常驻。想要常驻：Linux 执行
+`systemctl --user enable --now codex-auto-switch.service` 并把配置里
+`exit_when_idle` 设为 `false`。
+
+## 配置简述
+
+配置文件：Linux/macOS `~/.config/codex-auto-switch/config.json`，
+Windows `%APPDATA%\codex-auto-switch\config.json`（可用
+`CODEX_AUTO_SWITCH_CONFIG` 覆盖）；看门狗每周期热重载，无需重启。
+不写文件即用默认值，`codex-auto-switch config show` 列出当前生效值，
+下面只列最常用的几组（完整键名与默认见 `config show` 或 TUI 设置页）：
+
+| 组 | 关键键 | 说明 |
+|---|---|---|
+| 切号策略 | `auto_switch_on_limit`（默认开）、`auto_switch_on_capacity`（默认开）、`auto_switch_on_degraded`（默认关：只标注停用不切号）、`selection`（候选排序）、`min_five_hour_remaining`/`min_weekly_remaining`（额度地板）、`pinned_account`（优先账号） | 决定何时切、切到谁 |
+| 续跑 | `auto_continue`、`continue_prompt`、`merge_sessions_on_switch`、`resume_backend`（`auto/herdr/exec/none`） | 切后怎么接上原会话 |
+| 检测 | `degrade_check_on_switch`、`degrade_check_layers`、`degrade_check_max_concurrent`（默认 2）、`degrade_check_min_interval_sec`（默认 900s） | 切号后自动降智检测的强度与节流 |
+| 账号池 | `accounts.<账号>.enabled/priority/…`、`pool enable/disable/pin` | 每账号开关、优先级与地板覆盖 |
+| 后端/隔离 | `account_backend`（`cc-switch`/`slot`）、`slot_proxy_mode_default`、`slot_shared_proxy_url`、`slot_share_sessions_default` | slot 模式才生效，细节见隔离节 |
+| 界面 | `notify`、`language`（`zh`/`en`/自动）、`tui_live_refresh_sec` | 通知与 TUI 语言/刷新 |
+
+加号/重登与降智检测的参数不在主配置里写死，而是工具自己用 `--describe`
+发布、TUI 渲染进设置页（见开发节）。
+
+```json
+{
+  "continue_prompt": "继续刚才的工作，先汇报进度",
+  "selection": "combined",
+  "min_five_hour_remaining": 20,
+  "accounts": { "you@example.com": { "enabled": true, "priority": 1 } }
+}
+```
 
 ## 常用命令
 
@@ -98,9 +158,30 @@ codex-auto-switch-relogin --add 'email---password---2FA'
 systemctl --user status codex-auto-switch    # 服务状态（Linux）
 ```
 
-完整键位、配置项与检测细节见 `codex-auto-switch config show` 与 TUI 设置页；
-配置文件在 `~/.config/codex-auto-switch/config.json`，改动下一周期热生效；
-状态与日志在 `~/.local/state/codex-auto-switch/`。
+完整键位见 TUI 设置页；状态与日志在 `~/.local/state/codex-auto-switch/`
+（可用 `CODEX_SLOTS_DIR` 改槽位根目录）。
+
+## 开发与 Fork 自定义须知
+
+- **布局**：主程序是根目录单文件 `codex-auto-switch`（纯标准库）；
+  `tools/` 下是独立小工具——`relogin-moltskin.py`（加号/重登/静置）、
+  `degrade-check.py`（降智检测）、`slot-gateway.py`（sing-box 网关渲染）、
+  `slot-probe.py`（隔离探针），`install.sh` 把它们装成同名命令，
+  主程序用 `CODEX_AUTO_SWITCH_DEGRADE` 等环境变量可覆盖其路径。
+- **参数只改工具本身**：每个工具用 `--describe` 输出 JSON 参数 schema，
+  主程序缓存后渲染进 TUI 设置页。新增/改名参数只改工具脚本，
+  不要在主程序里再维护一份副本；工具若要解析 slot 代理，必须自己把
+  slot 代理键纳入自己的配置白名单，否则 slot 模式会 fail-closed。
+- **不可违反的不变量**（改行为前先读 `AGENTS.md`）：默认后端下 CC Switch
+  是账号/额度唯一数据源，主程序不写其库、不管令牌轮换（仅重登工具在锁+备份下
+  例外）；额度查询串行加锁；槽位之间永不共享 sessions/state DB；
+  切 daemon 必须验活且不删活 socket；仓库里不放任何真实账号、邮箱、令牌或本机路径。
+- **验证**：提交前至少跑
+  `python3 -m py_compile codex-auto-switch && ./codex-auto-switch status`
+  与 `CODEX_AUTO_SWITCH_CONFIG=/tmp/test.json ./codex-auto-switch --once --dry-run`；
+  改完主脚本重跑 `./install.sh` 并重启服务后才算生效。
+- 其余开发约定、子命令细节、槽位目录契约与验收标准见仓库根目录
+  [`AGENTS.md`](AGENTS.md)；槽位设计细节在 `.specs/slot-isolation.md`。
 
 ## 注意
 
