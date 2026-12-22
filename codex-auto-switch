@@ -13692,7 +13692,20 @@ def run_tui():
                 return s("banner_waiting_simple", cfg_now).format(n=n), theme.warn_bold
             rw = st_d.get("resume_watch") or {}
             er_run = st_d.get("exec_running") or {}
-            active_n = (len(rw) if isinstance(rw, dict) else 0) + (len(er_run) if isinstance(er_run, dict) else 0)
+            # Only resumes not yet confirmed running count as "resuming":
+            # once a pane has shown activity/busy the turn is just a normal
+            # in-progress conversation (the watch entry stays for error /
+            # limit-rehit notifications, but the banner must not claim it
+            # is still auto-resuming).
+            pending_n = 0
+            if isinstance(rw, dict):
+                for _w in rw.values():
+                    if not isinstance(_w, dict):
+                        continue
+                    if _w.get("seen_busy") or _w.get("seen_activity"):
+                        continue
+                    pending_n += 1
+            active_n = pending_n + (len(er_run) if isinstance(er_run, dict) else 0)
             if active_n > 0:
                 return s("banner_resuming", cfg_now).format(n=active_n), theme.accent
             return None

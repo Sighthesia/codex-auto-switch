@@ -407,8 +407,11 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   Without the idle fallback a watch whose completion event is unreadable
   (e.g. the transcript moved to a new rollout file after slot
   migrate/flatten) lingered up to 4 h and kept the TUI banner
-  (`banner_resuming`, counting `resume_watch` + `exec_running`) stuck on
-  "N 个会话正在自动续跑" after the turns were already done.
+  (`banner_resuming`) stuck on "N 个会话正在自动续跑" after the turns were
+  already done. The banner counts only unconfirmed watches (no `seen_busy`/
+  `seen_activity`) plus `exec_running`: once a pane is seen active the
+  resumed turn is an ordinary in-progress conversation and must not be
+  reported as still auto-resuming.
 - TUI live quota: every `tui_live_refresh_sec` (default 15 s, `0` disables)
   the background silently refreshes ONLY the active account and merges it
   via `merge_live_quota_row` (no spinner/message; auto-mode failure keeps
