@@ -48,9 +48,9 @@ def jwts(email):
 
 # ---- 1. slot init / contract / verify isolation (AC-01) ----
 write_cfg({"account_backend": "cc-switch"})
-m1 = cas.slot_init("slot-01", email="a@example.test", account_id="acct-a")
+m1 = cas.slot_init("slot-01", email="a@example.test", account_id="acct-a", proxy_mode="direct")
 m2 = cas.slot_init("slot-02", email="b@example.test", account_id="acct-b",
-                   tz="Asia/Tokyo", lang="ja_JP.UTF-8")
+                   tz="Asia/Tokyo", lang="ja_JP.UTF-8", proxy_mode="direct")
 assert m1["schema_version"] == 1 and m1["proxy_mode"] == "direct" and m1["enabled"] is True
 assert (cas._slot_dir("slot-01").stat().st_mode & 0o777) == 0o700
 for p in (cas._slot_meta_path("slot-01"), cas._slot_dir("slot-01") / "machine-id",

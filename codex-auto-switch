@@ -124,6 +124,7 @@ DEFAULT_CONFIG = {
     # bwrap with its own CODEX_HOME/machine-id/installation_id.
     "account_backend": "cc-switch",
     "slot_shared_proxy_url": None,  # used by proxy_mode=shared slots (fail-closed if missing)
+    "slot_proxy_mode_default": "shared",  # proxy_mode for newly created slots
     "slot_gateway_health_timeout_sec": 2,  # TCP connect timeout for slot_gateway health
     "slot_switch_grace_sec": 30,  # wait for old slot daemon to exit before starting new
     # True (default): copy the affected closed session into the new slot.
@@ -182,7 +183,7 @@ INT_RANGES = {
     "slot_migrate_closed_window_days": (0, 3650),
 }
 STR_KEYS = ("continue_prompt", "pinned_account", "relogin_email_profile",
-            "slot_shared_proxy_url")
+            "slot_shared_proxy_url", "slot_proxy_mode_default")
 
 VERSION = "0.2.0"
 DRY_RUN = False
@@ -1497,9 +1498,11 @@ def _slot_sync_config(slot_id):
     return _slot_atomic_write(dst, text, 0o600)
 
 def slot_init(slot_id, email="", account_id="", label="", hostname="", tz="UTC",
-              lang="en_US.UTF-8", proxy_mode="direct", gateway_port=None,
+              lang="en_US.UTF-8", proxy_mode=None, gateway_port=None,
               enabled=True, auth_file=None, share_sessions=None):
     """Create one isolated slot directory + metadata + identity files."""
+    if not proxy_mode:
+        proxy_mode = str((CFG or {}).get("slot_proxy_mode_default") or "direct")
     if not SLOT_ID_RE.match(str(slot_id)):
         raise ValueError("slot id must match ^slot-[0-9]{2,}$")
     if proxy_mode not in SLOT_PROXY_MODES:
@@ -4025,7 +4028,7 @@ def cmd_slot(args):
                 sid, email=_opt("--email", "") or "", account_id=_opt("--account-id", "") or "",
                 label=_opt("--label", "") or "", hostname=_opt("--hostname", "") or "",
                 tz=_opt("--tz", "UTC") or "UTC", lang=_opt("--lang", "en_US.UTF-8") or "en_US.UTF-8",
-                proxy_mode=_opt("--proxy-mode", "direct") or "direct",
+                proxy_mode=_opt("--proxy-mode"),
                 gateway_port=_opt("--gateway-port"),
                 enabled=not _flag("--disabled"), auth_file=auth_file,
                 share_sessions=(False if _flag("--no-share-sessions")

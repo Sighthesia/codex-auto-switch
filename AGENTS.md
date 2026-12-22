@@ -251,7 +251,10 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   destination (`_slot_flatten_fork_rollout`; failure keeps the copied
   lineage and only warns) and its `thread_history` projection is reset, so
   the first resume rebuilds the full history instead of stopping at the
-  fork point.
+  fork point. New slots likewise default `proxy_mode` from
+  `slot_proxy_mode_default` (`shared`): direct egress times out on Codex
+  workspace-routing discovery (`account/read` -32603) in this network, so
+  new slots must not silently fall back to `direct`.
 - Keep `account_backend: "cc-switch"` as the default rollout-compatible
   backend; reverting must not modify slot data.
 
