@@ -803,7 +803,7 @@ _STR = {
         "dash_row_status": "状态",
         "dash_row_usage": "用量",
         "dash_row_advice": "建议",
-        "dash_row_check": "检测",
+        "dash_row_check": "操作",
         "dash_row_env": "环境",
         "dash_check_degrade": "降智检测 {date}",
         "dash_check_degrade_missing": "降智检测 未安装",
@@ -811,13 +811,18 @@ _STR = {
         "dash_account_ops": "账号管理 {date}",
         "dash_account_ops_missing": "账号管理 未安装",
         "dash_isolation": "隔离 {method}",
-        "dash_moltskin_up": "Moltskin {ver}",
-        "dash_moltskin_ok": "Moltskin ✓",
-        "dash_moltskin_missing": "Moltskin ✗",
+        "dash_isolation_share": "隔离 {method}·{share}",
+        "dash_share_on": "对话共享",
+        "dash_share_off": "对话隔离",
+        "dash_share_mixed": "对话共享 {a}/{b}",
+        "dash_moltskin_up": "浏览器(Moltskin) {ver}",
+        "dash_moltskin_ok": "浏览器(Moltskin) ✓",
+        "dash_moltskin_missing": "浏览器(Moltskin) ✗",
         "dash_deps_loading": "依赖 …",
         "dash_dep_ok": "{name} ✓",
         "dash_dep_missing": "{name} ✗",
         "dash_dep_herdr": "续跑(herdr)",
+        "dash_dep_bwrap": "隔离(bwrap)",
         "dash_sms_balance": "接码 ¥{amount:.2f}",
         "dash_sms_loading": "接码 …",
         "dash_sms_unconfigured": "接码 未配置",
@@ -1049,7 +1054,7 @@ _STR = {
         "dash_row_status": "status",
         "dash_row_usage": "usage",
         "dash_row_advice": "advice",
-        "dash_row_check": "check",
+        "dash_row_check": "ops",
         "dash_row_env": "env",
         "dash_check_degrade": "degrade {date}",
         "dash_check_degrade_missing": "degrade n/a",
@@ -1057,13 +1062,18 @@ _STR = {
         "dash_account_ops": "account mgmt {date}",
         "dash_account_ops_missing": "account mgmt n/a",
         "dash_isolation": "isolation {method}",
-        "dash_moltskin_up": "Moltskin {ver}",
-        "dash_moltskin_ok": "Moltskin ✓",
-        "dash_moltskin_missing": "Moltskin ✗",
+        "dash_isolation_share": "isolation {method}·{share}",
+        "dash_share_on": "sessions shared",
+        "dash_share_off": "sessions isolated",
+        "dash_share_mixed": "sessions shared {a}/{b}",
+        "dash_moltskin_up": "browser(Moltskin) {ver}",
+        "dash_moltskin_ok": "browser(Moltskin) ✓",
+        "dash_moltskin_missing": "browser(Moltskin) ✗",
         "dash_deps_loading": "deps …",
         "dash_dep_ok": "{name} ✓",
         "dash_dep_missing": "{name} ✗",
         "dash_dep_herdr": "resume(herdr)",
+        "dash_dep_bwrap": "sandbox(bwrap)",
         "dash_sms_balance": "SMS ¥{amount:.2f}",
         "dash_sms_loading": "SMS …",
         "dash_sms_unconfigured": "SMS n/a",
@@ -9863,6 +9873,31 @@ def _isolation_overview_method(cfg=None):
     return "无（CC Switch）" if ui_lang(cfg) != "en" else "none (CC Switch)"
 
 
+def _overview_share_status(cfg=None):
+    """Conversation-sharing summary for the overview 操作 row.
+
+    Slot backend: effective `_slot_share_sessions` over enabled slots
+    (shared / isolated / mixed n/total). cc-switch backend shares ~/.codex,
+    so conversations are always shared there."""
+    cfg = cfg if cfg is not None else CFG
+    if not _is_slot_backend(cfg):
+        return s("dash_share_on", cfg)
+    try:
+        ids = [sid for sid in _slot_ids()
+               if (_load_slot_meta(sid) or {}).get("enabled", True)]
+    except Exception:
+        ids = []
+    if not ids:
+        return s("dash_share_on" if cfg.get("slot_share_sessions_default", True)
+                 else "dash_share_off", cfg)
+    on = sum(1 for sid in ids if _slot_share_sessions(sid, cfg))
+    if on == len(ids):
+        return s("dash_share_on", cfg)
+    if on == 0:
+        return s("dash_share_off", cfg)
+    return s("dash_share_mixed", cfg).format(a=on, b=len(ids))
+
+
 def _moltskin_data_dir():
     raw = os.environ.get("MOLTSKIN_DATA_DIR")
     return Path(raw).expanduser() if raw else Path.home() / ".local/share/Moltskin"
@@ -14331,22 +14366,21 @@ def run_tui():
             return s("keys_info", cfg_now)
 
         def _dashboard_lines(cfg_now, cur, conc, avail_w):
-            """Accounts-tab overview: table-style title + 状态/用量/建议/检测/环境 rows.
+            """Accounts-tab overview: table-style title + 状态/用量/建议/操作/环境 rows.
 
             Always returns six lines (later ones may be empty) so the
             layout height is stable; cells that do not fit `avail_w` are
-            dropped whole instead of being clipped. 状态 = pool counters;
-            用量 = switch counts today/this week, today's usage multiple,
-            capacity in full-window units, earliest recovery; 建议 =
+            dropped whole instead of being clipped. 状态 = pool counters
+            (always-visible 废号数 incl. archived, 加号数 week/total);
+            用量 = switches today/week, today's usage multiple, capacity in
+            full-window units, usage/recovery ratio, earliest recovery; 建议 =
             prioritized advice (no shortcut hints for disabled/shelved);
-            检测 = degrade-check script update date + configured method;
-            环境 = app version/date first (never truncated away) + dependency
-            readiness (cc-switch/codex/续跑(herdr)/bwrap ✓ or ✗, Moltskin
-            version or ✓/✗ — installed check, not online/offline) + isolation
-            method + SMS balance + account-ops script date. 状态 always shows
-            `废号数` (expired + auto-disabled + archived) and `本周加号数`
-            (accounts added since local Monday 00:00: slot.json created_at
-            for slots, token login_at proxy for cc-switch).
+            操作 = degrade-check script date/method + account-ops script date
+            + isolation method & conversation sharing (对话共享/对话隔离) +
+            SMS balance; 环境 = app version/date first + dependency versions
+            (cc-switch, codex, 续跑(herdr), 隔离(bwrap) slot backend only,
+            浏览器(Moltskin) — missing required shows ✗, missing optional is
+            hidden).
             """
             pool = [q for q in results if not is_archived(q, cfg_now)]
             total = len(pool)
@@ -14607,12 +14641,37 @@ def run_tui():
                 check_cells.append((s("dash_check_degrade_missing", cfg_now), theme.warn))
             check_cells.append((s("dash_check_method", cfg_now).format(
                 method=_degrade_method_text(cfg_now, ui_lang(cfg_now) != "en")), theme.text))
+            # 操作 row: ops scripts, isolation + conversation sharing, SMS balance.
+            _ops_date = _script_update_date(_relogin_script_path())
+            if _ops_date:
+                check_cells.append((s("dash_account_ops", cfg_now).format(date=_ops_date),
+                                    theme.muted))
+            else:
+                check_cells.append((s("dash_account_ops_missing", cfg_now), theme.warn))
+            check_cells.append((s("dash_isolation_share", cfg_now).format(
+                method=_isolation_overview_method(cfg_now),
+                share=_overview_share_status(cfg_now)), theme.muted))
+            _ext = _overview_external_status()
+            _sms = _ext.get("sms")
+            if isinstance(_sms, dict):
+                if _sms.get("ok"):
+                    _bal = _sms.get("balance_fen")
+                    _pf = _sms.get("price_fen")
+                    _low = isinstance(_pf, int) and isinstance(_bal, int) and _bal < _pf
+                    check_cells.append((s("dash_sms_balance", cfg_now).format(
+                        amount=float(_bal or 0) / 100.0),
+                        theme.warn if _low else theme.text))
+                elif _sms.get("configured") is False:
+                    check_cells.append((s("dash_sms_unconfigured", cfg_now), theme.muted))
+                else:
+                    check_cells.append((s("dash_sms_error", cfg_now), theme.warn))
+            else:
+                check_cells.append((s("dash_sms_loading", cfg_now), theme.muted))
             line4 = _row(_lbls[3], check_cells)
 
             env_cells = []
             # App version first so width truncation never hides it.
             env_cells.append((f"codex-auto-switch {_app_version_label()}", theme.muted))
-            _ext = _overview_external_status()
             _deps = _ext.get("deps")
             _ms = _ext.get("moltskin")
             if isinstance(_deps, dict):
@@ -14623,7 +14682,12 @@ def run_tui():
                 for _dk in ("cc-switch", "codex", "herdr", "bwrap"):
                     if _dk == "bwrap" and not _slot_backend_now:
                         continue
-                    _nm = s("dash_dep_herdr", cfg_now) if _dk == "herdr" else _dk
+                    if _dk == "herdr":
+                        _nm = s("dash_dep_herdr", cfg_now)
+                    elif _dk == "bwrap":
+                        _nm = s("dash_dep_bwrap", cfg_now)
+                    else:
+                        _nm = _dk
                     _dv = _deps.get(_dk)
                     _required = _dk in ("cc-switch", "codex", "bwrap")
                     if _dv:
@@ -14639,29 +14703,6 @@ def run_tui():
                         env_cells.append((s("dash_moltskin_ok", cfg_now), theme.ok))
             else:
                 env_cells.append((s("dash_deps_loading", cfg_now), theme.muted))
-            env_cells.append((s("dash_isolation", cfg_now).format(
-                method=_isolation_overview_method(cfg_now)), theme.muted))
-            _sms = _ext.get("sms")
-            if isinstance(_sms, dict):
-                if _sms.get("ok"):
-                    _bal = _sms.get("balance_fen")
-                    _pf = _sms.get("price_fen")
-                    _low = isinstance(_pf, int) and isinstance(_bal, int) and _bal < _pf
-                    env_cells.append((s("dash_sms_balance", cfg_now).format(
-                        amount=float(_bal or 0) / 100.0),
-                        theme.warn if _low else theme.text))
-                elif _sms.get("configured") is False:
-                    env_cells.append((s("dash_sms_unconfigured", cfg_now), theme.muted))
-                else:
-                    env_cells.append((s("dash_sms_error", cfg_now), theme.warn))
-            else:
-                env_cells.append((s("dash_sms_loading", cfg_now), theme.muted))
-            _ops_date = _script_update_date(_relogin_script_path())
-            if _ops_date:
-                env_cells.append((s("dash_account_ops", cfg_now).format(date=_ops_date),
-                                  theme.muted))
-            else:
-                env_cells.append((s("dash_account_ops_missing", cfg_now), theme.warn))
             line5 = _row(_lbls[4], env_cells)
             return [line0, line1, line2, line3, line4, line5]
 

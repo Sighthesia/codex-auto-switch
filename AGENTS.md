@@ -383,27 +383,32 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
 - TUI layout: two tabs, Accounts and Settings (`Tab`/`Shift+Tab`/`1`-`2`).
   The Accounts tab pins a six-line table-style overview board above the
   account list (`总览`: title line, then fixed-label rows `状态` / `用量` /
-  `建议` / `检测` / `环境` with cells joined by ` │ `; cells that do not fit the width are
-  dropped whole). `检测`: degrade-check script update date + configured
+  `建议` / `操作` / `环境` with cells joined by ` │ `; cells that do not fit the width are
+  dropped whole). `操作`: degrade-check script update date + configured
   detection method label (e.g. `降智检测 12-22 │ 方式 音频→指纹+连接→能力`;
-  latency without fingerprint shows `连接(探针)`). `环境`: starts with
+  latency without fingerprint shows `连接(探针)`) + account-ops (relogin)
+  script update date + isolation method with conversation sharing
+  (`隔离 bwrap/<proxy label>·对话共享/对话隔离`, via
+  `_overview_share_status` over enabled slots' effective `share_sessions`;
+  mixed shows `对话共享 n/total`; cc-switch backend is 对话共享 since it
+  shares ~/.codex) + SMS balance (`接码 ¥x.00` via smszaoci `/api/session`
+  login, warns when below price_fen). `环境`: starts with
   `codex-auto-switch vX.Y.Z·MM-DD` (first cell so width truncation never
-  hides the version), then a dependency-readiness checklist instead of
-  online/offline status: installed tools show their version, never a ✓
-  (`cc-switch 5.13.0`, `codex 0.179.0`, `续跑(herdr) 0.9.5`, `bwrap 0.13.1`,
-  `Moltskin 1.0.8`); a missing REQUIRED dep shows `{name} ✗` (cc-switch,
-  codex, bwrap when slot backend); a missing OPTIONAL dep is hidden
-  (herdr, Moltskin). `_overview_dep_flags` runs `<cmd> --version` (2 s
-  timeout, daemon probe thread) and extracts the version token; Moltskin
-  uses the manager `/api/v1/health` version (localhost manager-port, never
-  starts the service) or `Moltskin ✓` when installed without a version
-  (binary on PATH or non-empty data dir). Then isolation method (`隔离
-  bwrap/<proxy label>` or `隔离 无（CC Switch）`), SMS balance (`接码 ¥x.00`
-  via smszaoci `/api/session` login, warns when below price_fen), account-ops
-  script update date. Terminology: Moltskin keeps its product name,
-  `resume_backend=herdr` as "续跑" (enum labels),
-  and slot proxy mode `shared` as "共享出口" (shared egress, NOT shared
-  conversation — sessions are controlled by `share_sessions`). The Accounts
+  hides the version), then dependency versions instead of online/offline
+  status: installed tools show their version, never a ✓ (`cc-switch 5.13.0`,
+  `codex 0.179.0`, `续跑(herdr) 0.9.5`, `隔离(bwrap) 0.13.1`,
+  `浏览器(Moltskin) 1.0.8` — functional label + product name in parens,
+  like 续跑(herdr)); a missing REQUIRED dep shows `{name} ✗` (cc-switch,
+  codex, 隔离(bwrap) when slot backend); a missing OPTIONAL dep is hidden
+  (续跑(herdr), 浏览器(Moltskin)). `_overview_dep_flags` runs
+  `<cmd> --version` (2 s timeout, daemon probe thread) and extracts the
+  version token; Moltskin uses the manager `/api/v1/health` version
+  (localhost manager-port, never starts the service) or
+  `浏览器(Moltskin) ✓` when installed without a version (binary on PATH or
+  non-empty data dir). Slot proxy mode `shared` is "共享出口" (shared
+  egress, NOT shared conversation — sessions are controlled by
+  `share_sessions`); Moltskin display name is `浏览器(Moltskin)`, herdr is
+  `续跑(herdr)`, bwrap is `隔离(bwrap)`. The Accounts
   section header row (`账号 ───`) is pinned at `content_top`; rows scroll
   below it (`list_top = content_top + 1`) so the divider stays visible when
   scrolling. Dynamic Moltskin/SMS data is refreshed in a daemon
