@@ -546,7 +546,8 @@ _orig = {k: getattr(cas, k) for k in ("slot_activate", "slot_daemon_running",
                                        "_resume_herdr_panes", "exec_resume_session",
                                        "notify_switch", "_schedule_degrade_check",
                                        "_invalidate_quota_snapshot", "_bump_account_event",
-                                       "slot_migrate_session", "codex_panes")}
+                                       "slot_migrate_session", "codex_panes",
+                                       "_herdr_tui_panes", "_interactive_tui_sids")}
 act_calls = []
 handoff_calls = []
 exec_calls = []
@@ -565,6 +566,8 @@ try:
     cas.slot_migrate_session = lambda *a, **k: (_ for _ in ()).throw(AssertionError("raw migration called in safe mode"))
     cas.codex_panes = lambda: [{"pane": "pane-open", "session": "sess-open"},
                                {"pane": "pane-idle", "session": None}]
+    cas._herdr_tui_panes = lambda: {}
+    cas._interactive_tui_sids = lambda: []
     base_cfg = {"account_backend": "slot", "continue_prompt": "continue",
                 "auto_continue": True, "resume_backend": "auto",
                 "max_switches_per_hour": 0, "restart_daemon": True}

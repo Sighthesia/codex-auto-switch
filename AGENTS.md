@@ -257,7 +257,22 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   destination (`_slot_flatten_fork_rollout`; failure keeps the copied
   lineage and only warns) and its `thread_history` projection is reset, so
   the first resume rebuilds the full history instead of stopping at the
-  fork point. New slots likewise default `proxy_mode` from
+  fork point. Rowless rollouts (a brand-new TUI thread whose rollout was
+  flushed on daemon stop but whose `threads` row was never materialized)
+  are part of the same closed-session union by rollout-file mtime and are
+  migrated by copying the rollout file only (`_slot_copy_orphan_rollout`);
+  Codex materializes the row on first `thread/read` or `thread/resume`.
+  Interactive TUI sessions are resolved from each Herdr pane's foreground
+  process (`_herdr_tui_panes`, `_codex_tui_sid_from_argv`), never from
+  Herdr's possibly stale/missing `agent_session` binding: db-scan hits map
+  to the hosting pane so the TUI is prompted instead of routed to headless
+  exec; `exec_resume_session` never terminates a live interactive TUI holder
+  (it skips and lets the TUI reconnect to the new slot daemon); busy TUIs
+  with an in-flight turn (`_rollout_turn_active`, `_busy_tui_pane_sessions`)
+  join the post-switch continue set with `allow_interrupted_sids`; and
+  `_resume_herdr_panes` falls back to `herdr pane run` / `pane send-keys`
+  when a pane has no Herdr agent registration.
+  New slots likewise default `proxy_mode` from
   `slot_proxy_mode_default` (`shared`): direct egress times out on Codex
   workspace-routing discovery (`account/read` -32603) in this network, so
   new slots must not silently fall back to `direct`.

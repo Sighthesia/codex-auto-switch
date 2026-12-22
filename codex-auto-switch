@@ -1308,6 +1308,8 @@ def save_state(st):
 # See .specs/slot-isolation.md for the full contract.
 
 SLOT_ID_RE = re.compile(r"^slot-[0-9]{2,}$")
+UUID_TOKEN_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 SLOT_PROXY_MODES = ("direct", "shared", "slot_gateway")
 SLOT_GATEWAY_PORT_RANGE = (28101, 28199)
 SLOT_OAUTH_TOKEN_URL = "https://auth.openai.com/oauth/token"
@@ -3472,9 +3474,27 @@ def slot_migrate_session(src_slot, dst_slot, session_id, cfg=None):
         return True, delta, ""
 
     ok, _delta, err = _migrate_row(session_id)
+    result["orphan"] = False
+    result["orphan_ids"] = []
     if not ok:
-        result["error"] = err
-        return result
+        if err == "session not found in source slot":
+            # Brand-new TUI thread: rollout flushed on daemon stop but no
+            # state_5 row was ever materialized. Copy the rollout file so
+            # thread/read and thread/resume work in the destination (Codex
+            # creates the threads row on first resume).
+            _ok_o, _dst_o, _err_o = _slot_copy_orphan_rollout(
+                src_home, dst_home, session_id)
+            if _ok_o:
+                result["orphan"] = True
+                result["orphan_ids"].append(str(session_id))
+                result["migrated_ids"].append(str(session_id))
+                result["rollout_dst"] = str(_dst_o)
+                ok = True
+            elif _err_o != "rollout file missing":
+                err = f"{err}; {_err_o}"
+        if not ok:
+            result["error"] = err
+            return result
     # Flatten any migrated fork chain into one rollout in the destination
     # and reset its history projection, so the first resume there rebuilds
     # the full history instead of stopping at the fork point. Failures keep
@@ -3483,7 +3503,12 @@ def slot_migrate_session(src_slot, dst_slot, session_id, cfg=None):
     result["flatten_failed"] = []
     result["projection_reset"] = []
     result["deduped_rollouts"] = []
+    _orphan_ids = set(result.get("orphan_ids") or [])
     for _mid in list(result.get("migrated_ids") or []):
+        if _mid in _orphan_ids:
+            # Rowless new thread: flatten/dedupe/meta-repair need a threads
+            # row; skip them (the copied rollout is already usable as-is).
+            continue
         _okf, _flat, _errf = _slot_flatten_fork_rollout(dst_home, _mid)
         if _flat:
             result["flattened"][_mid] = _flat
@@ -3585,22 +3610,53 @@ def slot_import_host_sessions(dst_slot, cfg=None, dry_run=False,
             progress(done, len(rows))
     return summary
 
+def _slot_rollout_files_for(session_id, home):
+    """Rollout files for `session_id` under a Codex home (sessions/ and
+    archived_sessions/), newest mtime first. Used when the thread has no
+    state_5 row yet (a brand-new TUI thread whose rollout was flushed but
+    whose threads row was never materialized)."""
+    home = Path(home)
+    sid = str(session_id or "")
+    found = []
+    if not sid:
+        return found
+    for sub in ("sessions", "archived_sessions"):
+        root = home / sub
+        if not root.exists():
+            continue
+        for p in root.glob(f"**/rollout-*{sid}*.jsonl"):
+            tid, _rid = _rollout_file_ids(p)
+            if tid != sid:
+                continue
+            try:
+                mt = p.stat().st_mtime
+            except OSError:
+                continue
+            found.append((mt, sub, p))
+    found.sort(key=lambda x: (x[0], str(x[2])), reverse=True)
+    return found
+
 def _slot_rollout_mtime_in(src_slot, session_id):
     """Rollout mtime for `session_id` in a slot (or "host"), else None."""
     try:
         home = (Path.home() / ".codex") if src_slot == "host" else _slot_home(src_slot)
         db = home / "state_5.sqlite"
-        if not db.exists():
-            return None
-        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
-        try:
-            row = con.execute("SELECT rollout_path FROM threads WHERE id=?",
-                              (session_id,)).fetchone()
-        finally:
-            con.close()
-        if not row or not row[0]:
-            return None
-        return Path(row[0]).stat().st_mtime
+        if db.exists():
+            try:
+                con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+                try:
+                    row = con.execute("SELECT rollout_path FROM threads WHERE id=?",
+                                      (session_id,)).fetchone()
+                finally:
+                    con.close()
+                if row and row[0]:
+                    return Path(row[0]).stat().st_mtime
+            except Exception:
+                pass
+        # Thread row missing (unmaterialized new thread): resolve by rollout
+        # filename so the session is still found/migrated.
+        files = _slot_rollout_files_for(session_id, home)
+        return files[0][0] if files else None
     except Exception:
         return None
 
@@ -3646,6 +3702,82 @@ def _slot_thread_rows(home):
         con.close()
     return {str(r[0]): r for r in rows}
 
+def _slot_orphan_rollouts(home, rows=None):
+    """{thread_id: (path, mtime_ms)} for rollout files in a home's live
+    sessions/ that have no state_5 threads row (new TUI thread flushed on
+    daemon shutdown but never materialized). Archived files and ids that do
+    have a threads row are skipped; the newest file per thread wins."""
+    home = Path(home)
+    if rows is None:
+        try:
+            rows = _slot_thread_rows(home)
+        except Exception:
+            rows = {}
+    root = home / "sessions"
+    if not root.exists():
+        return {}
+    best = {}
+    for p in root.glob("**/rollout-*.jsonl"):
+        tid, rid = _rollout_file_ids(p)
+        if not tid or tid in rows:
+            continue
+        try:
+            mt_ms = int(p.stat().st_mtime * 1000)
+        except OSError:
+            continue
+        cur = best.get(tid)
+        if cur is None or (mt_ms, 1 if rid == tid else 0) > cur[2]:
+            best[tid] = (p, mt_ms, (mt_ms, 1 if rid == tid else 0))
+    return {tid: (v[0], v[1]) for tid, v in best.items()}
+
+def _slot_copy_orphan_rollout(src_home, dst_home, session_id):
+    """Copy a rowless rollout (new/unmaterialized TUI thread) src -> dst.
+
+    Copies the newest rollout file for the thread, preserving its relative
+    path under sessions/ or archived_sessions/, stripping creator_* meta keys
+    and correcting history_base offsets when a lineage parent is copied too.
+    No threads row is written: Codex materializes it from the rollout on
+    thread/read or thread/resume. Returns (ok, dst_path, err)."""
+    src_home, dst_home = Path(src_home), Path(dst_home)
+    files = _slot_rollout_files_for(session_id, src_home)
+    if not files:
+        return False, None, "rollout file missing"
+    _mt, sub, main_path = files[0]
+    index = {}
+    for sub2 in ("sessions", "archived_sessions"):
+        root = src_home / sub2
+        if not root.exists():
+            continue
+        for p in root.glob("**/rollout-*.jsonl"):
+            _tid, rid = _rollout_file_ids(p)
+            if rid and rid not in index:
+                index[rid] = (p, sub2)
+    seen = set()
+    def _copy_one(path, sub_name):
+        key = str(path.resolve())
+        if key in seen:
+            raise ValueError("lineage cycle")
+        seen.add(key)
+        meta = _first_session_meta_payload(path)
+        hb = meta.get("history_base") if isinstance(meta.get("history_base"), dict) else {}
+        parent_delta = 0
+        parent_ref = str(hb.get("thread_id") or "")
+        if parent_ref:
+            hit = index.get(parent_ref)
+            if hit:
+                parent_delta = _copy_one(hit[0], hit[1])
+        rel = path.resolve().relative_to((src_home / sub_name).resolve())
+        dst = dst_home / sub_name / rel
+        _slot_ensure_dir(dst.parent, 0o700)
+        _cleaned, delta = _slot_strip_creator_rollout(path, dst, parent_delta=parent_delta)
+        return delta
+    try:
+        _copy_one(main_path, sub)
+    except Exception as e:
+        return False, None, f"orphan copy failed: {type(e).__name__}: {e}"
+    dst_path = dst_home / sub / main_path.resolve().relative_to((src_home / sub).resolve())
+    return True, dst_path, ""
+
 def _slot_syncable_closed_sessions(dst_slot, cfg=None, window_days=None):
     """Closed thread ids worth syncing into dst from anywhere.
 
@@ -3653,10 +3785,13 @@ def _slot_syncable_closed_sessions(dst_slot, cfg=None, window_days=None):
     wins (by updated_at_ms); archived newest copies and copies older than
     slot_migrate_closed_window_days (0 = all; explicit window_days overrides)
     are skipped, as are threads whose destination copy is already as new.
-    Repeat runs therefore only copy what changed, and a destination's newer
-    continuation is never downgraded by an older source copy. The migrate
-    loop re-resolves the newest source per session, so the destination ends
-    up with the freshest copy regardless of which slot held it.
+    Rowless rollouts (a brand-new TUI thread whose threads row was never
+    materialized) are included by file mtime so open/new threads survive a
+    switch too. Repeat runs therefore only copy what changed, and a
+    destination's newer continuation is never downgraded by an older source
+    copy. The migrate loop re-resolves the newest source per session, so the
+    destination ends up with the freshest copy regardless of which slot held
+    it.
     """
     cfg = cfg if isinstance(cfg, dict) else (CFG or {})
     if window_days is None:
@@ -3665,11 +3800,16 @@ def _slot_syncable_closed_sessions(dst_slot, cfg=None, window_days=None):
         except Exception:
             window_days = 30
     cutoff_ms = int((time.time() - window_days * 86400) * 1000) if window_days > 0 else 0
+    dst_home = _slot_home(dst_slot)
     try:
-        dst_rows = _slot_thread_rows(_slot_home(dst_slot))
+        dst_rows = _slot_thread_rows(dst_home)
     except Exception as e:
         log(f"WARN slot sync scan dst={dst_slot}: {type(e).__name__}: {e}")
         return []
+    try:
+        dst_orphans = _slot_orphan_rollouts(dst_home, rows=dst_rows)
+    except Exception:
+        dst_orphans = {}
     best = {}
     for src in ["host"] + list(_slot_ids()):
         if src == dst_slot or not _slot_migration_allowed(src, dst_slot, cfg):
@@ -3684,6 +3824,14 @@ def _slot_syncable_closed_sessions(dst_slot, cfg=None, window_days=None):
             upd_ms = int(row[2] or 0)
             if sid not in best or upd_ms >= int(best[sid][2] or 0):
                 best[sid] = row
+        try:
+            orphans = _slot_orphan_rollouts(home, rows=rows)
+        except Exception:
+            orphans = {}
+        for sid, (p, mt_ms) in orphans.items():
+            row = (sid, str(p), int(mt_ms), 0)
+            if sid not in best or int(mt_ms) >= int(best[sid][2] or 0):
+                best[sid] = row
     out = []
     for sid, row in best.items():
         _id, rollout_path, upd_ms, archived = row
@@ -3697,6 +3845,9 @@ def _slot_syncable_closed_sessions(dst_slot, cfg=None, window_days=None):
         dst = dst_rows.get(sid)
         if dst is not None and int(dst[2] or 0) >= upd_ms:
             continue
+        if dst is None and sid in dst_orphans:
+            if int(dst_orphans[sid][1] or 0) >= upd_ms:
+                continue
         out.append(sid)
     return out
 
@@ -3732,6 +3883,19 @@ def _slot_collect_open_sessions(st=None):
     try:
         for p in codex_panes():
             _add(p.get("session"))
+    except Exception:
+        pass
+    # Interactive TUI sessions resolved from the pane's actual foreground
+    # process (Herdr's agent_session can be stale/missing) plus any plain
+    # `codex resume <sid>` process outside Herdr.
+    try:
+        for _pane, _info in _herdr_tui_panes().items():
+            _add(_info.get("sid"))
+    except Exception:
+        pass
+    try:
+        for _sid in _interactive_tui_sids():
+            _add(_sid)
     except Exception:
         pass
     return out
@@ -5714,6 +5878,112 @@ def report_agent_session(pane, session_id):
         log(f"WARN self-heal register pane={pane}: {e}")
         return False
 
+def _codex_tui_sid_from_argv(argv):
+    """Session id for an interactive Codex TUI process argv, '' for a plain
+    `codex` launch, None when argv is not an interactive TUI (exec/daemon/...).
+    Herdr's agent_session binding can be stale or missing (session changed in
+    the pane, TUI resumed/reconnected), so the actual process argv is the
+    reliable source of which thread a pane is showing."""
+    toks = [str(a) for a in (argv or [])]
+    if not toks:
+        return None
+    if os.path.basename(toks[0].strip('"')) not in ("codex", "codex.exe"):
+        return None
+    cmd = " ".join(toks)
+    if "app-server" in cmd or "code-mode-host" in cmd:
+        return None
+    if len(toks) > 1 and toks[1] in (
+            "exec", "app-server", "login", "logout", "mcp", "daemon",
+            "debug", "apply", "sandbox", "completion", "features", "help",
+            "version"):
+        return None
+    if "resume" in toks:
+        i = toks.index("resume")
+        for j in range(i + 1, len(toks)):
+            if UUID_TOKEN_RE.match(toks[j]):
+                return toks[j]
+            if not toks[j].startswith("-"):
+                break
+        return None
+    if len(toks) == 1 or toks[1].startswith("-"):
+        return ""
+    return None
+
+def _pane_tui_info(pane):
+    """Info for one Herdr pane when its foreground process is an interactive
+    Codex TUI: {pid, sid, cwd, status, argv}. None otherwise."""
+    try:
+        pi = herdr_json(["pane", "process-info", "--pane", pane])
+    except Exception:
+        return None
+    procs = (((pi.get("result") or {}).get("process_info") or {})
+             .get("foreground_processes") or [])
+    if not procs:
+        return None
+    fg = procs[0]
+    argv = fg.get("argv") or []
+    sid = _codex_tui_sid_from_argv(argv)
+    if sid is None:
+        return None
+    return {"pid": fg.get("pid"), "sid": sid,
+            "cwd": fg.get("cwd") or "", "status": None,
+            "argv": [str(a) for a in argv]}
+
+def _herdr_tui_panes():
+    """{pane_id: info} for every Herdr pane currently running an interactive
+    Codex TUI, resolved from the pane's foreground process (not Herdr's
+    possibly stale agent_session binding)."""
+    out = {}
+    try:
+        d = herdr_json(["pane", "list"])
+    except Exception:
+        return out
+    for p in ((d.get("result") or {}).get("panes") or []):
+        pane = p.get("pane_id")
+        if not pane:
+            continue
+        info = _pane_tui_info(pane)
+        if not info:
+            continue
+        info["status"] = p.get("agent_status")
+        if not info.get("cwd"):
+            info["cwd"] = p.get("cwd") or p.get("foreground_cwd") or ""
+        out[pane] = info
+    return out
+
+def _herdr_pane_for_sid(sid):
+    """Herdr pane hosting a live interactive `codex resume <sid>` TUI, or None."""
+    sid = str(sid or "")
+    if not sid:
+        return None
+    for pane, info in _herdr_tui_panes().items():
+        if info.get("sid") == sid:
+            return pane
+    return None
+
+def _interactive_tui_sids():
+    """Session ids of live `codex resume <sid>` TUIs (herdr or plain terminal)."""
+    out = []
+    if not os.path.isdir("/proc"):
+        return out
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return out
+    for name in names:
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        if pid == os.getpid():
+            continue
+        cmd = _proc_cmdline(pid)
+        if not cmd:
+            continue
+        sid = _codex_tui_sid_from_argv(cmd.split())
+        if sid:
+            out.append(sid)
+    return out
+
 def pane_status(pane):
     try:
         return herdr_json(["agent", "get", pane]).get("result", {}).get("agent", {})
@@ -6262,6 +6532,59 @@ def _last_completion_resumable(path):
     if kind == "aborted":
         return False
     return _error_is_resumable(err)
+
+def _rollout_turn_active(path):
+    """True when the rollout tail shows the last turn started but not yet
+    ended (no task_complete/turn_aborted after the last task_started), i.e.
+    a turn is still generating and would be aborted if the daemon stops now.
+    When the 2MB tail contains no turn marker at all (very long turn whose
+    task_started scrolled out), falls back to a recent mtime (< 120s)."""
+    if not path:
+        return False
+    state = None
+    try:
+        size = os.path.getsize(path)
+        with open(path, "rb") as f:
+            f.seek(max(0, size - 2_000_000))
+            data = f.read()
+    except OSError:
+        return False
+    for raw in data.splitlines():
+        if (b"task_started" not in raw and b"task_complete" not in raw
+                and b"turn_aborted" not in raw):
+            continue
+        try:
+            obj = json.loads(raw)
+        except Exception:
+            continue
+        if obj.get("type") != "event_msg":
+            continue
+        ptype = (obj.get("payload") or {}).get("type")
+        if ptype == "task_started":
+            state = "active"
+        elif ptype in ("task_complete", "turn_aborted"):
+            state = "done"
+    if state is not None:
+        return state == "active"
+    try:
+        return (time.time() - os.path.getmtime(path)) < 120
+    except OSError:
+        return False
+
+def _busy_tui_pane_sessions():
+    """{pane_id: sid} interactive Codex TUIs whose thread currently has an
+    in-flight turn (would be interrupted by the daemon stop during a switch).
+    Resolved from the pane's actual foreground process, not Herdr's possibly
+    stale agent_session binding."""
+    out = {}
+    for pane, info in _herdr_tui_panes().items():
+        sid = info.get("sid")
+        if not sid:
+            continue
+        ti = thread_info(sid)
+        if ti and _rollout_turn_active(ti[0]):
+            out[pane] = sid
+    return out
 
 def _rollout_completion_error_since(path, offset):
     """None if no new turn-ending event; {} for a clean turn or a manually
@@ -7504,14 +7827,21 @@ def exec_resume_session(sid, candidate, previous_email, st, cfg, handoff=None, f
                               f"会话 {_session_label(sid, 14)} 因提示词为空跳过续跑\n请配置 continue_prompt 后手动继续")
         return False
     prompt = _safe_handoff_prompt(base_prompt, handoff) if fresh else base_prompt
-    if DRY_RUN:
-        log(f"DRY-RUN would {'queue fresh exec session' if fresh else 'terminate holder + queue exec-resume'} session={sid[:8]} cwd={cwd}")
-        return True
     if not fresh:
-        pids = _session_tui_pids(sid, cwd)
-        if pids:
-            log(f"ACTION terminate holder pid(s) {pids} for session={sid[:8]} (exec backend)")
-            _terminate_pids(pids)
+        holder_pids = _session_tui_pids(sid, cwd)
+        if holder_pids:
+            # Never terminate an interactive TUI to run a headless resume:
+            # the user's terminal conversation would be closed. After the
+            # slot switch republishes the daemon socket the live TUI
+            # reconnects and resumes its thread on the new account; leave
+            # it to the user (or the Herdr pane prompt path, which resolves
+            # the pane from this same process).
+            log(f"SKIP exec resume session={sid[:8]}: interactive TUI holder pid(s) "
+                f"{holder_pids} kept alive (will reconnect after switch)")
+            return False
+    if DRY_RUN:
+        log(f"DRY-RUN would {'queue fresh exec session' if fresh else 'queue exec-resume (no live TUI holder)'} session={sid[:8]} cwd={cwd}")
+        return True
     now = time.time()
     email = account_email(candidate["id"], candidate.get("name", "")) if candidate.get("id") else ""
     pending[sid] = {"prompt": prompt, "cwd": cwd, "attempts": 0,
@@ -7552,7 +7882,13 @@ def _resume_herdr_panes(pane_ids, candidate, previous_email, cfg, st=None,
         # wait for it to settle (the usage-limit dialog also needs dismissing).
         status = None
         for _ in range(18):
-            status = pane_status(pane).get("agent_status")
+            _st = pane_status(pane)
+            if not _st:
+                # Pane has no Herdr agent registration (e.g. a codex TUI
+                # running in an unregistered/unknown pane); don't spin 90s.
+                status = None
+                break
+            status = _st.get("agent_status")
             if status in ("idle", "done", "blocked"):
                 break
             time.sleep(5)
@@ -7565,10 +7901,11 @@ def _resume_herdr_panes(pane_ids, candidate, previous_email, cfg, st=None,
                 pass
             if "Request a limit increase" in vis or "Usage limit reached" in vis:
                 log(f"ACTION dismiss limit dialog pane={pane} (n + enter = No)")
-                run(["herdr", "agent", "send-keys", pane, "n"], timeout=20)
-                time.sleep(2)
-                run(["herdr", "agent", "send-keys", pane, "enter"], timeout=20)
-                time.sleep(3)
+                for _key in ("n", "enter"):
+                    _rk = run(["herdr", "agent", "send-keys", pane, _key], timeout=20)
+                    if _rk.returncode != 0 and _pane_tui_info(pane):
+                        _rk = run(["herdr", "pane", "send-keys", pane, _key], timeout=20)
+                    time.sleep(2 if _key == "n" else 3)
                 status = pane_status(pane).get("agent_status")
         except Exception as e:
             log(f"WARN dialog dismiss pane={pane}: {e}")
@@ -7621,6 +7958,13 @@ def _resume_herdr_panes(pane_ids, candidate, previous_email, cfg, st=None,
                     continue
                 time.sleep(2)
             r = run(["herdr", "agent", "prompt", pane, text], timeout=60)
+            if r.returncode != 0 and _pane_tui_info(pane):
+                # Herdr has no agent registration for this pane (agent_session
+                # lost/never reported) but a live codex TUI process is in the
+                # foreground: send the prompt through the pane itself.
+                log(f"WARN herdr agent prompt pane={pane} rc={r.returncode}; "
+                    f"falling back to pane run")
+                r = run(["herdr", "pane", "run", pane, text], timeout=60)
             if r.returncode != 0:
                 log(f"WARN continue pane={pane} rc={r.returncode}")
                 _notify_resume_failed(st,
@@ -7654,6 +7998,8 @@ def _resume_herdr_panes(pane_ids, candidate, previous_email, cfg, st=None,
                 else:
                     log(f"continue pane={pane} not started (status={st_now}); resending once")
                     r2 = run(["herdr", "agent", "prompt", pane, text], timeout=60)
+                    if r2.returncode != 0 and _pane_tui_info(pane):
+                        r2 = run(["herdr", "pane", "run", pane, text], timeout=60)
                     log(f"continue pane={pane} resend rc={r2.returncode}")
                     time.sleep(2)
                     st_now = pane_status(pane).get("agent_status")
@@ -8004,8 +8350,33 @@ def handle_exhausted(st, affected, cfg):
         save_state(st)
         pane_sessions = {pane: sid for pane, sid in affected.items()
                          if not pane.startswith("sess:")}
+        # Other open TUIs mid-turn would lose their in-flight turn when the
+        # slot daemon stops for this switch: add them to the post-switch
+        # continue set (their interrupted ending is excused via
+        # allow_interrupted_sids). Resolve from the pane's actual foreground
+        # process so a stale/missing Herdr agent_session cannot hide them.
+        _busy = {}
+        if (cfg.get("auto_continue", True)
+                and str(cfg.get("continue_prompt", "continue")).strip()
+                and cfg.get("resume_backend", "auto") != "none"):
+            try:
+                _already_pane_sids = {v for k, v in affected.items()
+                                      if not k.startswith("sess:")}
+                _busy = {p: s for p, s in _busy_tui_pane_sessions().items()
+                         if s and s not in _already_pane_sids}
+            except Exception:
+                _busy = {}
+        for _pane, _sid in _busy.items():
+            pane_sessions.setdefault(_pane, _sid)
+            if _pane not in pane_ids_for_switch:
+                pane_ids_for_switch.append(_pane)
+            if _sid in exec_sessions:
+                exec_sessions = [s for s in exec_sessions if s != _sid]
+        if _busy:
+            log(f"busy TUI carry for switch: {_busy}")
         ok = switch_and_resume(cands[0], pane_ids_for_switch, st, cfg, previous_email,
-                               exec_sessions=exec_sessions, pane_sessions=pane_sessions)
+                               exec_sessions=exec_sessions, pane_sessions=pane_sessions,
+                               allow_interrupted_sids=set(_busy.values()))
         if not ok:
             # Switch refused/failed (guard or cc-switch error; both already
             # notified): restore waiting so later cycles retry instead of
@@ -16328,20 +16699,34 @@ def cycle(st, cfg, from_start=False):
         # from recently-updated threads' rollouts.
         already = {s for s in affected.values() if s} | set(by_session)
         for sid in scan_recent_limit_sessions(st, already, cfg.get("exec_resume_window_sec", 600)):
-            key = f"sess:{sid}"
+            # Prefer the Herdr pane actually hosting this session's live TUI
+            # (resolved from its foreground process, so a stale/missing
+            # agent_session binding cannot misroute it to headless exec and
+            # kill the user's terminal).
+            _pane_hit = None
+            try:
+                _pane_hit = _herdr_pane_for_sid(sid)
+            except Exception:
+                _pane_hit = None
+            key = _pane_hit or f"sess:{sid}"
             if now - cooldowns.get(key, 0) < cooldown_sec:
                 continue
-            log(f"EVENT db-scan fresh limit session={sid}")
+            log(f"EVENT db-scan fresh limit session={sid} pane={_pane_hit or '-'}")
             affected[key] = sid
             strong_keys.add(key)
         already_cap = (set(flagged_affected.values()) | already
                        | {s for s in affected.values() if s})
         for sid in scan_recent_capacity_sessions(st, already_cap,
                                                  cfg.get("exec_resume_window_sec", 600)):
-            key = f"sess:{sid}"
+            _pane_hit = None
+            try:
+                _pane_hit = _herdr_pane_for_sid(sid)
+            except Exception:
+                _pane_hit = None
+            key = _pane_hit or f"sess:{sid}"
             if now - cooldowns.get(f"cap:{key}", 0) < cooldown_sec:
                 continue
-            log(f"EVENT db-scan capacity-flagged session={sid}")
+            log(f"EVENT db-scan capacity-flagged session={sid} pane={_pane_hit or '-'}")
             flagged_affected[key] = sid
     # Reconnect-failed sweep: idle TUIs orphaned by a daemon restart
     # recover once the daemon is healthy again: start/restart it if the
@@ -16568,8 +16953,13 @@ def cycle(st, cfg, from_start=False):
                     # alone - continuing them would start spurious turns.
                     _busy_panes = {}
                     try:
+                        _busy_panes = _busy_tui_pane_sessions()
+                    except Exception:
+                        _busy_panes = {}
+                    try:
                         for _p in codex_panes():
-                            if _p.get("status") == "working" and _p.get("session"):
+                            if (_p.get("status") == "working" and _p.get("session")
+                                    and _p["pane"] not in _busy_panes):
                                 _busy_panes[_p["pane"]] = _p["session"]
                     except Exception:
                         pass
