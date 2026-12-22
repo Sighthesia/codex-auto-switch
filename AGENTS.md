@@ -34,7 +34,8 @@ usage limit, restart the Codex app-server daemon, and resume Herdr panes.
   sync/`meta.providerType` repair; never uses device-code login. Clipboard
   mode consumes the CC Switch GUI authorize link. Exposed on the TUI
   Accounts tab: `a`/bottom add row (add), `g` (selected account re-login),
-  `G` (all expired accounts re-login); its configurable params are
+  `G` (all expired accounts re-login) — the keybar shows them merged as one
+  keycap `g/G 重登录`; its configurable params are
   published via `--describe` and rendered/passed generically by the TUI
   (Settings → Account Ops).
 - `tools/degrade-check.py` — standalone degrade detector (installed as

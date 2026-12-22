@@ -32,7 +32,7 @@ independently in its own isolated environment, and account shelving.
   any quota frees up. Cross-account sessions can be migrated/merged so the
   native picker shows all history again.
 - **Auto re-login & shelving** — expired logins are renewed via the browser
-  profile (`g` one / `G` all). `z` shelves an account: web sign-out +
+  profile (`g` one / `G` all expired). `z` shelves an account: web sign-out +
   server-side refresh-token revocation, card kept, excluded from candidates;
   unshelving re-logs it in automatically.
 - **Quota overview, audit report & TUI** — `status` shows every account's

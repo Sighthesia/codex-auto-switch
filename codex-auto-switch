@@ -860,9 +860,9 @@ _STR = {
         "dash_adv_nodata": "{n} 个账号无额度数据（r 刷新）",
         "dash_adv_shelved": "{n} 个账号已静置",
         "dash_adv_pending": "{n} 个新增已暂停（Enter 继续）",
-        "keys_account": [("Tab/1-2", "切页"), ("Enter", "切换"), ("a", "新增"), ("g", "重登录"), ("G", "全部重登"), ("Space", "启停"), ("i", "详情"), ("p", "置顶"), ("←→", "优先级"),
+        "keys_account": [("Tab/1-2", "切页"), ("Enter", "切换"), ("a", "新增"), ("g/G", "重登录"), ("Space", "启停"), ("i", "详情"), ("p", "置顶"), ("←→", "优先级"),
                          ("r/R", "刷新"), ("z", "静置"), ("x", "归档"), ("d/v", "检测"), ("e", "报表"), ("S", "会话"), ("L", "事件"), ("q", "退出")],
-        "keys_account_expired": [("Tab/1-2", "切页"), ("g", "重登录"), ("G", "全部重登"), ("a", "新增"), ("z", "静置"), ("Enter", "切换"), ("Space", "启停"), ("i", "详情"),
+        "keys_account_expired": [("Tab/1-2", "切页"), ("g/G", "重登录"), ("a", "新增"), ("z", "静置"), ("Enter", "切换"), ("Space", "启停"), ("i", "详情"),
                                  ("p", "置顶"), ("←→", "优先级"), ("r/R", "刷新"), ("x", "归档"), ("d/v", "检测"),
                                  ("S", "会话"), ("L", "事件"), ("q", "退出")],
         "keys_account_incomplete": [("Tab/1-2", "切页"), ("Enter/g", "继续加号"), ("a", "新增"), ("Space", "启停"), ("i", "详情"),
@@ -1114,9 +1114,9 @@ _STR = {
         "dash_adv_nodata": "{n} with no quota data (r refresh)",
         "dash_adv_shelved": "{n} shelved",
         "dash_adv_pending": "{n} add(s) paused (Enter resume)",
-        "keys_account": [("Tab/1-2", "tabs"), ("Enter", "switch"), ("a", "add"), ("g", "re-login"), ("G", "all expired"), ("Space", "toggle"), ("i", "detail"), ("p", "pin"), ("←→", "priority"),
+        "keys_account": [("Tab/1-2", "tabs"), ("Enter", "switch"), ("a", "add"), ("g/G", "re-login"), ("Space", "toggle"), ("i", "detail"), ("p", "pin"), ("←→", "priority"),
                          ("r/R", "refresh"), ("z", "shelve"), ("x", "archive"), ("d/v", "check"), ("e", "report"), ("S", "sessions"), ("L", "events"), ("q", "quit")],
-        "keys_account_expired": [("Tab/1-2", "tabs"), ("g", "re-login"), ("G", "all expired"), ("a", "add"), ("z", "shelve"), ("Enter", "switch"), ("Space", "toggle"), ("i", "detail"),
+        "keys_account_expired": [("Tab/1-2", "tabs"), ("g/G", "re-login"), ("a", "add"), ("z", "shelve"), ("Enter", "switch"), ("Space", "toggle"), ("i", "detail"),
                                  ("p", "pin"), ("←→", "priority"), ("r/R", "refresh"), ("x", "archive"),
                                  ("d/v", "check"), ("S", "sessions"), ("L", "events"), ("q", "quit")],
         "keys_account_incomplete": [("Tab/1-2", "tabs"), ("Enter/g", "resume add"), ("a", "add"), ("Space", "toggle"), ("i", "detail"),
@@ -14687,11 +14687,11 @@ def run_tui():
                                              ("seven", "resets7", 7 * 86400, "7")):
                     if q.get(_uk) is None or not q.get(_rk):
                         continue
-                    _dt = parse_iso(q.get(_rk))
-                    if _dt is None:
+                    _rdt = parse_iso(q.get(_rk))
+                    if _rdt is None:
                         continue
                     try:
-                        _el = max(0.02, min(1.0, (_now - (_dt.timestamp() - _dur)) / _dur))
+                        _el = max(0.02, min(1.0, (_now - (_rdt.timestamp() - _dur)) / _dur))
                     except (TypeError, ValueError, OSError):
                         continue
                     _uf = max(0.0, min(100.0, float(q[_uk]))) / 100.0
