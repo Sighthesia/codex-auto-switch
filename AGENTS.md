@@ -78,7 +78,10 @@ usage limit, restart the Codex app-server daemon, and resume Herdr panes.
   drop related trigger cooldowns, so a stale writer cannot revive the old
   mark while a fresh detection re-marks the account immediately.
   `save_state` unions on-disk `flagged_accounts` with the in-memory copy so a
-  stale watcher process cannot clear a fresh flag. Stdlib-only, CLI +
+  stale watcher process cannot clear a fresh flag. `mark_history`
+  (`[ts, pid, reason]`, 90 d, appended by `_mark_flagged` and the
+  auto-disable path, union-merged in `save_state`) is the audit timeline used
+  by `pool report` correlation waves — a stale writer cannot erase it either. Stdlib-only, CLI +
   `--json`/`--plan`/`--describe`. The main script only
   persists config, invokes it via `_invoke_degrade_plan`, notifies, and
   renders results (`format_check_evidence_rich`, `_verdict_ui`); TUI
@@ -282,10 +285,11 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   (`degrade-check.py` `DEGRADE_DEFAULTS`/`_load_config` include
   `slot_shared_proxy_url` and `slot_gateway_health_timeout_sec`), or slot
   mode fail-closes even though the main config file has them.
-- The TUI dispatch (`main` → `run_tui`) must seed the global `CFG =
-  load_config()`: TUI actions call helpers that default to `CFG` (e.g.
-  `query_one_live` → `_slot_quota_cli`), so an unseeded `CFG` fail-closes
-  every quota query in slot mode (rows render as 无数据).
+- `main()` seeds the global `CFG = load_config()` for every subcommand, not
+  just `status`/`run_tui`: TUI actions and CLI paths call helpers that
+  default to `CFG` (e.g. `query_one_live` → `_slot_quota_cli`), so an
+  unseeded `CFG` fail-closes every quota query in slot mode (`pool detail` /
+  `pool report` then render every account as 无数据).
 - Live quota scans are serialized with `quota.lock` because every
   `cc-switch provider quota` call may rotate the account's refresh token.
   Decision path defaults to `quota_refresh_mode=smart`: rank candidates from
@@ -359,7 +363,17 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   `switch_and_resume` (auto), `_record_switch_event` (manual) and the
   watcher's external-switch detection (manual, de-duped within 120 s),
   union-merged in `save_state`; line 3 prioritized advice such as the
-  switch target, earliest recovery, expired re-login hints, or all-clear). Body clipped
+  switch target, earliest recovery, expired re-login hints, or all-clear).
+  `e` opens the audit report panel (`_pool_report_lines`): totals (dead =
+  expired + degraded/capacity/flagged-off + **archived**; shelved and manual
+  disables are not dead), groups by isolation backend / egress label / plan
+  (n, dead, marked, degraded, capacity), mark waves (≥2 distinct accounts
+  marked within `MARK_WAVE_GAP_SEC` = 30 min, flagged "same egress" when they
+  share one), observed correlation hints (shared un-isolated group dead-rate
+  worse than isolated; an egress whose accounts are all dead), and a
+  per-account table covering shelved/archived accounts the pool list hides.
+  Same data as `pool report [--days N] [--json]` (`_pool_report_data`).
+  Body clipped
   above the tip/message/footer lines with automatic scrolling so the
   selected row stays visible; the 3-line account cards mirror CC Switch
   (plan/login date/provider count + remaining bars/percent/reset/relative

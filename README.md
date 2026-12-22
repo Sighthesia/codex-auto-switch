@@ -33,8 +33,11 @@ and can run each account in an isolated slot so they never interfere.
   profile (`g` one / `G` all). `z` shelves an account: web sign-out +
   server-side refresh-token revocation, card kept, excluded from candidates;
   unshelving re-logs it in automatically.
-- **Quota overview & TUI** — `status` shows every account's 5h/7d remaining
-  quota and reset times; the two-tab TUI (account cards + advice board /
+- **Quota overview, audit report & TUI** — `status` shows every account's
+  5h/7d remaining quota and reset times; `pool report` (TUI key `e`) audits
+  dead accounts (including archived and shelved), groups them by isolation /
+  egress / plan, and flags accounts marked within the same 30-minute window
+  as collateral suspicion; the two-tab TUI (account cards + advice board /
   Settings) manages the pool, policies, checks and account ops.
 
 ## Dependencies and why
@@ -168,6 +171,7 @@ codex-auto-switch                  # bare: TUI on a TTY, watchdog loop otherwise
 codex-auto-switch status [--watch|--json]
 codex-auto-switch check [--all-slots]        # degrade check (per layer: check audio|latency|...)
 codex-auto-switch pool list|detail|pin|enable|disable|unflag|shelve|unshelve|archive
+codex-auto-switch pool report [--days 30] [--json]   # audit: dead accounts (incl. archived), egress + collateral-mark correlation
 codex-auto-switch switch <account>
 codex-auto-switch sessions [--search term]   # cross-account sessions: resume <id>|merge
 codex-auto-switch slot init|add|list|verify|activate|sync|import-host

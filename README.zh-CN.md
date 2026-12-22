@@ -25,8 +25,10 @@ Codex 多账号看门狗：限流/降智时自动切号并续跑会话，登录�
 - **自动重登与账号静置** — 登录失效时用浏览器配置自动重登（`g` 单个 / `G` 全部）；
   `z` 静置账号：网页登出 + 服务端吊销 refresh token、保留卡片、退出候选，
   取消静置自动重新登录。
-- **额度总览与 TUI** — `status` 看全部账号 5h/7d 余量与重置时间；TUI
-  两页（账号卡片+建议总览 / 设置）管理池、策略、检测与账号运维。
+- **额度总览、体检报表与 TUI** — `status` 看全部账号 5h/7d 余量与重置时间；
+  `pool report`（TUI 按 `e`）列出废号（含归档与静置）、按隔离方式/出口/套餐
+  分组统计，并把 30 分钟内同期被标记的账号归为连带嫌疑；TUI 两页
+  （账号卡片+建议总览 / 设置）管理池、策略、检测与账号运维。
 
 ## 依赖与选型理由
 
@@ -149,6 +151,7 @@ codex-auto-switch                  # 裸命令：终端开 TUI，后台跑看门
 codex-auto-switch status [--watch|--json]
 codex-auto-switch check [--all-slots]        # 降智检测（单层: check audio|latency|...)
 codex-auto-switch pool list|detail|pin|enable|disable|unflag|shelve|unshelve|archive
+codex-auto-switch pool report [--days 30] [--json]   # 账号体检：废号（含归档）、出口与连带标记相关性
 codex-auto-switch switch <account>
 codex-auto-switch sessions [--search 词]     # 跨账号会话：resume <id>|merge
 codex-auto-switch slot init|add|list|verify|activate|sync|import-host

@@ -824,7 +824,7 @@ _STR = {
         "dash_adv_shelved": "{n} 个账号已静置（z/g 恢复）",
         "dash_adv_pending": "{n} 个新增已暂停（Enter 继续）",
         "keys_account": [("Tab/1-2", "切页"), ("Enter", "切换"), ("a", "新增"), ("g", "重登录"), ("G", "全部重登"), ("Space", "启停"), ("i", "详情"), ("p", "置顶"), ("←→", "优先级"),
-                         ("r/R", "刷新"), ("z", "静置"), ("x", "归档"), ("d/v", "检测"), ("S", "会话"), ("L", "事件"), ("q", "退出")],
+                         ("r/R", "刷新"), ("z", "静置"), ("x", "归档"), ("d/v", "检测"), ("e", "报表"), ("S", "会话"), ("L", "事件"), ("q", "退出")],
         "keys_account_expired": [("Tab/1-2", "切页"), ("g", "重登录"), ("G", "全部重登"), ("a", "新增"), ("z", "静置"), ("Enter", "切换"), ("Space", "启停"), ("i", "详情"),
                                  ("p", "置顶"), ("←→", "优先级"), ("r/R", "刷新"), ("x", "归档"), ("d/v", "检测"),
                                  ("S", "会话"), ("L", "事件"), ("q", "退出")],
@@ -843,6 +843,10 @@ _STR = {
                                 ("Tab", "下条"), ("e", "全展"), ("PgUp/PgDn", "翻页"), ("Esc", "返回")],
         "keys_overlay_detail": [("↑↓/jk", "滚动"), ("PgUp/PgDn", "翻页"), ("Home/End", "首尾"), ("Esc/i", "返回")],
         "keys_overlay_sess": [("↑↓/jk", "选择"), ("Enter", "续聊"), ("/", "过滤"), ("Esc", "返回")],
+        "keys_overlay_report": [("↑↓/jk", "滚动"), ("PgUp/PgDn", "翻页"),
+                                ("Home/End", "首/尾"), ("Esc/e", "返回")],
+        "report_title": "账号体检报表",
+        "report_empty": "暂无账号可统计",
     },
     "en": {
         "status_title": "CC Switch official accounts quota",
@@ -1038,7 +1042,7 @@ _STR = {
         "dash_adv_shelved": "{n} shelved (z/g restore)",
         "dash_adv_pending": "{n} add(s) paused (Enter resume)",
         "keys_account": [("Tab/1-2", "tabs"), ("Enter", "switch"), ("a", "add"), ("g", "re-login"), ("G", "all expired"), ("Space", "toggle"), ("i", "detail"), ("p", "pin"), ("←→", "priority"),
-                         ("r/R", "refresh"), ("z", "shelve"), ("x", "archive"), ("d/v", "check"), ("S", "sessions"), ("L", "events"), ("q", "quit")],
+                         ("r/R", "refresh"), ("z", "shelve"), ("x", "archive"), ("d/v", "check"), ("e", "report"), ("S", "sessions"), ("L", "events"), ("q", "quit")],
         "keys_account_expired": [("Tab/1-2", "tabs"), ("g", "re-login"), ("G", "all expired"), ("a", "add"), ("z", "shelve"), ("Enter", "switch"), ("Space", "toggle"), ("i", "detail"),
                                  ("p", "pin"), ("←→", "priority"), ("r/R", "refresh"), ("x", "archive"),
                                  ("d/v", "check"), ("S", "sessions"), ("L", "events"), ("q", "quit")],
@@ -1047,7 +1051,7 @@ _STR = {
                                  ("d/v", "check"), ("S", "sessions"), ("L", "events"), ("q", "quit")],
         "keys_account_shelved": [("Tab/1-2", "tabs"), ("z/g", "unshelve"), ("a", "add"), ("Enter", "switch"), ("Space", "toggle"), ("i", "detail"),
                                  ("p", "pin"), ("←→", "priority"), ("r/R", "refresh"), ("x", "archive"),
-                                 ("d/v", "check"), ("S", "sessions"), ("L", "events"), ("q", "quit")],
+                                 ("d/v", "check"), ("e", "report"), ("S", "sessions"), ("L", "events"), ("q", "quit")],
         "keys_pending": [("Tab/1-2", "tabs"), ("Enter", "resume"), ("x", "remove"), ("q", "quit")],
         "keys_setting": [("Tab/1-2", "tabs"), ("Space/Enter", "toggle"), ("←→", "adjust"), ("r/R", "refresh"),
                          ("d/v", "check"), ("S", "sessions"), ("L", "events"), ("q", "quit")],
@@ -1057,6 +1061,10 @@ _STR = {
                                 ("Tab", "next"), ("e", "all"), ("PgUp/PgDn", "page"), ("Esc", "back")],
         "keys_overlay_detail": [("↑↓/jk", "scroll"), ("PgUp/PgDn", "page"), ("Home/End", "top/bottom"), ("Esc/i", "back")],
         "keys_overlay_sess": [("↑↓/jk", "select"), ("Enter", "resume"), ("/", "filter"), ("Esc", "back")],
+        "keys_overlay_report": [("↑↓/jk", "scroll"), ("PgUp/PgDn", "page"),
+                                ("Home/End", "top/bottom"), ("Esc/e", "back")],
+        "report_title": "Account audit",
+        "report_empty": "No accounts to audit",
     },
 }
 
@@ -1206,6 +1214,14 @@ def save_state(st):
                     _hist_pairs.add((round(_ts, 3), _kind))
             if _hist_pairs or disk.get("switch_history") or st.get("switch_history"):
                 st["switch_history"] = [[t, k] for t, k in sorted(_hist_pairs)]
+            # Mark history (90d): same union so detection marks recorded by a
+            # manual check/TUI are never erased by a stale watcher copy.
+            _mark_pairs = set()
+            for _src in (disk.get("mark_history"), st.get("mark_history")):
+                for _ts, _pid, _rsn in _mark_history_normalize(_src, now_s):
+                    _mark_pairs.add((round(_ts, 3), _pid, _rsn))
+            if _mark_pairs or disk.get("mark_history") or st.get("mark_history"):
+                st["mark_history"] = [[t, p, r] for t, p, r in sorted(_mark_pairs)]
             # Same-field union for flagged accounts: an older watcher copy or
             # a concurrent manual check may hold a stale in-memory state.
             # Never let such a writer silently clear a capacity flag. Explicit
@@ -5107,6 +5123,7 @@ def _mark_flagged(st, pid, now=None):
     fa = _flagged_active(st, now)
     fa[pid] = now
     st["flagged_accounts"] = fa
+    _record_mark_history(st, pid, "flagged", now)
     cl = st.get("flagged_cleared")
     if isinstance(cl, dict):
         try:
@@ -5279,6 +5296,7 @@ def _auto_disable_account(provider_id, reason, cfg=None):
             _st_ev = load_state()
             _bump_account_event(_st_ev, provider_id, f"{canon}_marks",
                                 "last_mark_at", {"last_mark_reason": canon})
+            _record_mark_history(_st_ev, provider_id, canon)
             save_state(_st_ev)
         except Exception:
             pass
@@ -5297,6 +5315,57 @@ def _enable_account(provider_id):
 
 
 SWITCH_HISTORY_RETENTION_SEC = 90 * 86400
+MARK_HISTORY_RETENTION_SEC = 90 * 86400
+MARK_WAVE_GAP_SEC = 1800  # marks within 30 min are treated as one correlated wave
+
+
+def _mark_history_normalize(hist, now=None):
+    """Normalize state mark_history entries to sorted [ts, pid, reason]."""
+    now = time.time() if now is None else now
+    out = []
+    for e in hist or []:
+        if not isinstance(e, (list, tuple)) or len(e) < 3:
+            continue
+        try:
+            ts, pid = float(e[0]), str(e[1])
+        except (TypeError, ValueError):
+            continue
+        if not pid:
+            continue
+        reason = str(e[2] or "flagged")
+        if reason not in ("degraded", "capacity", "flagged"):
+            reason = "flagged"
+        if 0 <= now - ts < MARK_HISTORY_RETENTION_SEC:
+            out.append([ts, pid, reason])
+    out.sort()
+    return out
+
+
+def _record_mark_history(st, pid, reason, ts=None):
+    """Append a detection mark (retained 90d) for correlation analysis."""
+    if not isinstance(st, dict) or not pid:
+        return
+    ts = time.time() if ts is None else float(ts)
+    hist = _mark_history_normalize(st.get("mark_history"))
+    reason = str(reason or "flagged")
+    hist.append([ts, str(pid), reason if reason in ("degraded", "capacity", "flagged")
+                 else "flagged"])
+    hist.sort()
+    st["mark_history"] = hist
+
+
+def _mark_waves(hist, gap_sec=None):
+    """Cluster mark events into waves (marks within `gap_sec` of the previous
+    one). Returns [{"start", "end", "items": [(pid, reason)]}]."""
+    gap = MARK_WAVE_GAP_SEC if gap_sec is None else float(gap_sec)
+    waves = []
+    for ts, pid, reason in hist:
+        if waves and ts - waves[-1]["end"] <= gap:
+            waves[-1]["end"] = ts
+            waves[-1]["items"].append((pid, reason))
+        else:
+            waves.append({"start": ts, "end": ts, "items": [(pid, reason)]})
+    return waves
 
 
 def _switch_history_normalize(hist, now=None):
@@ -9000,6 +9069,27 @@ def cmd_pool(args):
             _unarchive_account(pid)
             print(s("archive_undone", cfg).format(email=_email))
         return 0
+    if cmd == "report":
+        _days = 30
+        _rest = args[1:]
+        for _i, _a in enumerate(_rest):
+            if _a == "--days" and _i + 1 < len(_rest):
+                try:
+                    _days = int(_rest[_i + 1])
+                except (TypeError, ValueError):
+                    pass
+            elif _a.startswith("--days="):
+                try:
+                    _days = int(_a.split("=", 1)[1])
+                except (TypeError, ValueError):
+                    pass
+        if "--json" in args:
+            print(json.dumps(_pool_report_data(cfg, days=_days),
+                             ensure_ascii=False, indent=1))
+        else:
+            for _ln in _pool_report_lines(cfg, days=_days):
+                print(_ln["text"])
+        return 0
     if cmd == "archived":
         _rows = []
         for pid, name in official_providers():
@@ -10017,6 +10107,313 @@ def _account_detail_data(q, cfg, st=None):
             for ev in checks[:3]],
         "check_total": len(checks),
     }
+
+
+REPORT_STATUS_ORDER = ("live", "exhausted", "nodata", "disabled", "degraded",
+                       "capacity", "flagged_off", "expired", "shelved", "archived")
+REPORT_DEAD_STATUSES = ("expired", "degraded", "capacity", "flagged_off", "archived")
+
+
+def _report_status_of(q, acfg, st_marks=None):
+    """Audit status for one account (archived/shelved are inspected, not
+    hidden). Archived counts as dead per the report contract."""
+    mark = _disabled_mark_kind(acfg)
+    if acfg.get("archived"):
+        return "archived"
+    if acfg.get("shelved"):
+        return "shelved"
+    if not q.get("ok") and _account_login_expired(q):
+        return "expired"
+    if mark == "degraded":
+        return "degraded"
+    if mark == "capacity":
+        return "capacity"
+    if mark:
+        return "flagged_off"
+    if acfg.get("enabled", True) is False:
+        return "disabled"
+    if not q.get("ok") or q.get("five") is None:
+        return "nodata"
+    if q["five"] >= 100 or (q.get("seven") is not None and q["seven"] >= 100):
+        return "exhausted"
+    return "live"
+
+
+def _report_exit_label(iso, cfg):
+    """Egress label: the real correlation driver for shared-IP flagging."""
+    zh = _ui_lang_code(cfg) == "zh"
+    if iso.get("backend") != "slot":
+        return ("CC Switch 出口" if zh else "cc-switch egress")
+    mode = iso.get("proxy_mode")
+    if mode == "direct":
+        return ("直连" if zh else "direct")
+    return iso.get("proxy_label") or ("共享代理" if zh else "shared proxy")
+
+
+def _pool_report_data(cfg, st=None, days=30, now=None):
+    """Aggregate audit + correlation report over ALL known accounts,
+    including shelved and archived ones (archived counts as dead)."""
+    now = time.time() if now is None else now
+    st = load_state() if st is None else st
+    days = max(1, int(days or 30))
+    window_start = now - days * 86400
+    try:
+        results, cands, _fc = scan_candidates_cached(cfg)
+    except Exception:
+        results, cands = [], []
+    rows, by_pid = [], {}
+    for q in results:
+        pid = str(q.get("id") or "")
+        if not pid or pid in by_pid:
+            continue
+        acfg = account_cfg_for(q, cfg)
+        email = q.get("email") or account_email(pid, q.get("name") or "")
+        iso = _account_isolation(q, cfg)
+        ev = (st.get("account_events") or {}).get(pid) or {}
+        r = {
+            "id": pid, "email": email, "plan": q.get("plan"),
+            "status": _report_status_of(q, acfg),
+            "iso_backend": iso.get("backend") or "cc-switch",
+            "iso_method": iso.get("method_short") or "",
+            "iso_exists": bool(iso.get("exists")),
+            "exit": _report_exit_label(iso, cfg),
+            "slot_id": iso.get("slot_id"),
+            "five": q.get("five"), "seven": q.get("seven"),
+            "ok": bool(q.get("ok")), "error": q.get("error"),
+            "degraded_marks": int(ev.get("degraded_marks") or 0),
+            "capacity_marks": int(ev.get("capacity_marks") or 0),
+            "flagged_marks": int(ev.get("flagged_marks") or 0),
+            "switches_to": int(ev.get("switches_to") or 0),
+            "last_mark_at": ev.get("last_mark_at"),
+            "last_mark_reason": ev.get("last_mark_reason"),
+            "shelved_at": acfg.get("shelved_at"),
+            "archived_at": acfg.get("archived_at"),
+            "archive_reason": acfg.get("archive_reason"),
+        }
+        rows.append(r)
+        by_pid[pid] = r
+    rows.sort(key=lambda r: (REPORT_STATUS_ORDER.index(r["status"])
+                             if r["status"] in REPORT_STATUS_ORDER else 99,
+                             r["email"]))
+    hist_all = _mark_history_normalize(st.get("mark_history"), now)
+    hist = [h for h in hist_all if h[0] >= window_start]
+
+    def _agg(keyf, labels):
+        out = {}
+        for r in rows:
+            k = keyf(r)
+            label = labels(r, k) if labels else k
+            g = out.setdefault(k, {"key": k, "label": label, "n": 0, "dead": 0,
+                                   "degraded": 0, "capacity": 0, "marked": 0,
+                                   "exhausted": 0})
+            g["n"] += 1
+            if r["status"] in REPORT_DEAD_STATUSES:
+                g["dead"] += 1
+            if r["status"] == "degraded":
+                g["degraded"] += 1
+            if r["status"] == "capacity":
+                g["capacity"] += 1
+            if r["status"] == "exhausted":
+                g["exhausted"] += 1
+            if (r["degraded_marks"] + r["capacity_marks"]) and r["status"] != "archived":
+                g["marked"] += 1
+        return sorted(out.values(), key=lambda g: (-g["n"], g["key"]))
+
+    groups_iso = _agg(lambda r: r["iso_backend"],
+                      lambda r, k: ("bwrap 隔离槽位" if k == "slot" else "CC Switch 共享")
+                      if _ui_lang_code(cfg) == "zh" else
+                      ("bwrap slot" if k == "slot" else "cc-switch shared"))
+    groups_exit = _agg(lambda r: r["exit"], lambda r, k: k)
+    groups_plan = _agg(lambda r: str(r.get("plan") or "-"), lambda r, k: k)
+    waves = []
+    for w in _mark_waves(hist):
+        pids = []
+        for pid, reason in w["items"]:
+            if pid not in pids:
+                pids.append(pid)
+        if len(pids) < 2:
+            continue
+        waves.append({
+            "start": w["start"], "end": w["end"],
+            "n": len(pids),
+            "span_sec": max(0, int(w["end"] - w["start"])),
+            "accounts": [{"email": (by_pid.get(p) or {}).get("email") or p[:8],
+                          "reason": dict(w["items"]).get(p)}
+                         for p in pids],
+            "shared_exit": len({(by_pid.get(p) or {}).get("exit") for p in pids}) == 1,
+        })
+    totals = {"all": len(rows)}
+    for s in REPORT_STATUS_ORDER + ("dead",):
+        totals[s] = sum(1 for r in rows if (r["status"] in REPORT_DEAD_STATUSES
+                                            if s == "dead" else r["status"] == s))
+    totals["marks_in_window"] = len(hist)
+    iso_lookup = {g["key"]: g for g in groups_iso}
+    hints = []
+    a, b = iso_lookup.get("slot"), iso_lookup.get("cc-switch")
+    if a and b and a["n"] >= 2 and b["n"] >= 2:
+        ra = a["dead"] / a["n"]
+        rb = b["dead"] / b["n"]
+        if rb >= ra + 0.2:
+            hints.append({"tone": "warn", "kind": "shared_worse",
+                          "slot_dead": a["dead"], "slot_n": a["n"],
+                          "shared_dead": b["dead"], "shared_n": b["n"]})
+    for g in groups_exit:
+        if g["n"] >= 2 and g["dead"] == g["n"] and g["key"] not in ("直连", "direct"):
+            hints.append({"tone": "warn", "kind": "exit_all_dead",
+                          "exit": g["key"], "n": g["n"]})
+    return {
+        "generated_at": now, "days": days,
+        "totals": totals, "rows": rows,
+        "groups_iso": groups_iso, "groups_exit": groups_exit,
+        "groups_plan": groups_plan, "waves": waves, "hints": hints,
+        "window_start": window_start,
+        "history_since": (hist_all[0][0] if hist_all else None),
+    }
+
+
+def _report_status_label(status, zh):
+    return {
+        "live": "可用" if zh else "live",
+        "exhausted": "额度用尽" if zh else "exhausted",
+        "nodata": "无数据" if zh else "no data",
+        "disabled": "停用" if zh else "disabled",
+        "degraded": "降智停用" if zh else "degraded",
+        "capacity": "容量停用" if zh else "capacity",
+        "flagged_off": "标记停用" if zh else "flagged",
+        "expired": "登录失效" if zh else "expired",
+        "shelved": "静置" if zh else "shelved",
+        "archived": "已归档" if zh else "archived",
+    }.get(status, status)
+
+
+def _rjust_disp(text, width):
+    """Right-align to a display width (CJK-aware)."""
+    text = str(text)
+    pad = max(0, int(width) - _disp_width(text))
+    return " " * pad + text
+
+
+def _pool_report_lines(cfg, days=30, st=None):
+    """Report as renderable lines [{"text", "tone"}] (CLI + TUI)."""
+    zh = _ui_lang_code(cfg) == "zh"
+    d = _pool_report_data(cfg, st=st, days=days)
+    t = d["totals"]
+    out = []
+
+    def add(text, tone="text"):
+        out.append({"text": str(text), "tone": tone})
+
+    add((f"账号体检 · 窗口 {d['days']} 天 · 生成 {_fmt_detail_ts(d['generated_at'])}"
+         if zh else
+         f"Account audit · {d['days']}d window · {_fmt_detail_ts(d['generated_at'])}"),
+        "accent_bold")
+    add((f"合计 {t['all']} · 可用 {t['live']} · 废 {t['dead']}"
+         f"（失效 {t['expired']}·降智 {t['degraded']}·容量 {t['capacity']}"
+         f"·标记 {t['flagged_off']}·归档 {t['archived']}）"
+         f" · 静置 {t['shelved']} · 额度用尽 {t['exhausted']}"
+         f" · 无数据 {t['nodata']} · 停用 {t['disabled']}"
+         if zh else
+         f"total {t['all']} · live {t['live']} · dead {t['dead']}"
+         f" (expired {t['expired']}·degraded {t['degraded']}·capacity {t['capacity']}"
+         f"·flagged {t['flagged_off']}·archived {t['archived']})"
+         f" · shelved {t['shelved']} · exhausted {t['exhausted']}"
+         f" · no-data {t['nodata']} · disabled {t['disabled']}"), "text")
+    if d.get("history_since"):
+        add((f"标记历史起始 {_fmt_detail_ts(d['history_since'])}（更早的标记只有累计计数）"
+             if zh else
+             f"mark history since {_fmt_detail_ts(d['history_since'])}"
+             f" (older marks only exist as counters)"), "muted")
+
+    def _group_block(title, groups, extra=None):
+        add("")
+        add(title, "accent_bold")
+        head = (f"{pad_disp('分组' if zh else 'group', 26)} "
+                f"{pad_disp('数量' if zh else 'n', 6)}"
+                f"{pad_disp('废' if zh else 'dead', 6)}"
+                f"{pad_disp('标记' if zh else 'marked', 8)}"
+                f"{pad_disp('降智' if zh else 'degr', 8)}"
+                f"{'容量' if zh else 'cap'}")
+        add(head, "muted")
+        for g in groups:
+            add(f"{pad_disp(trunc_disp(str(g['label']), 25), 26)} "
+                f"{g['n']:>6}{g['dead']:>6}{g['marked']:>8}"
+                f"{g['degraded']:>8}{g['capacity']:>5}",
+                "warn" if g["dead"] else "text")
+
+    _group_block("隔离方式" if zh else "Isolation", d["groups_iso"])
+    _group_block("出口" if zh else "Egress", d["groups_exit"])
+    _group_block("套餐" if zh else "Plan", d["groups_plan"])
+
+    add("")
+    add("连带标记（30 分钟内 ≥2 个账号被标记）" if zh
+        else "Correlated marks (>=2 accounts marked within 30 min)", "accent_bold")
+    if not d["waves"]:
+        add("无（窗口内没有同期连带标记）" if zh else "none in window", "muted")
+    for w in d["waves"][:12]:
+        add((f"{_fmt_detail_ts(w['start'])} 起 {w['n']} 个账号 · 跨度 {_fmt_dur(w['span_sec'])}"
+             + (" · 同一出口" if w["shared_exit"] else "")
+             if zh else
+             f"{_fmt_detail_ts(w['start'])} · {w['n']} accounts over {_fmt_dur(w['span_sec'])}"
+             + (" · same egress" if w["shared_exit"] else "")), "warn")
+        add("    " + "，".join(f"{a['email']}({a['reason']})" for a in w["accounts"]),
+            "muted")
+
+    if d["hints"]:
+        add("")
+        add("相关性提示（观测，非因果）" if zh else "Correlation hints (observed, not causal)",
+            "accent_bold")
+        for h in d["hints"]:
+            if h["kind"] == "shared_worse":
+                add((f"未隔离组废号 {h['shared_dead']}/{h['shared_n']}，"
+                     f"隔离组 {h['slot_dead']}/{h['slot_n']}：旧共享环境下被连带标记的可能性较高"
+                     if zh else
+                     f"un-isolated dead {h['shared_dead']}/{h['shared_n']} vs "
+                     f"isolated {h['slot_dead']}/{h['slot_n']}: shared legacy env likely correlated"),
+                    "warn")
+            elif h["kind"] == "exit_all_dead":
+                add((f"出口 {h['exit']} 的 {h['n']} 个账号全部失效/停用：优先怀疑出口或环境被连带"
+                     if zh else
+                     f"all {h['n']} accounts on egress {h['exit']} are dead: suspect egress correlation"),
+                    "warn")
+
+    add("")
+    add("逐账号" if zh else "Per account", "accent_bold")
+    add((f"{pad_disp('账号' if zh else 'account', 32)}"
+         f"{pad_disp('状态' if zh else 'status', 10)}"
+         f"{pad_disp('隔离' if zh else 'iso', 8)}"
+         f"{pad_disp('降智/容量' if zh else 'degr/cap', 10)}"
+         f"{_rjust_disp('切号' if zh else 'sw', 5)} "
+         f"{'最近标记' if zh else 'last mark'}"),
+        "muted")
+    for r in d["rows"]:
+        _mk = f"{r['degraded_marks']}/{r['capacity_marks']}"
+        _lm = ""
+        if r.get("last_mark_at"):
+            _lm = f"{_fmt_detail_ts(r['last_mark_at'])} {r.get('last_mark_reason') or ''}".strip()
+        elif r["status"] == "archived" and r.get("archived_at"):
+            _lm = (_fmt_detail_ts(r["archived_at"]) + " 归档"
+                   + (f"：{r['archive_reason']}" if r.get("archive_reason") else ""))
+        elif r["status"] == "shelved" and r.get("shelved_at"):
+            _lm = _fmt_detail_ts(r["shelved_at"]) + (" 静置" if zh else " shelved")
+        _iso = "slot" if r["iso_backend"] == "slot" else "shared"
+        if r["iso_backend"] == "slot" and not r["iso_exists"]:
+            _iso = "slot!"
+        tone = "err" if r["status"] in REPORT_DEAD_STATUSES else (
+            "warn" if r["status"] in ("exhausted", "nodata", "disabled") else "text")
+        add(f"{pad_disp(trunc_disp(r['email'], 31), 32)}"
+            f"{pad_disp(_report_status_label(r['status'], zh), 10)}"
+            f"{pad_disp(_iso, 8)}"
+            f"{pad_disp(_mk, 10)}"
+            f"{r['switches_to']:>5} {_lm}"
+            f"  [{r['exit']}]", tone)
+    add("")
+    add("口径：废=失效+降智/容量/标记停用+归档；静置与人工停用不计废；"
+        "同一出口或同一共享环境的多账号同期被标记，视为被连带嫌疑"
+        if zh else
+        "Scope: dead = expired + degraded/capacity/flagged-off + archived; "
+        "shelved and manual disables are not dead; same-egress/same-shared-env "
+        "marks in one window are treated as collateral suspicion", "muted")
+    return out
 
 
 _PROVIDER_NAME_EMAIL_RE = re.compile(r"\s*\([^()\s]+@[^()\s]+\)\s*$")
@@ -12953,6 +13350,9 @@ def run_tui():
         event_cursor = 0
         event_scroll = 0
         event_hitboxes = []
+        report_overlay = False
+        report_lines = []
+        report_scroll = 0
         detail_overlay = False
         detail_rows = []
         detail_head = {}
@@ -14288,6 +14688,48 @@ def run_tui():
             cv.keybar(h - 1, s("keys_overlay_result", cfg_l))
             stdscr.refresh()
 
+        def open_report_panel():
+            """Audit report over every known account (shelved/archived too)."""
+            nonlocal report_overlay, report_lines, report_scroll, message
+            cfg_l = _cfg_now()
+            try:
+                lines = _pool_report_lines(cfg_l, days=30)
+            except Exception as e:  # noqa: BLE001
+                message = f"{type(e).__name__}: {e}"[:160]
+                return
+            if not lines:
+                message = s("report_empty", cfg_l)
+                return
+            report_lines = lines
+            report_scroll = 0
+            report_overlay = True
+            message = ""
+            _request_clear()
+
+        def draw_report_overlay():
+            nonlocal report_scroll
+            h, w = stdscr.getmaxyx()
+            _apply_clear()
+            stdscr.erase()
+            cfg_l = _cfg_now()
+            total = len(report_lines)
+            view_h = max(1, h - 3)
+            report_scroll = max(0, min(report_scroll, max(0, total - view_h)))
+            pos = (str(total) if total <= view_h
+                   else f"{report_scroll + 1}-{min(total, report_scroll + view_h)}/{total}")
+            cv.segs(0, 0, [(s("report_title", cfg_l), theme.accent_bold)])
+            if _disp_width(pos) + 2 <= w:
+                safe(0, w - _disp_width(pos), pos, theme.muted)
+            cv.hline(1, 0)
+            for i, ln in enumerate(report_lines[report_scroll:report_scroll + view_h]):
+                tone = getattr(theme, ln.get("tone") or "text", theme.text)
+                safe(2 + i, 0, trunc_disp(ln.get("text") or "", max(10, w - 2)), tone)
+            if total == 0:
+                safe(2, 0, s("report_empty", cfg_l), theme.muted)
+            cv.scrollbar(2, h - 1, report_scroll, view_h, total)
+            cv.keybar(h - 1, s("keys_overlay_report", cfg_l))
+            stdscr.refresh()
+
         def draw_detail_overlay():
             nonlocal detail_scroll
             h, w = stdscr.getmaxyx()
@@ -14841,6 +15283,40 @@ def run_tui():
                     active_reload["pending"] = False
                     _invalidate_quota_snapshot()
                     start_load(initial=False, force=True)
+            if report_overlay:
+                try:
+                    stdscr.timeout(-1)
+                except Exception:
+                    pass
+                draw_report_overlay()
+                ch = stdscr.getch()
+                if ch == -1:
+                    continue
+                if ch == curses.KEY_RESIZE:
+                    _request_clear()
+                    continue
+                _hh, _ww = stdscr.getmaxyx()
+                _view = max(1, _hh - 3)
+                _maxs = max(0, len(report_lines) - _view)
+                if ch in (27, ord("q"), ord("e")):
+                    report_overlay = False
+                    _request_clear()
+                    dirty = True
+                    continue
+                if ch in (curses.KEY_DOWN, ord("j")):
+                    report_scroll = min(_maxs, report_scroll + 1)
+                elif ch in (curses.KEY_UP, ord("k")):
+                    report_scroll = max(0, report_scroll - 1)
+                elif ch == curses.KEY_NPAGE:
+                    report_scroll = min(_maxs, report_scroll + _view)
+                elif ch == curses.KEY_PPAGE:
+                    report_scroll = max(0, report_scroll - _view)
+                elif ch == curses.KEY_HOME:
+                    report_scroll = 0
+                elif ch == curses.KEY_END:
+                    report_scroll = _maxs
+                dirty = True
+                continue
             if detail_overlay:
                 try:
                     stdscr.timeout(-1)
@@ -15367,6 +15843,9 @@ def run_tui():
                 continue
             if ch == ord("L"):
                 open_event_panel()
+                continue
+            if ch == ord("e") and active_tab == 0:
+                open_report_panel()
                 continue
             if ch == ord("a") and active_tab == 0:
                 # Global add-account shortcut on the Accounts tab. Jump the
@@ -16116,6 +16595,10 @@ def cycle(st, cfg, from_start=False):
 def main():
     global DRY_RUN, CFG
     argv = sys.argv[1:]
+    # Seed the global CFG for every subcommand: helpers such as the slot quota
+    # reader default to it, and an unseeded CFG fails closed (missing slot
+    # proxy keys) so pool/status queries would report no data in slot mode.
+    CFG = load_config()
     if argv and argv[0] == "status":
         STATE_DIR.mkdir(parents=True, exist_ok=True)
         CFG = load_config()
