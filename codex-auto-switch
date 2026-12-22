@@ -798,18 +798,22 @@ _STR = {
         "banner_waiting": "⏳ {n} 个会话等待额度恢复 · 最早 {when}",
         "banner_waiting_simple": "⏳ {n} 个会话等待额度恢复",
         "banner_resuming": "↻ {n} 个会话正在自动续跑",
-        "dash_title": "建议总览",
+        "dash_title": "总览",
+        "dash_row_status": "状态",
+        "dash_row_usage": "用量",
+        "dash_row_advice": "建议",
         "dash_avail": "可用 {n}/{total}",
         "dash_expired": "失效 {n}",
         "dash_marked": "异常停用 {n}",
-        "dash_dead": "废 {n}（失效{a}·降智停用{b}）",
+        "dash_dead": "废号 {n}（失效 {a}·降智停用 {b}）",
         "dash_nodata": "无数据 {n}",
         "dash_capacity": "总余量 ≈{five:.1f}×(5h) / {seven:.1f}×(周)",
         "dash_recovery": "最早恢复 {when}",
-        "dash_switches": "切号 24h {d}（自动 {a}·手动 {m}）· 7天 {w}",
+        "dash_switches": "切号次数 今日 {d}（自动 {a}·手动 {m}）· 本周 {w}",
+        "dash_today_usage": "今日用量 ≈{x:.1f}×",
         "dash_shelved": "静置 {n}",
         "dash_pending": "新增中 {n}",
-        "dash_conc": "并发 {pair}",
+        "dash_conc": "并发数 {pair}",
         "dash_loading": "额度加载中…",
         "dash_adv_empty": "还没有账号，按 a 新增",
         "dash_adv_ok": "当前账号可用，无需操作",
@@ -819,9 +823,9 @@ _STR = {
         "dash_adv_no_usable": "池内暂无可用账号",
         "dash_adv_no_usable_until": "池内暂无可用账号（最早 {when} 恢复）",
         "dash_adv_expired": "{n} 个账号登录失效（g 重登录 · G 全部）",
-        "dash_adv_marked": "{n} 个账号异常停用（Space 启用）",
+        "dash_adv_marked": "{n} 个账号异常停用",
         "dash_adv_nodata": "{n} 个账号无额度数据（r 刷新）",
-        "dash_adv_shelved": "{n} 个账号已静置（z/g 恢复）",
+        "dash_adv_shelved": "{n} 个账号已静置",
         "dash_adv_pending": "{n} 个新增已暂停（Enter 继续）",
         "keys_account": [("Tab/1-2", "切页"), ("Enter", "切换"), ("a", "新增"), ("g", "重登录"), ("G", "全部重登"), ("Space", "启停"), ("i", "详情"), ("p", "置顶"), ("←→", "优先级"),
                          ("r/R", "刷新"), ("z", "静置"), ("x", "归档"), ("d/v", "检测"), ("e", "报表"), ("S", "会话"), ("L", "事件"), ("q", "退出")],
@@ -1016,7 +1020,10 @@ _STR = {
         "banner_waiting": "⏳ {n} session(s) waiting for quota · earliest {when}",
         "banner_waiting_simple": "⏳ {n} session(s) waiting for quota",
         "banner_resuming": "↻ {n} session(s) auto-resuming",
-        "dash_title": "Advice",
+        "dash_title": "Overview",
+        "dash_row_status": "status",
+        "dash_row_usage": "usage",
+        "dash_row_advice": "advice",
         "dash_avail": "avail {n}/{total}",
         "dash_expired": "expired {n}",
         "dash_marked": "auto-off {n}",
@@ -1024,10 +1031,11 @@ _STR = {
         "dash_nodata": "no-data {n}",
         "dash_capacity": "pool ≈{five:.1f}×(5h) / {seven:.1f}×(7d)",
         "dash_recovery": "earliest recovery {when}",
-        "dash_switches": "switches 24h {d} (auto {a}·manual {m}) · 7d {w}",
+        "dash_switches": "switches today {d} (auto {a}·manual {m}) · this week {w}",
+        "dash_today_usage": "used today ≈{x:.1f}×",
         "dash_shelved": "shelved {n}",
         "dash_pending": "adding {n}",
-        "dash_conc": "conc {pair}",
+        "dash_conc": "concurrency {pair}",
         "dash_loading": "Loading quota…",
         "dash_adv_empty": "No accounts yet — press a to add",
         "dash_adv_ok": "Current account is fine — no action needed",
@@ -1037,9 +1045,9 @@ _STR = {
         "dash_adv_no_usable": "No usable accounts",
         "dash_adv_no_usable_until": "No usable accounts (earliest recovery {when})",
         "dash_adv_expired": "{n} login expired (g re-login · G all)",
-        "dash_adv_marked": "{n} auto-disabled (Space to enable)",
+        "dash_adv_marked": "{n} auto-disabled",
         "dash_adv_nodata": "{n} with no quota data (r refresh)",
-        "dash_adv_shelved": "{n} shelved (z/g restore)",
+        "dash_adv_shelved": "{n} shelved",
         "dash_adv_pending": "{n} add(s) paused (Enter resume)",
         "keys_account": [("Tab/1-2", "tabs"), ("Enter", "switch"), ("a", "add"), ("g", "re-login"), ("G", "all expired"), ("Space", "toggle"), ("i", "detail"), ("p", "pin"), ("←→", "priority"),
                          ("r/R", "refresh"), ("z", "shelve"), ("x", "archive"), ("d/v", "check"), ("e", "report"), ("S", "sessions"), ("L", "events"), ("q", "quit")],
@@ -5566,16 +5574,21 @@ def _record_switch_history(st, kind="auto", ts=None):
 
 
 def switch_history_stats(st, now=None):
-    """Rolling 24h/7d switch counts split by auto/manual."""
+    """Today (since local midnight) / this week (since Monday 00:00) switch
+    counts split auto/manual."""
     now = time.time() if now is None else now
+    lt = time.localtime(now)
+    day_start = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday,
+                             0, 0, 0, 0, 0, -1))
+    week_start = day_start - lt.tm_wday * 86400
     hist = _switch_history_normalize((st or {}).get("switch_history"), now)
-    stats = {"h24": 0, "h24_auto": 0, "h24_manual": 0, "d7": 0}
+    stats = {"today": 0, "today_auto": 0, "today_manual": 0, "week": 0}
     for ts, kind in hist:
-        if now - ts < 7 * 86400:
-            stats["d7"] += 1
-        if now - ts < 86400:
-            stats["h24"] += 1
-            stats["h24_auto" if kind == "auto" else "h24_manual"] += 1
+        if ts >= week_start:
+            stats["week"] += 1
+        if ts >= day_start:
+            stats["today"] += 1
+            stats["today_auto" if kind == "auto" else "today_manual"] += 1
     return stats
 
 
@@ -6796,6 +6809,24 @@ def check_resume_watch(st, cfg):
             w["seen_activity"] = True
             changed = True
             log(f"resume activity pane={pane} session={(w.get('sid') or '')[:8]}")
+        # Idle settle: a resumed turn whose task_complete cannot be read from
+        # the watched rollout (transcript moved to a new rollout file after
+        # migrate/flatten, compaction, etc.) would otherwise stay "resuming"
+        # until the 4h timeout and keep the TUI banner up. Once the pane has
+        # shown real activity and is idle again, the turn is over.
+        if busy:
+            if w.pop("idle_since", None) is not None:
+                changed = True
+        elif w.get("seen_busy") or w.get("seen_activity"):
+            if not w.get("idle_since"):
+                w["idle_since"] = now
+                changed = True
+            elif now - float(w["idle_since"]) >= 8:
+                log(f"resume done pane={pane} session={(w.get('sid') or '')[:8]} "
+                    f"via idle status={status} dt={now - started:.0f}s")
+                del watch[key]
+                changed = True
+                continue
         if (status in ("idle", "done") and not w.get("seen_busy")
                 and not w.get("seen_activity") and now - started >= 120):
             if not w.get("resent_silence"):
@@ -13950,13 +13981,14 @@ def run_tui():
             return s("keys_info", cfg_now)
 
         def _dashboard_lines(cfg_now, cur, conc, avail_w):
-            """Accounts-tab advice overview: status chips + stats + advice.
+            """Accounts-tab overview: table-style title + 状态/用量/建议 rows.
 
-            Always returns three lines (later ones may be empty) so the
-            layout height is stable; items that do not fit `avail_w` are
-            dropped instead of being clipped mid-phrase. Line 2 shows pool
-            capacity in full-window units, earliest recovery and rolling
-            24h/7d switch counts (from state switch_history).
+            Always returns four lines (later ones may be empty) so the
+            layout height is stable; cells that do not fit `avail_w` are
+            dropped whole instead of being clipped. 状态 = pool counters;
+            用量 = switch counts today/this week, today's usage multiple,
+            capacity in full-window units, earliest recovery; 建议 =
+            prioritized advice (no shortcut hints for disabled/shelved).
             """
             pool = [q for q in results if not is_archived(q, cfg_now)]
             total = len(pool)
@@ -13997,51 +14029,66 @@ def run_tui():
                         pend_paused += 1
             except Exception:
                 pass
+            _dt = s("dash_title", cfg_now)
             if loading_n and total - loading_n == 0 and not pend_n:
-                return [[(s("dash_title", cfg_now), theme.accent_bold),
-                         ("  ", theme.text),
-                         ("⏳ " + s("dash_loading", cfg_now), theme.warn)], [], []]
+                return [[(_dt, theme.accent_bold)],
+                        [("  ", theme.text), ("⏳ " + s("dash_loading", cfg_now), theme.warn)],
+                        [], []]
             conc_cur = int((conc or {}).get("current") or 0)
-            line1 = [(s("dash_title", cfg_now), theme.accent_bold), ("  ", theme.text)]
-            used_w = _disp_width(s("dash_title", cfg_now)) + 2
             max_w = max(10, int(avail_w or 80))
-            chips = [(s("dash_avail", cfg_now).format(n=usable_n, total=total),
-                      theme.ok if usable_n > 0 else (theme.muted if loading_n else theme.err))]
+            # Table-style rows: fixed label column + cells joined by " │ ";
+            # cells that do not fit `avail_w` are dropped whole.
+            _lbls = [s("dash_row_status", cfg_now), s("dash_row_usage", cfg_now),
+                     s("dash_row_advice", cfg_now)]
+            lbl_w = max(_disp_width(x) for x in _lbls) + 2
+
+            def _row(label, cells):
+                segs = [("  ", theme.text), (pad_disp(label, lbl_w), theme.muted)]
+                used = 2 + lbl_w
+                for i, (txt, attr) in enumerate(cells):
+                    sep = " │ " if i else ""
+                    seg_w = _disp_width(sep) + _disp_width(txt)
+                    if used + seg_w > max_w:
+                        break
+                    if i:
+                        segs.append((" │ ", theme.muted))
+                    segs.append((txt, attr))
+                    used += seg_w
+                return segs
+
+            status_cells = [(s("dash_avail", cfg_now).format(n=usable_n, total=total),
+                             theme.ok if usable_n > 0 else (theme.muted if loading_n else theme.err))]
             _dead_n = expired_n + marked_n
             if _dead_n:
-                chips.append((s("dash_dead", cfg_now).format(n=_dead_n, a=expired_n,
-                                                               b=marked_n),
-                              theme.err if expired_n else theme.warn))
+                status_cells.append((s("dash_dead", cfg_now).format(
+                    n=_dead_n, a=expired_n, b=marked_n),
+                    theme.err if expired_n else theme.warn))
             if nodata_n:
-                chips.append((s("dash_nodata", cfg_now).format(n=nodata_n), theme.warn))
+                status_cells.append((s("dash_nodata", cfg_now).format(n=nodata_n), theme.warn))
             if shelved_n:
-                chips.append((s("dash_shelved", cfg_now).format(n=shelved_n), theme.muted))
+                status_cells.append((s("dash_shelved", cfg_now).format(n=shelved_n), theme.muted))
             if pend_n:
-                chips.append((s("dash_pending", cfg_now).format(n=pend_n),
-                              theme.warn if pend_paused else theme.accent))
-            chips.append((s("dash_conc", cfg_now).format(pair=_degrade_concurrency_pair(conc or {})),
-                          theme.warn if conc_cur else theme.muted))
-            for i, (txt, attr) in enumerate(chips):
-                sep = "  · " if i else ""
-                seg_w = _disp_width(sep) + _disp_width(txt)
-                if used_w + seg_w > max_w:
-                    break
-                if sep:
-                    line1.append((sep, theme.muted))
-                line1.append((txt, attr))
-                used_w += seg_w
+                status_cells.append((s("dash_pending", cfg_now).format(n=pend_n),
+                                     theme.warn if pend_paused else theme.accent))
+            status_cells.append((s("dash_conc", cfg_now).format(
+                pair=_degrade_concurrency_pair(conc or {})),
+                theme.warn if conc_cur else theme.muted))
 
-            # Line 2 (stats): pool capacity in "one full account window"
-            # units (sum of remaining % / 100 over enabled, healthy
-            # accounts), earliest recovery, and rolling switch counts.
-            stats_segs = []
+            # Usage row: switch counts (today/this week) + today's quota
+            # consumption multiple, pool capacity in "one full account window"
+            # units (sum of remaining % / 100 over enabled, healthy accounts),
+            # and earliest recovery.
+            usage_cells = []
             _cap5 = _cap7 = 0.0
             _cap5_n = _cap7_n = 0
             _now = time.time()
             _earliest_rec = None
+            _cur_used = 0.0
             for q in pool:
                 if q.get("_loading") or not q.get("ok"):
                     continue
+                if q.get("id") == cur and q.get("five") is not None:
+                    _cur_used = max(0.0, min(100.0, 100.0 - float(q["five"]))) / 100.0
                 acfg = account_cfg_for(q, cfg_now)
                 if acfg.get("shelved") or not acfg.get("enabled", True):
                     continue
@@ -14055,34 +14102,27 @@ def run_tui():
                     _at, _why = _account_recovery_at(q, cfg_now, _now)
                     if _at and _at > _now and (_earliest_rec is None or _at < _earliest_rec):
                         _earliest_rec = _at
-            _stats_txt = []
-            if _cap5_n and _cap7_n:
-                _stats_txt.append(s("dash_capacity", cfg_now).format(
-                    five=_cap5 / 100.0, seven=_cap7 / 100.0))
-            elif _cap5_n:
-                _stats_txt.append(s("dash_capacity", cfg_now).format(
-                    five=_cap5 / 100.0, seven=0.0))
-            if _earliest_rec is not None:
-                _stats_txt.append(s("dash_recovery", cfg_now).format(
-                    when=short_reset(_ts_to_iso(_earliest_rec), cfg_now)))
             try:
                 _sw = switch_history_stats(load_state(), _now)
             except Exception:
-                _sw = None
-            if _sw and (_sw["h24"] or _sw["d7"]):
-                _stats_txt.append(s("dash_switches", cfg_now).format(
-                    d=_sw["h24"], a=_sw["h24_auto"], m=_sw["h24_manual"], w=_sw["d7"]))
-            used_w2 = 2
-            for i, txt in enumerate(_stats_txt):
-                seg = (("  · " if i else "") + txt)
-                seg_w = _disp_width(seg)
-                if used_w2 + seg_w > max_w:
-                    break
-                if i:
-                    stats_segs.append(("  · ", theme.muted))
-                stats_segs.append((txt, theme.text))
-                used_w2 += seg_w
-            line2 = [("  ", theme.text)] + stats_segs
+                _sw = {"today": 0, "today_auto": 0, "today_manual": 0, "week": 0}
+            usage_cells.append((s("dash_switches", cfg_now).format(
+                d=_sw["today"], a=_sw["today_auto"], m=_sw["today_manual"],
+                w=_sw["week"]), theme.text))
+            # Today's usage ≈ one window per switch today + current account's
+            # consumed 5h fraction (estimate: limit switches mean the outgoing
+            # account's window was spent).
+            usage_cells.append((s("dash_today_usage", cfg_now).format(
+                x=float(_sw["today"]) + _cur_used), theme.text))
+            if _cap5_n:
+                usage_cells.append((s("dash_capacity", cfg_now).format(
+                    five=_cap5 / 100.0, seven=(_cap7 / 100.0 if _cap7_n else 0.0)),
+                    theme.text))
+            if _earliest_rec is not None:
+                usage_cells.append((s("dash_recovery", cfg_now).format(
+                    when=short_reset(_ts_to_iso(_earliest_rec), cfg_now)), theme.text))
+            line1 = _row(_lbls[0], status_cells)
+            line2 = _row(_lbls[1], usage_cells)
 
             adv = []  # (icon, text, attr)
             cur_q = next((q for q in pool if q.get("id") == cur), None)
@@ -14143,8 +14183,8 @@ def run_tui():
                         adv.append(("⏳", s("dash_loading", cfg_now), theme.warn))
                     else:
                         adv.append(("✓", s("dash_adv_ok", cfg_now), theme.ok))
-            line3 = [("  ", theme.text)]
-            used_w3 = 2
+            line3 = [("  ", theme.text), (pad_disp(_lbls[2], lbl_w), theme.muted)]
+            used_w3 = 2 + lbl_w
             for i, (ic, txt, attr) in enumerate(adv):
                 seg = (("  ·  " if i else "") + ic + " " + txt)
                 seg_w = _disp_width(seg)
@@ -14159,7 +14199,8 @@ def run_tui():
                 line3.append((ic + " ", attr))
                 line3.append((txt, attr))
                 used_w3 += seg_w
-            return [line1, line2, line3]
+            line0 = [(_dt, theme.accent_bold)]
+            return [line0, line1, line2, line3]
 
         def draw():
             nonlocal cfg, tab_hitboxes, row_hitboxes
@@ -14214,7 +14255,7 @@ def run_tui():
             _deg_conc_keys = ({str(a.get("key") or "")
                                for a in ((_conc_draw or {}).get("active") or [])}
                               if t_key == "accounts" else set())
-            content_top = body_top + (3 if t_key == "accounts" else 0)
+            content_top = body_top + (4 if t_key == "accounts" else 0)
             view_h = max(1, body_limit - content_top)
 
             span_by_si = {}

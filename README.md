@@ -38,7 +38,7 @@ independently in its own isolated environment, and account shelving.
   5h/7d remaining quota and reset times; `pool report` (TUI key `e`) audits
   dead accounts (including archived and shelved), groups them by isolation /
   egress / plan, and flags accounts marked within the same 30-minute window
-  as collateral suspicion; the two-tab TUI (account cards + advice board /
+  as collateral suspicion; the two-tab TUI (account cards + overview table /
   Settings) manages the pool, policies, checks and account ops.
 
 ## Dependencies and why
@@ -52,6 +52,64 @@ independently in its own isolated environment, and account shelving.
 | [Herdr](https://herdr.dev) | optional | Enables in-pane resume; without it, headless `codex exec resume` is used |
 | `bwrap` / sing-box | slot backend (Linux) | bwrap provides namespace isolation; sing-box provides a per-slot egress gateway (quota/credentials may also use a host proxy) |
 | Bun + `lmfpd` | fingerprint layer | The official Dubias fingerprint CLI, invoked via `bunx lmfpd@latest`; missing it only affects that layer |
+
+## Platform support and install
+
+Core logic (quota queries, switching, rollout parsing, TUI) is
+cross-platform; only service management, client detection, locking and
+notifications differ, behind platform helpers:
+
+| Platform | Service management | Client detection | Verified |
+|---|---|---|---|
+| Linux | systemd user units (`install.sh`) | `/proc` scan | reference platform, tested |
+| macOS | launchd templates in [`packaging/macos/`](packaging/macos/) | `pgrep`/`ps` | code paths reviewed, not run on real hardware |
+| Windows | Task Scheduler ([`packaging/windows/install.ps1`](packaging/windows/install.ps1)) | PowerShell CIM query | code paths reviewed, not run on real hardware |
+
+```bash
+# Linux
+git clone https://github.com/Sighthesia/codex-auto-switch.git
+cd codex-auto-switch && ./install.sh   # installs the main script + 3 tools + units, enables the on-demand timer only
+./codex-auto-switch status             # or just run it without installing (also on macOS/Windows)
+# macOS: bootstrap the two launchd units per packaging/macos/*.plist
+# Windows: powershell -ExecutionPolicy Bypass -File packaging\windows\install.ps1
+```
+
+On-demand by default: a minutely timer starts the watchdog only while a
+Codex client runs, and it exits after an idle grace period instead of
+residing permanently. For always-on instead, run
+`systemctl --user enable --now codex-auto-switch.service` (Linux) and set
+`exit_when_idle: false` in the config.
+
+## Common commands
+
+```bash
+codex-auto-switch                  # bare: TUI on a TTY, watchdog loop otherwise
+codex-auto-switch status [--watch|--json]
+codex-auto-switch check [--all-slots]        # degrade check (per layer: check audio|latency|...)
+codex-auto-switch pool list|detail|pin|enable|disable|unflag|shelve|unshelve|archive
+codex-auto-switch pool report [--days 30] [--json]   # audit: dead accounts (incl. archived), egress + collateral-mark correlation
+codex-auto-switch switch <account>
+codex-auto-switch sessions [--search term]   # cross-account sessions: resume <id>|merge
+codex-auto-switch slot init|add|list|verify|activate|sync|import-host
+codex-auto-switch config show|set <key> <value>
+codex-auto-switch-relogin --auto --all       # re-login all expired accounts
+codex-auto-switch-relogin --add 'email---password---2FA'
+systemctl --user status codex-auto-switch    # service status (Linux)
+```
+
+Full keybindings: the TUI Settings tab. State and logs live in
+`~/.local/state/codex-auto-switch/` (slot root overridable via
+`CODEX_SLOTS_DIR`).
+
+## How it works
+
+```
+rollout shows usage_limit_exceeded / capacity ─┐
+                                                ├─► confirm quota ─► pick healthiest account
+                                                │        ├─ found ─► switch + daemon restart + resume
+                                                │        └─ none ─► notify once, wait for recovery
+post-switch degrade check ─ degraded ─► annotate + disable ──┘
+```
 
 ## Isolation (slot backend, optional)
 
@@ -97,43 +155,6 @@ codex-auto-switch slot verify|activate|sync slot-01
 codex-auto-switch slot import-host --dry-run         # preview importing host sessions
 ```
 
-## How it works
-
-```
-rollout shows usage_limit_exceeded / capacity ─┐
-                                                ├─► confirm quota ─► pick healthiest account
-                                                │        ├─ found ─► switch + daemon restart + resume
-                                                │        └─ none ─► notify once, wait for recovery
-post-switch degrade check ─ degraded ─► annotate + disable ──┘
-```
-
-## Platform support and install
-
-Core logic (quota queries, switching, rollout parsing, TUI) is
-cross-platform; only service management, client detection, locking and
-notifications differ, behind platform helpers:
-
-| Platform | Service management | Client detection | Verified |
-|---|---|---|---|
-| Linux | systemd user units (`install.sh`) | `/proc` scan | reference platform, tested |
-| macOS | launchd templates in [`packaging/macos/`](packaging/macos/) | `pgrep`/`ps` | code paths reviewed, not run on real hardware |
-| Windows | Task Scheduler ([`packaging/windows/install.ps1`](packaging/windows/install.ps1)) | PowerShell CIM query | code paths reviewed, not run on real hardware |
-
-```bash
-# Linux
-git clone https://github.com/Sighthesia/codex-auto-switch.git
-cd codex-auto-switch && ./install.sh   # installs the main script + 3 tools + units, enables the on-demand timer only
-./codex-auto-switch status             # or just run it without installing (also on macOS/Windows)
-# macOS: bootstrap the two launchd units per packaging/macos/*.plist
-# Windows: powershell -ExecutionPolicy Bypass -File packaging\windows\install.ps1
-```
-
-On-demand by default: a minutely timer starts the watchdog only while a
-Codex client runs, and it exits after an idle grace period instead of
-residing permanently. For always-on instead, run
-`systemctl --user enable --now codex-auto-switch.service` (Linux) and set
-`exit_when_idle: false` in the config.
-
 ## Configuration in brief
 
 Config file: `~/.config/codex-auto-switch/config.json` on Linux/macOS,
@@ -164,27 +185,6 @@ them in Settings (see Development below).
   "accounts": { "you@example.com": { "enabled": true, "priority": 1 } }
 }
 ```
-
-## Common commands
-
-```bash
-codex-auto-switch                  # bare: TUI on a TTY, watchdog loop otherwise
-codex-auto-switch status [--watch|--json]
-codex-auto-switch check [--all-slots]        # degrade check (per layer: check audio|latency|...)
-codex-auto-switch pool list|detail|pin|enable|disable|unflag|shelve|unshelve|archive
-codex-auto-switch pool report [--days 30] [--json]   # audit: dead accounts (incl. archived), egress + collateral-mark correlation
-codex-auto-switch switch <account>
-codex-auto-switch sessions [--search term]   # cross-account sessions: resume <id>|merge
-codex-auto-switch slot init|add|list|verify|activate|sync|import-host
-codex-auto-switch config show|set <key> <value>
-codex-auto-switch-relogin --auto --all       # re-login all expired accounts
-codex-auto-switch-relogin --add 'email---password---2FA'
-systemctl --user status codex-auto-switch    # service status (Linux)
-```
-
-Full keybindings: the TUI Settings tab. State and logs live in
-`~/.local/state/codex-auto-switch/` (slot root overridable via
-`CODEX_SLOTS_DIR`).
 
 ## Development and forking
 

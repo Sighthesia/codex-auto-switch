@@ -27,7 +27,7 @@ Codex 账号自动添加和验证，限流/降智时自动切号并续跑会话�
 - **额度总览、体检报表与 TUI** — `status` 看全部账号 5h/7d 余量与重置时间；
   `pool report`（TUI 按 `e`）列出废号（含归档与静置）、按隔离方式/出口/套餐
   分组统计，并把 30 分钟内同期被标记的账号归为连带嫌疑；TUI 两页
-  （账号卡片+建议总览 / 设置）管理池、策略、检测与账号运维。
+  （账号卡片+总览表格 / 设置）管理池、策略、检测与账号运维。
 
 ## 依赖与选型理由
 
@@ -40,6 +40,61 @@ Codex 账号自动添加和验证，限流/降智时自动切号并续跑会话�
 | [Herdr](https://herdr.dev) | 否 | 有它才能在原 pane 里续跑；没有则无头 `codex exec resume` |
 | `bwrap` / sing-box | slot 后端（Linux） | bwrap 做命名空间隔离；sing-box 做每槽独立出口网关，配额/凭据也可走本机代理 |
 | Bun + `lmfpd` | 指纹检测时 | 官方 Dubias 指纹判定 CLI，经 `bunx lmfpd@latest` 调用，缺失只影响指纹层 |
+
+## 系统适配与安装
+
+核心逻辑（查额度、切号、读 rollout、TUI）跨平台；仅服务管理、客户端
+探测、加锁与通知按平台分开（均封装在平台辅助函数里）：
+
+| 平台 | 服务管理 | 客户端探测 | 验证状态 |
+|---|---|---|---|
+| Linux | systemd user 单元（`install.sh`） | `/proc` 扫描 | 参考平台，实测 |
+| macOS | launchd 模板 [`packaging/macos/`](packaging/macos/) | `pgrep`/`ps` | 代码路径已审，未在实机跑通 |
+| Windows | 任务计划程序 [`packaging/windows/install.ps1`](packaging/windows/install.ps1) | PowerShell CIM 查询 | 代码路径已审，未在实机跑通 |
+
+```bash
+# Linux
+git clone https://github.com/Sighthesia/codex-auto-switch.git
+cd codex-auto-switch && ./install.sh   # 装主脚本+3 个工具+单元，只启用按需 timer
+./codex-auto-switch status             # 或不安装直接跑（macOS/Windows 亦然）
+# macOS：按 packaging/macos/*.plist 里的说明 bootstrap 两个 launchd 单元
+# Windows：powershell -ExecutionPolicy Bypass -File packaging\windows\install.ps1
+```
+
+默认按需启动：timer 每分钟检查，有 Codex 客户端才拉起看门狗，没客户端
+宽限后自动退出、不常驻。想要常驻：Linux 执行
+`systemctl --user enable --now codex-auto-switch.service` 并把配置里
+`exit_when_idle` 设为 `false`。
+
+## 常用命令
+
+```bash
+codex-auto-switch                  # 裸命令：终端开 TUI，后台跑看门狗
+codex-auto-switch status [--watch|--json]
+codex-auto-switch check [--all-slots]        # 降智检测（单层: check audio|latency|...)
+codex-auto-switch pool list|detail|pin|enable|disable|unflag|shelve|unshelve|archive
+codex-auto-switch pool report [--days 30] [--json]   # 账号体检：废号（含归档）、出口与连带标记相关性
+codex-auto-switch switch <account>
+codex-auto-switch sessions [--search 词]     # 跨账号会话：resume <id>|merge
+codex-auto-switch slot init|add|list|verify|activate|sync|import-host
+codex-auto-switch config show|set <key> <value>
+codex-auto-switch-relogin --auto --all       # 全部失效账号自动重登
+codex-auto-switch-relogin --add 'email---password---2FA'
+systemctl --user status codex-auto-switch    # 服务状态（Linux）
+```
+
+完整键位见 TUI 设置页；状态与日志在 `~/.local/state/codex-auto-switch/`
+（可用 `CODEX_SLOTS_DIR` 改槽位根目录）。
+
+## 工作原理
+
+```
+rollout 出现 usage_limit_exceeded / capacity ─┐
+                                              ├─► 额度确认 ─► 选最健康账号
+                                              │        ├─ 有 ─► 切号+重启 daemon+续跑
+                                              │        └─ 无 ─► 通知一次，等恢复后切号
+切号后自动降智检测 ─ 判降智 ─► 标注停用该号 ────┘
+```
 
 ## 隔离运行（slot 后端，可选）
 
@@ -79,41 +134,6 @@ codex-auto-switch slot verify|activate|sync slot-01
 codex-auto-switch slot import-host --dry-run         # 预览把宿主旧会话导入槽位
 ```
 
-## 工作原理
-
-```
-rollout 出现 usage_limit_exceeded / capacity ─┐
-                                              ├─► 额度确认 ─► 选最健康账号
-                                              │        ├─ 有 ─► 切号+重启 daemon+续跑
-                                              │        └─ 无 ─► 通知一次，等恢复后切号
-切号后自动降智检测 ─ 判降智 ─► 标注停用该号 ────┘
-```
-
-## 系统适配与安装
-
-核心逻辑（查额度、切号、读 rollout、TUI）跨平台；仅服务管理、客户端
-探测、加锁与通知按平台分开（均封装在平台辅助函数里）：
-
-| 平台 | 服务管理 | 客户端探测 | 验证状态 |
-|---|---|---|---|
-| Linux | systemd user 单元（`install.sh`） | `/proc` 扫描 | 参考平台，实测 |
-| macOS | launchd 模板 [`packaging/macos/`](packaging/macos/) | `pgrep`/`ps` | 代码路径已审，未在实机跑通 |
-| Windows | 任务计划程序 [`packaging/windows/install.ps1`](packaging/windows/install.ps1) | PowerShell CIM 查询 | 代码路径已审，未在实机跑通 |
-
-```bash
-# Linux
-git clone https://github.com/Sighthesia/codex-auto-switch.git
-cd codex-auto-switch && ./install.sh   # 装主脚本+3 个工具+单元，只启用按需 timer
-./codex-auto-switch status             # 或不安装直接跑（macOS/Windows 亦然）
-# macOS：按 packaging/macos/*.plist 里的说明 bootstrap 两个 launchd 单元
-# Windows：powershell -ExecutionPolicy Bypass -File packaging\windows\install.ps1
-```
-
-默认按需启动：timer 每分钟检查，有 Codex 客户端才拉起看门狗，没客户端
-宽限后自动退出、不常驻。想要常驻：Linux 执行
-`systemctl --user enable --now codex-auto-switch.service` 并把配置里
-`exit_when_idle` 设为 `false`。
-
 ## 配置简述
 
 配置文件：Linux/macOS `~/.config/codex-auto-switch/config.json`，
@@ -142,26 +162,6 @@ Windows `%APPDATA%\codex-auto-switch\config.json`（可用
   "accounts": { "you@example.com": { "enabled": true, "priority": 1 } }
 }
 ```
-
-## 常用命令
-
-```bash
-codex-auto-switch                  # 裸命令：终端开 TUI，后台跑看门狗
-codex-auto-switch status [--watch|--json]
-codex-auto-switch check [--all-slots]        # 降智检测（单层: check audio|latency|...)
-codex-auto-switch pool list|detail|pin|enable|disable|unflag|shelve|unshelve|archive
-codex-auto-switch pool report [--days 30] [--json]   # 账号体检：废号（含归档）、出口与连带标记相关性
-codex-auto-switch switch <account>
-codex-auto-switch sessions [--search 词]     # 跨账号会话：resume <id>|merge
-codex-auto-switch slot init|add|list|verify|activate|sync|import-host
-codex-auto-switch config show|set <key> <value>
-codex-auto-switch-relogin --auto --all       # 全部失效账号自动重登
-codex-auto-switch-relogin --add 'email---password---2FA'
-systemctl --user status codex-auto-switch    # 服务状态（Linux）
-```
-
-完整键位见 TUI 设置页；状态与日志在 `~/.local/state/codex-auto-switch/`
-（可用 `CODEX_SLOTS_DIR` 改槽位根目录）。
 
 ## 开发与 Fork 自定义须知
 

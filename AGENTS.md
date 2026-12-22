@@ -369,16 +369,22 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   token JSON/home paths), `o` open containing folder
   (`_open_containing_folder`). Resize re-wraps entries.
 - TUI layout: two tabs, Accounts and Settings (`Tab`/`Shift+Tab`/`1`-`2`).
-  The Accounts tab pins a three-line advice overview board above the account
-  list (`建议总览`: line 1 availability/dead(expired+auto-disabled)/no-data/
-  shelved/pending/concurrency chips; line 2 pool capacity in full-window
-  units (sum of remaining %/100 over enabled healthy accounts, 5h and 7d),
-  earliest recovery, and rolling 24h/7d switch counts split auto/manual
+  The Accounts tab pins a four-line table-style overview board above the
+  account list (`总览`: title line, then fixed-label rows `状态` / `用量` /
+  `建议` with cells joined by ` │ `; cells that do not fit the width are
+  dropped whole). `状态`: availability/dead(expired+auto-disabled)/no-data/
+  shelved/pending/concurrency (`并发数`) counters. `用量`: `切号次数` today
+  (since local midnight, split auto/manual) + this week (since Monday 00:00)
   from state `switch_history` — 90-day `[ts, kind]` ring appended by
   `switch_and_resume` (auto), `_record_switch_event` (manual) and the
   watcher's external-switch detection (manual, de-duped within 120 s),
-  union-merged in `save_state`; line 3 prioritized advice such as the
-  switch target, earliest recovery, expired re-login hints, or all-clear).
+  union-merged in `save_state`; `今日用量 ≈N×` = today's switches + current
+  account's consumed 5h fraction (estimate: each limit switch spent one
+  window); pool capacity (`总余量`) in full-window units (sum of remaining
+  %/100 over enabled healthy accounts, 5h and 7d); earliest recovery.
+  `建议`: prioritized advice such as the switch target, earliest recovery,
+  expired re-login hints, or all-clear — the disabled/shelved advice items
+  carry no keyboard-shortcut hints.
   `e` opens the audit report panel (`_pool_report_lines`): totals (dead =
   expired + degraded/capacity/flagged-off + **archived**; shelved and manual
   disables are not dead), groups by isolation backend / egress label / plan
@@ -394,6 +400,15 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   (plan/login date/provider count + remaining bars/percent/reset/relative
   update). Settings hosts policy, Degrade Check, Account Ops and
   System & Service rows.
+- Resume watch lifecycle: `check_resume_watch` ends a Herdr `resume_watch`
+  entry when the watched rollout shows a new turn-ending event, when the
+  pane retires its fresh-session watch, OR (idle settle) once the pane has
+  shown activity (`seen_busy`/`seen_activity`) and stayed idle for ≥8 s.
+  Without the idle fallback a watch whose completion event is unreadable
+  (e.g. the transcript moved to a new rollout file after slot
+  migrate/flatten) lingered up to 4 h and kept the TUI banner
+  (`banner_resuming`, counting `resume_watch` + `exec_running`) stuck on
+  "N 个会话正在自动续跑" after the turns were already done.
 - TUI live quota: every `tui_live_refresh_sec` (default 15 s, `0` disables)
   the background silently refreshes ONLY the active account and merges it
   via `merge_live_quota_row` (no spinner/message; auto-mode failure keeps
