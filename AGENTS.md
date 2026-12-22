@@ -191,6 +191,9 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   that email or inits the lowest free `slot-NN`, then runs
   `relogin --slot <id> --add` into it; the TUI Accounts-tab add dispatches
   the same way in slot mode (never into the CC Switch OAuth store).
+  A half-created slot (profile bound, no `auth.json` yet) shows as
+  未完成加号 (`st_incomplete`): resume it with `slot resume <id>` or
+  Enter/`g` on its TUI row (slot re-login reusing the live web session).
   Pre-slot host sessions are bulk-imported with `slot import-host`
   (`slot_import_host_sessions`: host threads rows -> destination slot via
   `slot_migrate_session("host", ...)`, skipping destination-existing ids

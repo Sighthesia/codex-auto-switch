@@ -643,6 +643,7 @@ _STR = {
         "mark_degraded": "降智", "mark_capacity": "capacity标记", "mark_flagged": "已标记",
         "st_unavail": "不可用", "st_loading": "查询中…",
         "st_unavail_expired": "登录失效", "st_unavail_nodata": "无数据",
+        "st_incomplete": "未完成加号",
         "reason_five_full": "5h已满", "reason_seven_full": "周已满", "reason_both_full": "5h·周已满",
         "reason_five_floor": "5h低于门槛", "reason_seven_floor": "周低于门槛", "reason_both_floor": "5h·周低于门槛",
         "best_line": "最佳可切换: {email} (5h 剩 {five:.0f}%, 周 剩 {seven:.0f}%)",
@@ -822,6 +823,9 @@ _STR = {
         "keys_account_expired": [("Tab/1-2", "切页"), ("g", "重登录"), ("G", "全部重登"), ("a", "新增"), ("z", "静置"), ("Enter", "切换"), ("Space", "启停"), ("i", "详情"),
                                  ("p", "置顶"), ("←→", "优先级"), ("r/R", "刷新"), ("x", "归档"), ("d/v", "检测"),
                                  ("S", "会话"), ("L", "事件"), ("q", "退出")],
+        "keys_account_incomplete": [("Tab/1-2", "切页"), ("Enter/g", "继续加号"), ("a", "新增"), ("Space", "启停"), ("i", "详情"),
+                                 ("p", "置顶"), ("←→", "优先级"), ("r/R", "刷新"), ("x", "归档"), ("d/v", "检测"),
+                                 ("S", "会话"), ("L", "事件"), ("q", "退出")],
         "keys_account_shelved": [("Tab/1-2", "切页"), ("z/g", "取消静置"), ("a", "新增"), ("Enter", "切换"), ("Space", "启停"), ("i", "详情"),
                                  ("p", "置顶"), ("←→", "优先级"), ("r/R", "刷新"), ("x", "归档"), ("d/v", "检测"),
                                  ("S", "会话"), ("L", "事件"), ("q", "退出")],
@@ -848,6 +852,7 @@ _STR = {
         "mark_degraded": "degraded", "mark_capacity": "capacity", "mark_flagged": "marked",
         "st_unavail": "Unavailable", "st_loading": "Loading…",
         "st_unavail_expired": "Login expired", "st_unavail_nodata": "No data",
+        "st_incomplete": "Incomplete add",
         "reason_five_full": "5h full", "reason_seven_full": "Weekly full", "reason_both_full": "Both full",
         "reason_five_floor": "5h<floor", "reason_seven_floor": "Weekly<floor", "reason_both_floor": "Both<floor",
         "best_line": "Best candidate: {email} (5h left {five:.0f}%, 7d left {seven:.0f}%)",
@@ -1025,6 +1030,9 @@ _STR = {
         "keys_account": [("Tab/1-2", "tabs"), ("Enter", "switch"), ("a", "add"), ("g", "re-login"), ("G", "all expired"), ("Space", "toggle"), ("i", "detail"), ("p", "pin"), ("←→", "priority"),
                          ("r/R", "refresh"), ("z", "shelve"), ("x", "archive"), ("d/v", "check"), ("S", "sessions"), ("L", "events"), ("q", "quit")],
         "keys_account_expired": [("Tab/1-2", "tabs"), ("g", "re-login"), ("G", "all expired"), ("a", "add"), ("z", "shelve"), ("Enter", "switch"), ("Space", "toggle"), ("i", "detail"),
+                                 ("p", "pin"), ("←→", "priority"), ("r/R", "refresh"), ("x", "archive"),
+                                 ("d/v", "check"), ("S", "sessions"), ("L", "events"), ("q", "quit")],
+        "keys_account_incomplete": [("Tab/1-2", "tabs"), ("Enter/g", "resume add"), ("a", "add"), ("Space", "toggle"), ("i", "detail"),
                                  ("p", "pin"), ("←→", "priority"), ("r/R", "refresh"), ("x", "archive"),
                                  ("d/v", "check"), ("S", "sessions"), ("L", "events"), ("q", "quit")],
         "keys_account_shelved": [("Tab/1-2", "tabs"), ("z/g", "unshelve"), ("a", "add"), ("Enter", "switch"), ("Space", "toggle"), ("i", "detail"),
@@ -3919,12 +3927,12 @@ def _slot_summary(slot_id, cfg=None):
             "active": _slot_active() == slot_id, "quota": q}
 
 def cmd_slot(args):
-    """CLI: slot init/add/import-host/list/inspect/verify/start/stop/activate/update."""
+    """CLI: slot init/add/resume/import-host/list/inspect/verify/start/stop/activate/update."""
     global CFG
     cfg = load_config()
     CFG = cfg
     if not args:
-        print("用法: codex-auto-switch slot init|add|import-host|list|inspect|verify|start|stop|activate|update|sync ...", file=sys.stderr)
+        print("用法: codex-auto-switch slot init|add|resume|import-host|list|inspect|verify|start|stop|activate|update|sync ...", file=sys.stderr)
         return 2
     cmd = args[0]
     rest = args[1:]
@@ -3978,6 +3986,31 @@ def cmd_slot(args):
             return rc
         print(json.dumps(_load_slot_meta(sid) or {}, indent=1, ensure_ascii=False))
         print(f"完成。账号已入隔离池槽位 {sid}。")
+        return 0
+    if cmd == "resume":
+        # Continue a half-created slot (profile bound, no auth.json yet):
+        # rerun the slot OAuth flow reusing the profile's web session.
+        sid = _opt("--slot") or (pos[0] if pos else "")
+        if not SLOT_ID_RE.match(str(sid)):
+            print("用法: slot resume <slot-id>（或 --slot <slot-id>）", file=sys.stderr)
+            return 2
+        meta = _load_slot_meta(sid)
+        if meta is None:
+            print(f"槽位不存在: {sid}", file=sys.stderr)
+            return 1
+        print(f"slot resume -> {sid} ({meta.get('account_email') or ''})")
+        script = _relogin_script_path()
+        if script is None:
+            print("relogin script not found", file=sys.stderr)
+            return 1
+        extra = _script_config_args(_script_schema(script), cfg)
+        r = subprocess.run([sys.executable, str(script), "--slot", str(sid)] + list(extra or []))
+        if r.returncode != 0:
+            print(f"slot resume 未完成（rc={r.returncode}）；网页会话仍在时可再次 resume，"
+                  f"或用 slot add 同一账号重新输入凭据", file=sys.stderr)
+            return r.returncode
+        print(json.dumps(_load_slot_meta(sid) or {}, indent=1, ensure_ascii=False))
+        print(f"完成。槽位 {sid} 已完成登录。")
         return 0
     if cmd == "import-host":
         # 批量导入宿主旧会话（pre-slot 时代）到指定槽位，默认当前激活槽位。
@@ -8300,6 +8333,22 @@ def _unavail_key(q):
         return "st_unavail_expired"
     return "st_unavail_nodata"
 
+def _slot_no_auth(q, cfg=None):
+    """Half-created slot account: the slot (and its Moltskin profile) exists
+    but the add flow never finished, so there is no auth.json to quota or
+    switch to. Resumable via an Enter/g re-login (reuses the live web
+    session when one survives); looks like an ordinary row otherwise."""
+    if not _is_slot_backend(cfg) or not isinstance(q, dict):
+        return False
+    sid = str(q.get("id") or "")
+    if not SLOT_ID_RE.match(sid):
+        return False
+    try:
+        return not _slot_auth_path(sid).exists()
+    except Exception:
+        return False
+
+
 def _account_login_expired(q):
     """True when a row's last quota result says its login expired."""
     if not isinstance(q, dict) or q.get("_pending"):
@@ -8345,6 +8394,8 @@ def _snap_state_key(q, cfg, cand_ids):
     _acfg = account_cfg_for(q, cfg)
     if _acfg.get("shelved"):
         return "st_shelved"
+    if _slot_no_auth(q, cfg):
+        return "st_incomplete"
     if not q.get("ok"):
         return _unavail_key(q)
     if not _acfg.get("enabled", True):
@@ -13030,6 +13081,8 @@ def run_tui():
                     return s("keys_pending", cfg_now)
                 if account_cfg_for(focused_row["q"], cfg_now).get("shelved"):
                     return s("keys_account_shelved", cfg_now)
+                if _slot_no_auth(focused_row["q"], cfg_now):
+                    return s("keys_account_incomplete", cfg_now)
                 if _account_login_expired(focused_row["q"]):
                     return s("keys_account_expired", cfg_now)
                 return s("keys_account", cfg_now)
@@ -15289,7 +15342,14 @@ def run_tui():
                     _sync_local_view()
                     message = s("pin_updated", cfg)
                 elif ch in (curses.KEY_ENTER, 10, 13):
-                    pending = q
+                    if _slot_no_auth(q, cfg):
+                        # Half-created slot: Enter resumes the add flow
+                        # (slot re-login reuses the live web session) instead
+                        # of offering a switch to an account with no auth.
+                        _gemail = q.get("email") or account_email(q["id"], q.get("name", ""))
+                        start_relogin(_gemail, q["id"])
+                    else:
+                        pending = q
                 elif ch in (curses.KEY_LEFT, ord("h")):
                     save_account_cfg(q["id"], {"priority": max(0, acfg.get("priority", 0) - 1)})
                     _sync_local_view()
