@@ -803,9 +803,11 @@ _STR = {
         "dash_row_usage": "用量",
         "dash_row_advice": "建议",
         "dash_row_check": "检测",
-        "dash_script_updated": "脚本更新 {date}",
-        "dash_script_missing": "脚本未安装",
+        "dash_check_degrade": "降智检测 {date}",
+        "dash_check_degrade_missing": "降智检测 未安装",
         "dash_check_method": "方式 {method}",
+        "dash_account_ops": "账号管理 {date}",
+        "dash_account_ops_missing": "账号管理 未安装",
         "dash_avail": "可用 {n}/{total}",
         "dash_expired": "失效 {n}",
         "dash_marked": "异常停用 {n}",
@@ -1029,9 +1031,11 @@ _STR = {
         "dash_row_usage": "usage",
         "dash_row_advice": "advice",
         "dash_row_check": "check",
-        "dash_script_updated": "script updated {date}",
-        "dash_script_missing": "script missing",
+        "dash_check_degrade": "degrade {date}",
+        "dash_check_degrade_missing": "degrade n/a",
         "dash_check_method": "method {method}",
+        "dash_account_ops": "account mgmt {date}",
+        "dash_account_ops_missing": "account mgmt n/a",
         "dash_avail": "avail {n}/{total}",
         "dash_expired": "expired {n}",
         "dash_marked": "auto-off {n}",
@@ -9784,15 +9788,26 @@ def _degrade_script_path():
     return None
 
 
-def _degrade_script_update_date(script=None):
-    """Local update date (YYYY-MM-DD) of the degrade-check script, or None."""
-    p = script if script is not None else _degrade_script_path()
-    if not p:
+def _script_update_date(path):
+    """Local short update date (MM-DD) of a script file, or None."""
+    if not path:
         return None
     try:
-        return time.strftime("%Y-%m-%d", time.localtime(Path(p).stat().st_mtime))
+        return time.strftime("%m-%d", time.localtime(Path(path).stat().st_mtime))
     except OSError:
         return None
+
+
+def _degrade_script_update_date(script=None):
+    """Local short update date (MM-DD) of the degrade-check script, or None."""
+    p = script if script is not None else _degrade_script_path()
+    return _script_update_date(p)
+
+
+def _app_version_label():
+    """codex-auto-switch version + running script update date (MM-DD)."""
+    d = _script_update_date(Path(__file__).resolve())
+    return f"v{VERSION}" + (f"·{d}" if d else "")
 
 
 def _degrade_method_text(cfg, zh=True):
@@ -14265,12 +14280,19 @@ def run_tui():
             check_cells = []
             _dg_date = _degrade_script_update_date()
             if _dg_date:
-                check_cells.append((s("dash_script_updated", cfg_now).format(date=_dg_date),
+                check_cells.append((s("dash_check_degrade", cfg_now).format(date=_dg_date),
                                     theme.muted))
             else:
-                check_cells.append((s("dash_script_missing", cfg_now), theme.warn))
+                check_cells.append((s("dash_check_degrade_missing", cfg_now), theme.warn))
             check_cells.append((s("dash_check_method", cfg_now).format(
                 method=_degrade_method_text(cfg_now, ui_lang(cfg_now) != "en")), theme.text))
+            _ops_date = _script_update_date(_relogin_script_path())
+            if _ops_date:
+                check_cells.append((s("dash_account_ops", cfg_now).format(date=_ops_date),
+                                    theme.muted))
+            else:
+                check_cells.append((s("dash_account_ops_missing", cfg_now), theme.warn))
+            check_cells.append((f"codex-auto-switch {_app_version_label()}", theme.muted))
             line4 = _row(_lbls[3], check_cells)
             return [line0, line1, line2, line3, line4]
 

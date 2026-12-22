@@ -252,7 +252,9 @@ assert "建议切换到 two@example.com" in adv_row, adv_row
 assert "当前 5h 剩 12%" in adv_row and "对方 80%" in adv_row, adv_row
 assert "1 个账号登录失效" in adv_row and "G 全部" in adv_row, adv_row
 assert "检测" in check_row and "方式 音频→指纹+连接→能力" in check_row, check_row
-assert re.search(r"脚本更新 \d{4}-\d{2}-\d{2}", check_row), check_row
+assert re.search(r"降智检测 \d{2}-\d{2}", check_row), check_row
+assert re.search(r"账号管理 \d{2}-\d{2}", check_row), check_row
+assert re.search(r"codex-auto-switch v\d+\.\d+\.\d+·\d{2}-\d{2}", check_row), check_row
 _, sec_row = find_row(rows, "下选 two@example.com")
 assert "账号" in sec_row, sec_row
 keybar = rows[-1]
@@ -304,7 +306,11 @@ assert "dead 2 (expired 1·auto-off 1)" in rows[3], rows[3]
 assert "Switch to two@example.com" in rows[5], rows[5]
 assert "check" in rows[6] and "method" in rows[6], rows[6]
 assert "Audio→Fingerprint+Link→Capability" in rows[6], rows[6]
-assert re.search(r"script updated \d{4}-\d{2}-\d{2}", rows[6]), rows[6]
+assert re.search(r"degrade \d{2}-\d{2}", rows[6]), rows[6]
+assert re.search(r"account mgmt \d{2}-\d{2}", rows[6]), rows[6]
+
+rows = run_session(130, 24, [("WAIT", 0.35), (ord("q"), 0.0)])
+assert re.search(r"codex-auto-switch v\d+\.\d+\.\d+·\d{2}-\d{2}", rows[6]), rows[6]
 
 # ---- 5. healthy and exhausted pool advice ---------------------------------
 write_cfg("zh")
@@ -333,8 +339,9 @@ _fake_dg = _tmp / "fake-degrade.py"
 _fake_dg.write_text("# fake\n", encoding="utf-8")
 _t = time.mktime((2026, 12, 1, 12, 0, 0, 0, 0, -1))
 os.utime(_fake_dg, (_t, _t))
-assert cas._degrade_script_update_date(_fake_dg) == "2026-12-01"
+assert cas._degrade_script_update_date(_fake_dg) == "12-01"
 assert cas._degrade_script_update_date(_tmp / "missing-degrade.py") is None
+assert re.fullmatch(r"v\d+\.\d+\.\d+·\d{2}-\d{2}", cas._app_version_label())
 
 # ---- 6. `G` re-logs in all expired accounts; no-op message when none ------
 write_cfg("zh")
