@@ -389,11 +389,17 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   latency without fingerprint shows `连接(探针)`). `环境`: account-ops
   (relogin) script update date + `codex-auto-switch vX.Y.Z·MM-DD` +
   isolation method (`隔离 bwrap/<proxy label>` for slot backend or
-  `隔离 无（CC Switch）`) + Moltskin health/version shown as
-  `Moltskin {ver}` (`/api/v1/health`, localhost manager-port,
-  never starts the service) + SMS balance (`接码 ¥x.00` via smszaoci
-  `/api/session` login, warns when below price_fen). Terminology:
-  Moltskin keeps its product name, `resume_backend=herdr` as "续跑" (enum labels),
+  `隔离 无（CC Switch）`). `环境` leads with a dependency-readiness checklist
+  instead of online/offline status: `cc-switch ✓/✗`, `codex ✓/✗`,
+  `续跑(herdr) ✓/✗`, `bwrap ✓/✗` (slot backend only), Moltskin
+  `Moltskin {ver}` when the local manager answers `/api/v1/health`
+  (localhost manager-port, never starts the service), else `Moltskin ✓`
+  when installed (binary on PATH or non-empty data dir,
+  `_overview_dep_flags`) and `Moltskin ✗` when missing — never an
+  online/offline label. Then SMS balance (`接码 ¥x.00` via smszaoci
+  `/api/session` login, warns when below price_fen), app version/date,
+  account-ops script date. Terminology: Moltskin keeps its product name,
+  `resume_backend=herdr` as "续跑" (enum labels),
   and slot proxy mode `shared` as "共享出口" (shared egress, NOT shared
   conversation — sessions are controlled by `share_sessions`). The Accounts
   section header row (`账号 ───`) is pinned at `content_top`; rows scroll

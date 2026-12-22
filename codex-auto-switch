@@ -812,8 +812,12 @@ _STR = {
         "dash_account_ops_missing": "账号管理 未安装",
         "dash_isolation": "隔离 {method}",
         "dash_moltskin_up": "Moltskin {ver}",
-        "dash_moltskin_loading": "Moltskin …",
-        "dash_moltskin_down": "Moltskin 离线",
+        "dash_moltskin_ok": "Moltskin ✓",
+        "dash_moltskin_missing": "Moltskin ✗",
+        "dash_deps_loading": "依赖 …",
+        "dash_dep_ok": "{name} ✓",
+        "dash_dep_missing": "{name} ✗",
+        "dash_dep_herdr": "续跑(herdr)",
         "dash_sms_balance": "接码 ¥{amount:.2f}",
         "dash_sms_loading": "接码 …",
         "dash_sms_unconfigured": "接码 未配置",
@@ -1049,8 +1053,12 @@ _STR = {
         "dash_account_ops_missing": "account mgmt n/a",
         "dash_isolation": "isolation {method}",
         "dash_moltskin_up": "Moltskin {ver}",
-        "dash_moltskin_loading": "Moltskin …",
-        "dash_moltskin_down": "Moltskin down",
+        "dash_moltskin_ok": "Moltskin ✓",
+        "dash_moltskin_missing": "Moltskin ✗",
+        "dash_deps_loading": "deps …",
+        "dash_dep_ok": "{name} ✓",
+        "dash_dep_missing": "{name} ✗",
+        "dash_dep_herdr": "resume(herdr)",
         "dash_sms_balance": "SMS ¥{amount:.2f}",
         "dash_sms_loading": "SMS …",
         "dash_sms_unconfigured": "SMS n/a",
@@ -9935,8 +9943,28 @@ _OVERVIEW_EXT = {"ts": 0.0, "data": None, "thread": None}
 _OVERVIEW_EXT_TTL = 60.0
 
 
+def _overview_dep_flags():
+    """Installed/available checks for the overview 环境 row (no network)."""
+    def _has(cmd):
+        try:
+            return bool(shutil.which(cmd))
+        except Exception:
+            return False
+    d = _moltskin_data_dir()
+    try:
+        ms_data = d.exists() and any(d.iterdir())
+    except Exception:
+        ms_data = d.exists()
+    return {"cc-switch": _has("cc-switch"),
+            "codex": _has("codex"),
+            "herdr": _has("herdr"),
+            "bwrap": _has("bwrap"),
+            "moltskin": (_has("moltskin") or ms_data)}
+
+
 def _overview_external_probe():
     return {"moltskin": _probe_moltskin_status(),
+            "deps": _overview_dep_flags(),
             "sms": _probe_sms_balance()}
 
 
@@ -14234,8 +14262,10 @@ def run_tui():
             capacity in full-window units, earliest recovery; 建议 =
             prioritized advice (no shortcut hints for disabled/shelved);
             检测 = degrade-check script update date + configured method;
-            环境 = account-ops script date, app version/date, isolation method,
-            Moltskin health and SMS balance.
+            环境 = dependency readiness (cc-switch/codex/续跑(herdr)/bwrap ✓ or
+            ✗, Moltskin version or ✓/✗ — installed check, not online/offline) +
+            isolation method + SMS balance + app version/date + account-ops
+            script date.
             """
             pool = [q for q in results if not is_archived(q, cfg_now)]
             total = len(pool)
@@ -14460,25 +14490,33 @@ def run_tui():
             line4 = _row(_lbls[3], check_cells)
 
             env_cells = []
-            _ops_date = _script_update_date(_relogin_script_path())
-            if _ops_date:
-                env_cells.append((s("dash_account_ops", cfg_now).format(date=_ops_date),
-                                  theme.muted))
+            _ext = _overview_external_status()
+            _deps = _ext.get("deps")
+            _ms = _ext.get("moltskin")
+            if isinstance(_deps, dict):
+                # Dependency readiness (installed/missing), not online/offline:
+                # shows which environment pieces the features need are present.
+                _slot_backend_now = _is_slot_backend(cfg_now)
+                for _dk in ("cc-switch", "codex", "herdr", "bwrap"):
+                    if _dk == "bwrap" and not _slot_backend_now:
+                        continue
+                    _nm = s("dash_dep_herdr", cfg_now) if _dk == "herdr" else _dk
+                    if _deps.get(_dk):
+                        env_cells.append((s("dash_dep_ok", cfg_now).format(name=_nm), theme.ok))
+                    else:
+                        env_cells.append((s("dash_dep_missing", cfg_now).format(name=_nm), theme.warn))
+                _ms_inst = bool(_deps.get("moltskin")) or (isinstance(_ms, dict) and _ms.get("ok"))
+                if not _ms_inst:
+                    env_cells.append((s("dash_moltskin_missing", cfg_now), theme.warn))
+                elif isinstance(_ms, dict) and _ms.get("ok") and _ms.get("version"):
+                    env_cells.append((s("dash_moltskin_up", cfg_now).format(
+                        ver=_ms.get("version")), theme.ok))
+                else:
+                    env_cells.append((s("dash_moltskin_ok", cfg_now), theme.ok))
             else:
-                env_cells.append((s("dash_account_ops_missing", cfg_now), theme.warn))
-            env_cells.append((f"codex-auto-switch {_app_version_label()}", theme.muted))
+                env_cells.append((s("dash_deps_loading", cfg_now), theme.muted))
             env_cells.append((s("dash_isolation", cfg_now).format(
                 method=_isolation_overview_method(cfg_now)), theme.muted))
-            _ext = _overview_external_status()
-            _ms = _ext.get("moltskin")
-            if isinstance(_ms, dict):
-                if _ms.get("ok"):
-                    env_cells.append((s("dash_moltskin_up", cfg_now).format(
-                        ver=_ms.get("version") or "?"), theme.ok))
-                else:
-                    env_cells.append((s("dash_moltskin_down", cfg_now), theme.warn))
-            else:
-                env_cells.append((s("dash_moltskin_loading", cfg_now), theme.muted))
             _sms = _ext.get("sms")
             if isinstance(_sms, dict):
                 if _sms.get("ok"):
@@ -14494,6 +14532,13 @@ def run_tui():
                     env_cells.append((s("dash_sms_error", cfg_now), theme.warn))
             else:
                 env_cells.append((s("dash_sms_loading", cfg_now), theme.muted))
+            env_cells.append((f"codex-auto-switch {_app_version_label()}", theme.muted))
+            _ops_date = _script_update_date(_relogin_script_path())
+            if _ops_date:
+                env_cells.append((s("dash_account_ops", cfg_now).format(date=_ops_date),
+                                  theme.muted))
+            else:
+                env_cells.append((s("dash_account_ops_missing", cfg_now), theme.warn))
             line5 = _row(_lbls[4], env_cells)
             return [line0, line1, line2, line3, line4, line5]
 
