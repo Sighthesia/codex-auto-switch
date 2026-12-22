@@ -1,0 +1,330 @@
+"""Fake-curses TUI tests for the two-tab layout and Accounts-tab advice board.
+
+Covers:
+- Actions tab removed: only Accounts/Settings tabs, Settings hosts account-ops
+  and system/service rows, `3` no longer switches tabs.
+- Advice overview: availability chips, switch advice, expired/marked/shelved
+  hints, exhausted-pool recovery, healthy state, narrow + English rendering.
+- Per-account unflag (`u`) removed from the Accounts tab: key does nothing and
+  no longer appears in the key bar.
+- `G` batch re-login of all expired accounts (`--auto --all`), and its
+  no-expired message.
+"""
+import importlib.machinery
+import importlib.util
+import json
+import os
+import sys
+import tempfile
+import time
+import types
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+_tmp = Path(tempfile.mkdtemp(prefix="cas-tui-dashboard-test-"))
+os.environ["CODEX_AUTO_SWITCH_STATE_DIR"] = str(_tmp / "state")
+os.environ["CODEX_AUTO_SWITCH_CONFIG"] = str(_tmp / "config.json")
+
+loader = importlib.machinery.SourceFileLoader("cas_dash", str(ROOT / "codex-auto-switch"))
+spec = importlib.util.spec_from_loader("cas_dash", loader)
+cas = importlib.util.module_from_spec(spec)
+loader.exec_module(cas)
+cas.log = lambda *a, **k: None
+cas.DRY_RUN = False
+cas.CC_DB = _tmp / "missing-cc-switch.db"
+cas._is_slot_backend = lambda *a, **k: False
+
+PROVIDERS = [("a1", "One"), ("a2", "Two"), ("a3", "Three"),
+             ("a4", "Four"), ("a5", "Five"), ("a6", "Six")]
+EMAILS = {"a1": "one@example.com", "a2": "two@example.com",
+          "a3": "three@example.com", "a4": "four@example.com",
+          "a5": "five@example.com", "a6": "six@example.com"}
+CURRENT = {"pid": "a1"}
+cas.official_providers = lambda: list(PROVIDERS)
+cas.account_email = lambda pid, name="": EMAILS.get(pid, name or pid)
+cas.account_profile = lambda pid, name="": {
+    "email": EMAILS.get(pid, ""), "plan": "plus", "login_at": None, "providers": 1}
+cas.current_provider_id = lambda: CURRENT["pid"]
+
+fake_script = _tmp / "fake-relogin.py"
+fake_script.write_text("# fake\n", encoding="utf-8")
+cas._relogin_script_path = lambda: fake_script
+cas._script_schema = lambda script: None
+cas._script_config_args = lambda sch, cfg: []
+
+relogin_calls = []
+def fake_run_streaming(holder, argv, input_text=None, timeout=1800, env=None, pass_fds=()):
+    relogin_calls.append(list(argv))
+    holder["lines"] = ["✓ 已重新登录 expired@example.com"]
+    holder["stage"] = "✓ 已重新登录 expired@example.com"
+    holder["rc"] = 0
+    return 0
+cas._run_streaming = fake_run_streaming
+
+single_quota_calls = []
+def fake_single_quota_worker(holder, provider_id):
+    single_quota_calls.append(provider_id)
+    holder["result"] = {"id": provider_id, "name": "", "ok": True,
+                        "five": 10.0, "seven": 20.0, "resets5": None,
+                        "resets7": None, "queried_at": time.time()}
+cas._single_quota_worker = fake_single_quota_worker
+
+CFG = Path(os.environ["CODEX_AUTO_SWITCH_CONFIG"])
+STATE = Path(os.environ["CODEX_AUTO_SWITCH_STATE_DIR"])
+STATE.mkdir(parents=True, exist_ok=True)
+now0 = time.time()
+# Acct a4 carries an auto-disable mark; a5 is shelved.
+BASE_ACCOUNTS = {
+    "a4": {"enabled": False, "disabled_reason": "degraded", "disabled_at": now0 - 600},
+    "a5": {"shelved": True, "shelved_at": now0 - 1200},
+}
+
+
+def write_cfg(lang="zh", accounts=None):
+    CFG.write_text(json.dumps({
+        "language": lang, "quota_cache_ttl_sec": 3600,
+        "account_backend": "cc-switch",
+        "accounts": BASE_ACCOUNTS if accounts is None else accounts,
+    }, ensure_ascii=False), encoding="utf-8")
+
+
+def mk_row(pid, cur, ok, five, seven, error=None, resets5=None):
+    return {"id": pid, "name": pid, "email": EMAILS[pid], "plan": "Plus",
+            "login_at": None, "providers": 1, "current": cur, "ok": ok,
+            "five": five, "seven": seven, "resets5": resets5, "resets7": None,
+            "error": error, "queried_at": now0 - 60}
+
+
+def write_snapshot(results, candidates):
+    snap = {"saved_at": time.time(), "valid_until": time.time() + 3600,
+            "queried_at_max": time.time() - 60, "candidates": candidates,
+            "results": results}
+    cas.QUOTA_CACHE_FILE.write_text(json.dumps(snap, ensure_ascii=False), encoding="utf-8")
+
+
+MIXED = [
+    mk_row("a1", True, True, 88.0, 40.0),
+    mk_row("a2", False, True, 20.0, 30.0),
+    mk_row("a3", False, False, None, None, "Refresh Token 失效或已过期"),
+    mk_row("a4", False, True, 10.0, 10.0),
+    mk_row("a5", False, True, 5.0, 5.0),
+    mk_row("a6", False, True, 30.0, 30.0),
+]
+HEALTHY = [mk_row("a1", True, True, 10.0, 20.0)]
+EXHAUSTED = [
+    mk_row("a1", True, True, 100.0, 50.0, resets5="2026-12-22T23:59:00+08:00"),
+    mk_row("a2", False, True, 100.0, 50.0, resets5="2026-12-22T23:59:00+08:00"),
+]
+
+KEYS = {"KEY_DOWN": 258, "KEY_UP": 259, "KEY_LEFT": 260, "KEY_RIGHT": 261,
+        "KEY_HOME": 262, "KEY_BACKSPACE": 263, "KEY_DC": 264, "KEY_NPAGE": 266,
+        "KEY_PPAGE": 267, "KEY_END": 360, "KEY_ENTER": 343, "KEY_MOUSE": 341,
+        "KEY_RESIZE": 410}
+
+
+class FakeScr:
+    def __init__(self, w, h, script):
+        self.W, self.H = w, h
+        self._script = list(script)
+        self._wait_until = None
+        self.cells = [[" "] * w for _ in range(h)]
+
+    def getmaxyx(self):
+        return self.H, self.W
+
+    def erase(self):
+        self.cells = [[" "] * self.W for _ in range(self.H)]
+
+    def clearok(self, flag=True):
+        pass
+
+    def move(self, y, x):
+        pass
+
+    def addstr(self, y, x, text, attr=0):
+        if y < 0 or y >= self.H:
+            return
+        col = x
+        for ch in str(text):
+            if col >= self.W:
+                break
+            self.cells[y][col] = ch
+            cw = 2 if ord(ch) > 0x2E7F else 1
+            if cw == 2 and col + 1 < self.W:
+                self.cells[y][col + 1] = ""
+            col += cw
+
+    def refresh(self):
+        SNAPSHOTS.append([list(r) for r in self.cells])
+
+    def timeout(self, ms):
+        pass
+
+    def get_wch(self):
+        return self.getch()
+
+    def getch(self):
+        if not self._script:
+            return -1
+        item = self._script[0]
+        if item[0] == "WAIT":
+            if self._wait_until is None:
+                self._wait_until = time.time() + item[1]
+            if time.time() < self._wait_until:
+                time.sleep(0.02)
+                return -1
+            self._script.pop(0)
+            self._wait_until = None
+            return self.getch()
+        self._script.pop(0)
+        return item[0]
+
+
+SNAPSHOTS = []
+fake = types.ModuleType("curses")
+for _k, _v in KEYS.items():
+    setattr(fake, _k, _v)
+fake.ALL_MOUSE_EVENTS = 0
+for _nm in ("BUTTON1_CLICKED", "BUTTON1_PRESSED", "BUTTON4_PRESSED", "BUTTON5_PRESSED"):
+    setattr(fake, _nm, 0)
+fake.COLOR_GREEN, fake.COLOR_RED, fake.COLOR_YELLOW, fake.COLOR_CYAN = 1, 2, 3, 4
+fake.A_BOLD, fake.A_DIM, fake.A_REVERSE = 1, 2, 4
+fake.error = Exception
+fake.use_default_colors = lambda: None
+fake.init_pair = lambda pair, fg=None, bg=None: pair << 8
+fake.color_pair = lambda n: n << 8
+fake.curs_set = lambda n: None
+fake.mousemask = lambda m: 0
+fake.getmouse = lambda: (0, 0, 0, 0, 0)
+sys.modules["curses"] = fake
+
+
+class _TTYProxy:
+    def __init__(self, real):
+        self._real = real
+
+    def isatty(self):
+        return True
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+
+def run_session(w, h, script):
+    """Run one TUI session; returns the last rendered frame's text rows."""
+    SNAPSHOTS.clear()
+    scr = FakeScr(w, h, script)
+    fake.wrapper = lambda fn, _scr=scr: fn(_scr)
+    real_out, real_in = sys.stdout, sys.stdin
+    sys.stdout = _TTYProxy(real_out)
+    sys.stdin = _TTYProxy(real_in)
+    try:
+        rc = cas.run_tui()
+    finally:
+        sys.stdout, sys.stdin = real_out, real_in
+    assert rc == 0, rc
+    assert SNAPSHOTS, "no TUI frame captured"
+    frame = SNAPSHOTS[-1]
+    return ["".join(row).rstrip() for row in frame]
+
+
+def find_row(rows, needle):
+    for i, r in enumerate(rows):
+        if needle in r:
+            return i, r
+    raise AssertionError(f"row containing {needle!r} not found in:\n" + "\n".join(rows))
+
+
+# ---- 1. mixed pool: dashboard, removed Actions tab, removed unflag key ----
+write_cfg("zh")
+write_snapshot(MIXED, ["a2", "a6"])
+rows = run_session(110, 24, [("WAIT", 0.35), (ord("q"), 0.0)])
+header = rows[0]
+assert "账号" in header and "设置" in header, header
+assert "操作" not in header, header
+# dashboard rows sit right under the tab bar
+dash1 = rows[2]
+dash2 = rows[3]
+for piece in ("建议总览", "可用 3/6", "失效 1", "异常停用 1", "静置 1"):
+    assert piece in dash1, (piece, dash1)
+assert "建议切换到 two@example.com" in dash2, dash2
+assert "当前 5h 剩 12%" in dash2 and "对方 80%" in dash2, dash2
+assert "1 个账号登录失效" in dash2 and "G 全部" in dash2, dash2
+_, sec_row = find_row(rows, "下选 two@example.com")
+assert "账号" in sec_row, sec_row
+keybar = rows[-1]
+assert "a 新增" in keybar and "g 重登录" in keybar and "G 全部重登" in keybar, keybar
+assert "取消标记" not in keybar and " u " not in keybar, keybar
+
+# ---- 2. `u` no longer unflags the selected marked account ----------------
+write_snapshot(MIXED, ["a2", "a6"])
+rows = run_session(100, 24, [("WAIT", 0.25),
+                             (KEYS["KEY_DOWN"], 0.0), (KEYS["KEY_DOWN"], 0.0),
+                             (KEYS["KEY_DOWN"], 0.0), (ord("u"), 0.05),
+                             ("WAIT", 0.1), (ord("q"), 0.0)])
+_, focus_row = find_row(rows, "four@example.com")
+assert focus_row.startswith("▌"), focus_row
+cfg_after = json.loads(CFG.read_text(encoding="utf-8"))
+a4 = cfg_after["accounts"]["a4"]
+assert a4.get("enabled") is False and a4.get("disabled_reason") == "degraded", a4
+assert "已启用" not in "\n".join(rows), "\n".join(rows[-4:])
+
+# ---- 3. Settings tab hosts account-ops + system/service rows -------------
+write_cfg("zh")
+rows = run_session(110, 34, [("WAIT", 0.3), (ord("2"), 0.05), ("WAIT", 0.1),
+                             (KEYS["KEY_END"], 0.05), ("WAIT", 0.15),
+                             (ord("q"), 0.0)])
+header = rows[0]
+assert "账号" in header and "设置" in header and "操作" not in header, header
+text = "\n".join(rows)
+for piece in ("账号维护", "账号脚本", "系统与服务", "服务启停", "自启动方案",
+              "检查更新", "配置路径"):
+    assert piece in text, (piece, text)
+assert "fake-relogin.py" in text, text
+# `3` is no longer a tab shortcut: pressing it keeps Settings open
+rows = run_session(110, 24, [("WAIT", 0.3), (ord("2"), 0.05), ("WAIT", 0.05),
+                             (ord("3"), 0.05), ("WAIT", 0.1), (ord("q"), 0.0)])
+assert "系统与服务" in "\n".join(rows) or "切号与续跑" in "\n".join(rows), rows[0]
+
+# ---- 4. Narrow + English dashboard rendering ------------------------------
+write_snapshot(MIXED, ["a2", "a6"])
+rows = run_session(80, 24, [("WAIT", 0.35), (ord("q"), 0.0)])
+dash2 = rows[3]
+assert "建议切换到 two@example.com" in dash2, dash2
+assert "…" not in dash2, dash2  # width-aware packing, no clipped half-phrase
+
+write_cfg("en")
+rows = run_session(110, 24, [("WAIT", 0.35), (ord("q"), 0.0)])
+assert "Advice" in rows[2] and "avail 3/6" in rows[2], rows[2]
+assert "expired 1" in rows[2] and "auto-off 1" in rows[2], rows[2]
+assert "Switch to two@example.com" in rows[3], rows[3]
+
+# ---- 5. healthy and exhausted pool advice ---------------------------------
+write_cfg("zh")
+write_snapshot(HEALTHY, [])
+rows = run_session(100, 24, [("WAIT", 0.35), (ord("q"), 0.0)])
+assert "建议总览" in rows[2] and "可用 1/1" in rows[2], rows[2]
+assert "当前账号可用，无需操作" in rows[3], rows[3]
+
+write_snapshot(EXHAUSTED, [])
+rows = run_session(100, 24, [("WAIT", 0.35), (ord("q"), 0.0)])
+assert "可用 0/2" in rows[2], rows[2]
+assert "池内暂无可用账号" in rows[3] and "恢复" in rows[3], rows[3]
+
+# ---- 6. `G` re-logs in all expired accounts; no-op message when none ------
+write_cfg("zh")
+write_snapshot(MIXED, ["a2", "a6"])
+relogin_calls.clear()
+rows = run_session(100, 24, [("WAIT", 0.3), (ord("G"), 0.05),
+                             ("WAIT", 0.35), (ord("q"), 0.0)])
+assert len(relogin_calls) == 1, relogin_calls
+argv = relogin_calls[0]
+assert "--auto" in argv and "--all" in argv and "--account" not in argv, argv
+write_snapshot(HEALTHY, [])
+relogin_calls.clear()
+rows = run_session(100, 24, [("WAIT", 0.3), (ord("G"), 0.05),
+                             ("WAIT", 0.15), (ord("q"), 0.0)])
+assert not relogin_calls, relogin_calls
+assert "没有失效账号" in "\n".join(rows), "\n".join(rows[-4:])
+
+print("ALL TUI ADVICE DASHBOARD TESTS PASSED")

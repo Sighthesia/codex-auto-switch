@@ -681,7 +681,6 @@ _STR = {
         "path_missing": "未找到",
         "row_version": "版本", "row_autostart": "自启动方案",
         "row_check_update": "检查更新", "row_service_toggle": "服务启停",
-        "row_account_ops": "账号维护",
         "relogin_hint": "按 Enter 自动重登录",
         "relogin_running": "正在自动重登录…",
         "relogin_running_one": "正在重登录 {email}…",
@@ -695,10 +694,6 @@ _STR = {
         "relogin_done": "重登录完成：{summary}",
         "relogin_failed": "重登录失败: {err}",
         "relogin_missing": "未找到重登录脚本 codex-auto-switch-relogin",
-        "row_degrade_check": "降智检测",
-        "degrade_hint": "Enter 或 d 检测当前账号（旗舰+luna 对照）并看结果",
-        "row_degrade_result": "检测结果",
-        "degrade_result_hint": "Enter 或 v 查看最近一次详情",
         "degrade_result_none": "暂无检测结果",
         "row_degrade_concurrency": "并发",
         "degrade_conc_running": "检测中",
@@ -722,7 +717,7 @@ _STR = {
         "ev_badge_event": "· 事件",
         "target_add_account": "新增账号",
         "add_slot_label": "新增账号", "add_slot_hint": "Enter 输入 邮箱---密码---2FA密钥",
-        "keys_addslot": [("Enter", "新增"), ("Tab/1-3", "切页"), ("q", "退出")],
+        "keys_addslot": [("Enter", "新增"), ("Tab/1-2", "切页"), ("q", "退出")],
         "add_hint": "按 Enter 粘贴凭据",
         "add_prompt": "新增账号（邮箱---密码---2FA密钥）: ",
         "add_running": "正在新增账号…（如遇人工验证请在浏览器窗口完成）",
@@ -761,7 +756,6 @@ _STR = {
         "footer_help": "↑↓ 选择 · PgUp/PgDn 翻页 · 空格 开关/启用 · i 详情 · Enter 编辑/切换 · p 置顶 · x 归档账号 · ←→ 调节 · S 会话 · d 降智检测 · v 检测结果 · r 查询选中 · R 全部查询 · q 退出",
         "saved": "{label} 已保存", "edit_cancelled": "已取消编辑", "updated": "{label} 已更新",
         "enabled_done": "{email} 已启用", "disabled_done": "{email} 已停用",
-        "unflagged_done": "{email} 已取消标记",
         "pin_updated": "置顶已更新",
         "checking_update": "正在检查更新…", "check_done": "检查完成（无结果）",
         "enabled": "启用", "disabled": "停用",
@@ -780,7 +774,7 @@ _STR = {
         "snap_info": "上次查询: {queried} · 缓存至下次重置 {valid} 前有效",
         "snap_valid": "缓存至 {valid}",
         "pol_merge_sessions": "自动合并会话",
-        "sec_accounts": "账号", "sec_actions": "操作", "sec_info": "信息", "sec_settings": "设置",
+        "sec_accounts": "账号", "sec_info": "信息", "sec_settings": "设置",
         "col_plan": "订阅", "reset_past": "已过",
         "rel_just_now": "刚刚", "rel_min_ago": "{n} 分钟前", "rel_hour_ago": "{n} 小时前", "rel_day_ago": "{n} 天前",
         "login_date_zh": "{m}月{d}日登录", "login_date_en": "Signed in {mon} {d}",
@@ -790,15 +784,11 @@ _STR = {
         "plan_business_lite": "Business Lite", "plan_business": "Business", "plan_enterprise": "Enterprise",
         "tip_merge_off": "提示：开启「自动合并会话」可跨账号显示会话（或按 S 查找）。",
         "merge_on_msg": "自动合并已开启：下次切号后自动合并已关闭的会话（打开中的跳过）。",
-        "pool_avail_meta": "{avail}/{total} 可用",
         "pool_next_meta": "下选 {email}",
         "hdr_current": "当前",
-        "tab_accounts": "账号", "tab_actions": "操作", "tab_settings": "设置",
+        "tab_accounts": "账号", "tab_settings": "设置",
         "sec_settings_core": "切号与续跑", "sec_settings_degrade": "降智检测",
-        "sec_acct_actions": "账号操作", "sec_sys_actions": "系统与服务",
-        "target_current": "当前 · {email}",
-        "target_current_only": "当前账号",
-        "target_all_expired": "所有失效账号 ({n})",
+        "sec_account_ops": "账号维护", "sec_sys_actions": "系统与服务",
         "confirm_check_switch": "切换到 {email} 并检测？ [y/N]",
         "check_cancelled": "已取消检测",
         "check_records_count": "{n} 条记录",
@@ -806,20 +796,39 @@ _STR = {
         "banner_waiting": "⏳ {n} 个会话等待额度恢复 · 最早 {when}",
         "banner_waiting_simple": "⏳ {n} 个会话等待额度恢复",
         "banner_resuming": "↻ {n} 个会话正在自动续跑",
-        "keys_account": [("Tab/1-3", "切页"), ("Enter", "切换"), ("a", "新增"), ("g", "重登录"), ("Space", "启停"), ("i", "详情"), ("u", "取消标记"), ("p", "置顶"), ("←→", "优先级"),
+        "dash_title": "建议总览",
+        "dash_avail": "可用 {n}/{total}",
+        "dash_expired": "失效 {n}",
+        "dash_marked": "异常停用 {n}",
+        "dash_shelved": "静置 {n}",
+        "dash_pending": "新增中 {n}",
+        "dash_conc": "并发 {pair}",
+        "dash_loading": "额度加载中…",
+        "dash_adv_empty": "还没有账号，按 a 新增",
+        "dash_adv_ok": "当前账号可用，无需操作",
+        "dash_adv_switch_low": "建议切换到 {email}（当前 5h 剩 {cur}%，对方 {best}%）",
+        "dash_adv_switch_down": "当前账号不可用，建议切换到 {email}（5h 剩 {best}%）",
+        "dash_adv_low_no_alt": "当前账号 5h 仅剩 {cur}%，暂无更优替代",
+        "dash_adv_no_usable": "池内暂无可用账号",
+        "dash_adv_no_usable_until": "池内暂无可用账号（最早 {when} 恢复）",
+        "dash_adv_expired": "{n} 个账号登录失效（g 重登录 · G 全部）",
+        "dash_adv_marked": "{n} 个账号异常停用（Space 启用）",
+        "dash_adv_nodata": "{n} 个账号无额度数据（r 刷新）",
+        "dash_adv_shelved": "{n} 个账号已静置（z/g 恢复）",
+        "dash_adv_pending": "{n} 个新增已暂停（Enter 继续）",
+        "keys_account": [("Tab/1-2", "切页"), ("Enter", "切换"), ("a", "新增"), ("g", "重登录"), ("G", "全部重登"), ("Space", "启停"), ("i", "详情"), ("p", "置顶"), ("←→", "优先级"),
                          ("r/R", "刷新"), ("z", "静置"), ("x", "归档"), ("d/v", "检测"), ("S", "会话"), ("L", "事件"), ("q", "退出")],
-        "keys_account_expired": [("Tab/1-3", "切页"), ("g", "重登录"), ("a", "新增"), ("z", "静置"), ("Enter", "切换"), ("Space", "启停"), ("i", "详情"), ("u", "取消标记"),
+        "keys_account_expired": [("Tab/1-2", "切页"), ("g", "重登录"), ("G", "全部重登"), ("a", "新增"), ("z", "静置"), ("Enter", "切换"), ("Space", "启停"), ("i", "详情"),
                                  ("p", "置顶"), ("←→", "优先级"), ("r/R", "刷新"), ("x", "归档"), ("d/v", "检测"),
                                  ("S", "会话"), ("L", "事件"), ("q", "退出")],
-        "keys_account_shelved": [("Tab/1-3", "切页"), ("z/g", "取消静置"), ("a", "新增"), ("Enter", "切换"), ("Space", "启停"), ("i", "详情"), ("u", "取消标记"),
+        "keys_account_shelved": [("Tab/1-2", "切页"), ("z/g", "取消静置"), ("a", "新增"), ("Enter", "切换"), ("Space", "启停"), ("i", "详情"),
                                  ("p", "置顶"), ("←→", "优先级"), ("r/R", "刷新"), ("x", "归档"), ("d/v", "检测"),
                                  ("S", "会话"), ("L", "事件"), ("q", "退出")],
-        "keys_pending": [("Tab/1-3", "切页"), ("Enter", "继续"), ("x", "删占位"), ("q", "退出")],
-        "keys_setting": [("Tab/1-3", "切页"), ("Space/Enter", "切换"), ("←→", "调整"), ("r/R", "刷新"),
+        "keys_pending": [("Tab/1-2", "切页"), ("Enter", "继续"), ("x", "删占位"), ("q", "退出")],
+        "keys_setting": [("Tab/1-2", "切页"), ("Space/Enter", "切换"), ("←→", "调整"), ("r/R", "刷新"),
                          ("d/v", "检测"), ("S", "会话"), ("L", "事件"), ("q", "退出")],
-        "keys_action": [("Tab/1-3", "切页"), ("Enter", "执行"), ("r/R", "刷新"), ("d/v", "检测"), ("S", "会话"), ("L", "事件"), ("q", "退出")],
-        "keys_action_target": [("Tab/1-3", "切页"), ("Enter", "执行"), ("←→", "选对象"), ("r/R", "刷新"), ("S", "会话"), ("L", "事件"), ("q", "退出")],
-        "keys_info": [("Tab/1-3", "切页"), ("↑↓", "选择"), ("r/R", "刷新"), ("d/v", "检测"), ("S", "会话"), ("L", "事件"), ("q", "退出")],
+        "keys_action": [("Tab/1-2", "切页"), ("Enter", "执行"), ("r/R", "刷新"), ("d/v", "检测"), ("S", "会话"), ("L", "事件"), ("q", "退出")],
+        "keys_info": [("Tab/1-2", "切页"), ("↑↓", "选择"), ("r/R", "刷新"), ("d/v", "检测"), ("S", "会话"), ("L", "事件"), ("q", "退出")],
         "keys_overlay_result": [("↑↓/jk", "移动"), ("Enter", "展收"), ("y", "复制"), ("m", "打码"), ("o", "文件夹"),
                                 ("Tab", "下条"), ("e", "全展"), ("PgUp/PgDn", "翻页"), ("Esc", "返回")],
         "keys_overlay_detail": [("↑↓/jk", "滚动"), ("PgUp/PgDn", "翻页"), ("Home/End", "首尾"), ("Esc/i", "返回")],
@@ -877,7 +886,6 @@ _STR = {
         "path_missing": "not found",
         "row_version": "Version", "row_autostart": "Autostart",
         "row_check_update": "Check updates", "row_service_toggle": "Service",
-        "row_account_ops": "Account ops",
         "relogin_hint": "Press Enter to run",
         "relogin_running": "Re-logging in…",
         "relogin_running_one": "Re-logging in {email}…",
@@ -891,10 +899,6 @@ _STR = {
         "relogin_done": "Re-login finished: {summary}",
         "relogin_failed": "Re-login failed: {err}",
         "relogin_missing": "Re-login helper codex-auto-switch-relogin not found",
-        "row_degrade_check": "Degrade check",
-        "degrade_hint": "Enter or d: check current account (flagship + luna) + results",
-        "row_degrade_result": "Check results",
-        "degrade_result_hint": "Enter or v: latest result details",
         "degrade_result_none": "No check result yet",
         "row_degrade_concurrency": "Concurrency",
         "degrade_conc_running": "checking",
@@ -918,7 +922,7 @@ _STR = {
         "ev_badge_event": "· event",
         "target_add_account": "Add account",
         "add_slot_label": "Add account", "add_slot_hint": "Enter for email---password---2FA",
-        "keys_addslot": [("Enter", "add"), ("Tab/1-3", "tabs"), ("q", "quit")],
+        "keys_addslot": [("Enter", "add"), ("Tab/1-2", "tabs"), ("q", "quit")],
         "add_hint": "Enter credential",
         "add_prompt": "Add account (email---password---2FA): ",
         "add_running": "Adding account… (finish any verification in the browser)",
@@ -957,7 +961,6 @@ _STR = {
         "footer_help": "↑↓ select · PgUp/PgDn page · Space toggle · i detail · Enter edit/switch · p pin · x archive account · ←→ adjust · S sessions · d degrade check · v check result · r query selected · R query all · q quit",
         "saved": "{label} saved", "edit_cancelled": "Edit cancelled", "updated": "{label} updated",
         "enabled_done": "{email} enabled", "disabled_done": "{email} disabled",
-        "unflagged_done": "{email} unmarked",
         "pin_updated": "Pin updated",
         "checking_update": "Checking for updates…", "check_done": "Check finished (no result)",
         "enabled": "Enabled", "disabled": "Disabled",
@@ -976,7 +979,7 @@ _STR = {
         "snap_info": "Last queried: {queried} · cached until next reset {valid}",
         "snap_valid": "cached to {valid}",
         "pol_merge_sessions": "Auto-merge sessions",
-        "sec_accounts": "Accounts", "sec_actions": "Actions", "sec_info": "Info", "sec_settings": "Settings",
+        "sec_accounts": "Accounts", "sec_info": "Info", "sec_settings": "Settings",
         "col_plan": "Plan", "reset_past": "past",
         "rel_just_now": "just now", "rel_min_ago": "{n} min ago", "rel_hour_ago": "{n} h ago", "rel_day_ago": "{n} d ago",
         "login_date_zh": "{m}月{d}日登录", "login_date_en": "Signed in {mon} {d}",
@@ -986,15 +989,11 @@ _STR = {
         "plan_business_lite": "Business Lite", "plan_business": "Business", "plan_enterprise": "Enterprise",
         "tip_merge_off": "Tip: enable Auto-merge sessions to share sessions across accounts (or press S).",
         "merge_on_msg": "Auto-merge on: closed sessions will merge after the next switch (open ones skipped).",
-        "pool_avail_meta": "{avail}/{total} available",
         "pool_next_meta": "next {email}",
         "hdr_current": "Current",
-        "tab_accounts": "Accounts", "tab_actions": "Actions", "tab_settings": "Settings",
+        "tab_accounts": "Accounts", "tab_settings": "Settings",
         "sec_settings_core": "Switch & Resume", "sec_settings_degrade": "Degrade Check",
-        "sec_acct_actions": "Account Actions", "sec_sys_actions": "System & Service",
-        "target_current": "Current · {email}",
-        "target_current_only": "Current account",
-        "target_all_expired": "All expired accounts ({n})",
+        "sec_account_ops": "Account Ops", "sec_sys_actions": "System & Service",
         "confirm_check_switch": "Switch to {email} and check? [y/N]",
         "check_cancelled": "Check cancelled",
         "check_records_count": "{n} record(s)",
@@ -1002,20 +1001,39 @@ _STR = {
         "banner_waiting": "⏳ {n} session(s) waiting for quota · earliest {when}",
         "banner_waiting_simple": "⏳ {n} session(s) waiting for quota",
         "banner_resuming": "↻ {n} session(s) auto-resuming",
-        "keys_account": [("Tab/1-3", "tabs"), ("Enter", "switch"), ("a", "add"), ("g", "re-login"), ("Space", "toggle"), ("i", "detail"), ("u", "unflag"), ("p", "pin"), ("←→", "priority"),
+        "dash_title": "Advice",
+        "dash_avail": "avail {n}/{total}",
+        "dash_expired": "expired {n}",
+        "dash_marked": "auto-off {n}",
+        "dash_shelved": "shelved {n}",
+        "dash_pending": "adding {n}",
+        "dash_conc": "conc {pair}",
+        "dash_loading": "Loading quota…",
+        "dash_adv_empty": "No accounts yet — press a to add",
+        "dash_adv_ok": "Current account is fine — no action needed",
+        "dash_adv_switch_low": "Switch to {email} (current 5h left {cur}%, theirs {best}%)",
+        "dash_adv_switch_down": "Current account unavailable — switch to {email} (5h left {best}%)",
+        "dash_adv_low_no_alt": "Current account 5h left {cur}% — no better alternative",
+        "dash_adv_no_usable": "No usable accounts",
+        "dash_adv_no_usable_until": "No usable accounts (earliest recovery {when})",
+        "dash_adv_expired": "{n} login expired (g re-login · G all)",
+        "dash_adv_marked": "{n} auto-disabled (Space to enable)",
+        "dash_adv_nodata": "{n} with no quota data (r refresh)",
+        "dash_adv_shelved": "{n} shelved (z/g restore)",
+        "dash_adv_pending": "{n} add(s) paused (Enter resume)",
+        "keys_account": [("Tab/1-2", "tabs"), ("Enter", "switch"), ("a", "add"), ("g", "re-login"), ("G", "all expired"), ("Space", "toggle"), ("i", "detail"), ("p", "pin"), ("←→", "priority"),
                          ("r/R", "refresh"), ("z", "shelve"), ("x", "archive"), ("d/v", "check"), ("S", "sessions"), ("L", "events"), ("q", "quit")],
-        "keys_account_expired": [("Tab/1-3", "tabs"), ("g", "re-login"), ("a", "add"), ("z", "shelve"), ("Enter", "switch"), ("Space", "toggle"), ("i", "detail"),
-                                 ("u", "unflag"), ("p", "pin"), ("←→", "priority"), ("r/R", "refresh"), ("x", "archive"),
+        "keys_account_expired": [("Tab/1-2", "tabs"), ("g", "re-login"), ("G", "all expired"), ("a", "add"), ("z", "shelve"), ("Enter", "switch"), ("Space", "toggle"), ("i", "detail"),
+                                 ("p", "pin"), ("←→", "priority"), ("r/R", "refresh"), ("x", "archive"),
                                  ("d/v", "check"), ("S", "sessions"), ("L", "events"), ("q", "quit")],
-        "keys_account_shelved": [("Tab/1-3", "tabs"), ("z/g", "unshelve"), ("a", "add"), ("Enter", "switch"), ("Space", "toggle"), ("i", "detail"),
-                                 ("u", "unflag"), ("p", "pin"), ("←→", "priority"), ("r/R", "refresh"), ("x", "archive"),
+        "keys_account_shelved": [("Tab/1-2", "tabs"), ("z/g", "unshelve"), ("a", "add"), ("Enter", "switch"), ("Space", "toggle"), ("i", "detail"),
+                                 ("p", "pin"), ("←→", "priority"), ("r/R", "refresh"), ("x", "archive"),
                                  ("d/v", "check"), ("S", "sessions"), ("L", "events"), ("q", "quit")],
-        "keys_pending": [("Tab/1-3", "tabs"), ("Enter", "resume"), ("x", "remove"), ("q", "quit")],
-        "keys_setting": [("Tab/1-3", "tabs"), ("Space/Enter", "toggle"), ("←→", "adjust"), ("r/R", "refresh"),
+        "keys_pending": [("Tab/1-2", "tabs"), ("Enter", "resume"), ("x", "remove"), ("q", "quit")],
+        "keys_setting": [("Tab/1-2", "tabs"), ("Space/Enter", "toggle"), ("←→", "adjust"), ("r/R", "refresh"),
                          ("d/v", "check"), ("S", "sessions"), ("L", "events"), ("q", "quit")],
-        "keys_action": [("Tab/1-3", "tabs"), ("Enter", "run"), ("r/R", "refresh"), ("d/v", "check"), ("S", "sessions"), ("L", "events"), ("q", "quit")],
-        "keys_action_target": [("Tab/1-3", "tabs"), ("Enter", "run"), ("←→", "target"), ("r/R", "refresh"), ("S", "sessions"), ("L", "events"), ("q", "quit")],
-        "keys_info": [("Tab/1-3", "tabs"), ("↑↓", "select"), ("r/R", "refresh"), ("d/v", "check"), ("S", "sessions"), ("L", "events"), ("q", "quit")],
+        "keys_action": [("Tab/1-2", "tabs"), ("Enter", "run"), ("r/R", "refresh"), ("d/v", "check"), ("S", "sessions"), ("L", "events"), ("q", "quit")],
+        "keys_info": [("Tab/1-2", "tabs"), ("↑↓", "select"), ("r/R", "refresh"), ("d/v", "check"), ("S", "sessions"), ("L", "events"), ("q", "quit")],
         "keys_overlay_result": [("↑↓/jk", "move"), ("Enter", "toggle"), ("y", "copy"), ("m", "mask"), ("o", "folder"),
                                 ("Tab", "next"), ("e", "all"), ("PgUp/PgDn", "page"), ("Esc", "back")],
         "keys_overlay_detail": [("↑↓/jk", "scroll"), ("PgUp/PgDn", "page"), ("Home/End", "top/bottom"), ("Esc/i", "back")],
@@ -12453,10 +12471,10 @@ def run_tui():
             stdscr.timeout(1000)
         except Exception:
             pass
-        TABS = ("accounts", "actions", "settings")
+        TABS = ("accounts", "settings")
         active_tab = 0
-        tab_sel = [0, 0, 0]
-        tab_scroll = [0, 0, 0]
+        tab_sel = [0, 0]
+        tab_scroll = [0, 0]
         tab_hitboxes = []
         row_hitboxes = []  # list of (screen_y0, screen_y1, sel_idx)
         _state_cache = {"mtime": -1.0, "data": {}}
@@ -12490,27 +12508,6 @@ def run_tui():
                 return s("banner_resuming", cfg_now).format(n=active_n), theme.accent
             return None
 
-        def _latest_check_summary(cfg_now):
-            marks = latest_check_marks()
-            info = marks.get("latest")
-            if not info:
-                return None
-            zh = ui_lang(cfg_now) != "en"
-            v = info.get("verdict")
-            label = (VERDICT_LABELS if zh else VERDICT_LABELS_EN).get(v, str(v or ""))
-            icon, _short, style = _verdict_ui(v, zh)
-            attr = {"ok_bold": theme.ok_bold, "err_bold": theme.err_bold,
-                    "warn_bold": theme.warn_bold}.get(style, theme.muted)
-            when = _fmt_check_mark_when(info.get("ts"), relative_today=True)
-            count = int(marks.get("count") or 0)
-            cnt_s = ("  " + s("check_total_suffix", cfg_now).format(n=count)) if count > 1 else ""
-            txt = f"{icon} {label}" + (f" · {when}" if when else "") + cnt_s
-            return {"verdict": v, "text": txt, "attr": attr,
-                    "email": str(info.get("account_email") or "").lower(),
-                    "label": label,
-                    "short": f"{icon} {_verdict_short(v, zh)}",
-                    "count": count}
-
         def _sync_local_view():
             nonlocal cands
             cfg_now = load_config()
@@ -12539,39 +12536,6 @@ def run_tui():
                 active_reload["pending"] = True
             return True
 
-        def _degrade_target_options(cfg_now):
-            cur_q = next((qq for qq in results if qq.get("current")), None)
-            cur_em = (cur_q.get("email") or account_email(cur_q["id"], cur_q.get("name", ""))) if cur_q else ""
-            cur_lbl = (s("target_current", cfg_now).format(email=cur_em)
-                       if cur_em else s("target_current_only", cfg_now))
-            opts = [(None, cur_lbl)]
-            for qq in results:
-                if qq.get("_pending") or qq.get("current") or is_archived(qq, cfg_now):
-                    continue
-                em = qq.get("email") or account_email(qq["id"], qq.get("name", ""))
-                opts.append((qq["id"], em))
-            return opts
-
-        def _account_ops_target_options(cfg_now):
-            """Merged account-maintenance target list: re-login all expired /
-            add a new account / re-login one account (expired first)."""
-            expired = []
-            others = []
-            for qq in results:
-                if qq.get("_pending") or is_archived(qq, cfg_now):
-                    continue
-                em = qq.get("email") or account_email(qq["id"], qq.get("name", ""))
-                if not qq.get("ok") and _unavail_key(qq) == "st_unavail_expired":
-                    expired.append((em, "✕ " + em))
-                else:
-                    others.append((em, em))
-            opts = [(None, s("target_all_expired", cfg_now).format(n=len(expired))),
-                    ("__add__", s("target_add_account", cfg_now))]
-            opts.extend(expired)
-            opts.extend(others)
-            return opts
-
-        action_targets = {"degrade_check": None, "account_ops": None}
         message = s("loaded" if _snap_fresh else "loading_hint", cfg)
         pending = None  # account dict awaiting switch confirmation
         pending_del = None  # account dict awaiting delete confirmation
@@ -12694,53 +12658,7 @@ def run_tui():
                 # list: Enter opens the inline email---password---2FA prompt.
                 rows.append({"kind": "addslot"})
                 return rows
-            if t_key == "actions":
-                chk_sum = _latest_check_summary(cfg)
-                dg_opts = _degrade_target_options(cfg)
-                dg_val = action_targets.get("degrade_check")
-                dg_lbl = next((lbl for v, lbl in dg_opts if v == dg_val), dg_opts[0][1])
-                ops_opts = _account_ops_target_options(cfg)
-                ops_val = action_targets.get("account_ops")
-                ops_lbl = next((lbl for v, lbl in ops_opts if v == ops_val), ops_opts[0][1])
-                upd_val = (f"v{VERSION} · {s('checking_update', cfg)}" if update_worker["thread"] is not None
-                           else (f"v{VERSION} · {sys_state['check']}" if sys_state["check"] else f"v{VERSION}"))
-                upd_attr = (theme.warn if update_worker["thread"] is not None
-                            else (theme.msg_attr(sys_state["check"]) if sys_state["check"] else theme.muted))
-                rows.append({"kind": "section", "key": "sec_acct_actions"})
-                rows.append({"kind": "action", "key": "degrade_check", "label": s("row_degrade_check", cfg),
-                             "target": dg_lbl, "has_target": True,
-                             "value": s("degrade_running", cfg) if degrade_worker["thread"] is not None else ""})
-                rows.append({"kind": "action", "key": "degrade_result", "label": s("row_degrade_result", cfg),
-                             "value": chk_sum["text"] if chk_sum else "",
-                             "value_attr": chk_sum["attr"] if chk_sum else theme.muted})
-                _conc = _degrade_concurrency_status(cfg)
-                rows.append({"kind": "info", "key": "degrade_concurrency",
-                             "label": s("row_degrade_concurrency", cfg),
-                             "value": _degrade_concurrency_pair(_conc)})
-                _ops_val_txt = ""
-                if relogin_worker["thread"] is not None:
-                    _ops_val_txt = s("relogin_running", cfg)
-                elif add_worker["thread"] is not None:
-                    _ops_val_txt = s("add_running", cfg)
-                rows.append({"kind": "action", "key": "account_ops", "label": s("row_account_ops", cfg),
-                             "target": ops_lbl, "has_target": True, "value": _ops_val_txt})
-                _ops_script = _relogin_script_path()
-                rows.append({"kind": "info", "key": "relogin_script",
-                             "label": s("info_relogin_script", cfg),
-                             "value": _ui_path_text(_ops_script, cfg)})
-                rows.extend(_schema_rows(_script_schema(_ops_script), cfg, _ui_lang_code(cfg)))
-                rows.append({"kind": "section", "key": "sec_sys_actions"})
-                rows.append({"kind": "action", "key": "service_toggle", "label": s("row_service_toggle", cfg),
-                             "value": s("running", cfg) if sys_state["active"] else s("stopped", cfg)})
-                rows.append({"kind": "autostart", "label": s("row_autostart", cfg),
-                             "value": s("scheme_" + sys_state["autostart"], cfg)})
-                rows.append({"kind": "action", "key": "check_update", "label": s("row_check_update", cfg),
-                             "value": upd_val, "value_attr": upd_attr})
-                rows.append({"kind": "info", "key": "config_path",
-                             "label": s("info_config_path", cfg),
-                             "value": _ui_path_text(CONFIG_FILE, cfg)})
-                return rows
-            # settings tab: cleanly grouped into two logical subsections
+            # settings tab: grouped into logical subsections
             rows.append({"kind": "section", "key": "sec_settings_core"})
             for key, lkey in (("auto_switch", "pol_auto_switch"), ("auto_continue", "pol_auto_continue"),
                               ("auto_switch_on_limit", "pol_auto_switch_limit"),
@@ -12776,6 +12694,26 @@ def run_tui():
                 catalog_fn=_catalog_models,
                 catalog_loading=(model_catalog["thread"] is not None
                                  or model_catalog["models"] is None)))
+            rows.append({"kind": "section", "key": "sec_account_ops"})
+            _ops_script = _relogin_script_path()
+            rows.append({"kind": "info", "key": "relogin_script",
+                         "label": s("info_relogin_script", cfg),
+                         "value": _ui_path_text(_ops_script, cfg)})
+            rows.extend(_schema_rows(_script_schema(_ops_script), cfg, _ui_lang_code(cfg)))
+            rows.append({"kind": "section", "key": "sec_sys_actions"})
+            upd_val = (f"v{VERSION} · {s('checking_update', cfg)}" if update_worker["thread"] is not None
+                       else (f"v{VERSION} · {sys_state['check']}" if sys_state["check"] else f"v{VERSION}"))
+            upd_attr = (theme.warn if update_worker["thread"] is not None
+                        else (theme.msg_attr(sys_state["check"]) if sys_state["check"] else theme.muted))
+            rows.append({"kind": "action", "key": "service_toggle", "label": s("row_service_toggle", cfg),
+                         "value": s("running", cfg) if sys_state["active"] else s("stopped", cfg)})
+            rows.append({"kind": "autostart", "label": s("row_autostart", cfg),
+                         "value": s("scheme_" + sys_state["autostart"], cfg)})
+            rows.append({"kind": "action", "key": "check_update", "label": s("row_check_update", cfg),
+                         "value": upd_val, "value_attr": upd_attr})
+            rows.append({"kind": "info", "key": "config_path",
+                         "label": s("info_config_path", cfg),
+                         "value": _ui_path_text(CONFIG_FILE, cfg)})
             return rows
 
         def account_state(q, cfg_now, cand_ids, cur):
@@ -12845,8 +12783,162 @@ def run_tui():
             if kind in ("bool", "enum", "int", "spin", "text", "check", "autostart"):
                 return s("keys_setting", cfg_now)
             if kind == "action":
-                return s("keys_action_target" if focused_row.get("has_target") else "keys_action", cfg_now)
+                return s("keys_action", cfg_now)
             return s("keys_info", cfg_now)
+
+        def _dashboard_lines(cfg_now, cur, conc, avail_w):
+            """Accounts-tab advice overview: status chips + prioritized advice.
+
+            Always returns two lines (the second may be empty) so the layout
+            height is stable; items that do not fit `avail_w` are dropped
+            instead of being clipped mid-phrase.
+            """
+            pool = [q for q in results if not is_archived(q, cfg_now)]
+            total = len(pool)
+            usable_n = expired_n = nodata_n = marked_n = shelved_n = loading_n = 0
+            for q in pool:
+                if q.get("_loading"):
+                    loading_n += 1
+                    continue
+                acfg = account_cfg_for(q, cfg_now)
+                if acfg.get("shelved"):
+                    shelved_n += 1
+                    continue
+                if not q.get("ok"):
+                    if _account_login_expired(q):
+                        expired_n += 1
+                    else:
+                        nodata_n += 1
+                    continue
+                if not acfg.get("enabled", True):
+                    if _disabled_mark_kind(acfg):
+                        marked_n += 1
+                    continue
+                if usable(q, cfg_now):
+                    usable_n += 1
+            # Pending add placeholders (same bookkeeping as the account rows).
+            real_emails = {(q.get("email") or account_email(q.get("id", ""), q.get("name", "")) or "").lower()
+                           for q in results}
+            pend_n = pend_paused = 0
+            try:
+                for k, rec in (_load_pending_adds() or {}).items():
+                    em = (rec.get("email") or k or "").lower()
+                    if not em or em in real_emails:
+                        continue
+                    pend_n += 1
+                    running = (add_worker["thread"] is not None
+                               and (add_worker.get("email") or "").lower() == em)
+                    if not running:
+                        pend_paused += 1
+            except Exception:
+                pass
+            if loading_n and total - loading_n == 0 and not pend_n:
+                return [[(s("dash_title", cfg_now), theme.accent_bold),
+                         ("  ", theme.text),
+                         ("⏳ " + s("dash_loading", cfg_now), theme.warn)], []]
+            conc_cur = int((conc or {}).get("current") or 0)
+            line1 = [(s("dash_title", cfg_now), theme.accent_bold), ("  ", theme.text)]
+            used_w = _disp_width(s("dash_title", cfg_now)) + 2
+            max_w = max(10, int(avail_w or 80))
+            chips = [(s("dash_avail", cfg_now).format(n=usable_n, total=total),
+                      theme.ok if usable_n > 0 else (theme.muted if loading_n else theme.err))]
+            if expired_n:
+                chips.append((s("dash_expired", cfg_now).format(n=expired_n), theme.err))
+            if marked_n:
+                chips.append((s("dash_marked", cfg_now).format(n=marked_n), theme.warn))
+            if shelved_n:
+                chips.append((s("dash_shelved", cfg_now).format(n=shelved_n), theme.muted))
+            if pend_n:
+                chips.append((s("dash_pending", cfg_now).format(n=pend_n),
+                              theme.warn if pend_paused else theme.accent))
+            chips.append((s("dash_conc", cfg_now).format(pair=_degrade_concurrency_pair(conc or {})),
+                          theme.warn if conc_cur else theme.muted))
+            for i, (txt, attr) in enumerate(chips):
+                sep = "  · " if i else ""
+                seg_w = _disp_width(sep) + _disp_width(txt)
+                if used_w + seg_w > max_w:
+                    break
+                if sep:
+                    line1.append((sep, theme.muted))
+                line1.append((txt, attr))
+                used_w += seg_w
+
+            adv = []  # (icon, text, attr)
+            cur_q = next((q for q in pool if q.get("id") == cur), None)
+            best = next((c for c in cands if c.get("id") != cur), None)
+            if total == 0 and not pend_n:
+                adv.append(("＋", s("dash_adv_empty", cfg_now), theme.accent))
+            elif loading_n and loading_n == total:
+                adv.append(("⏳", s("dash_loading", cfg_now), theme.warn))
+            else:
+                if cur_q is not None and not cur_q.get("_loading"):
+                    if not usable(cur_q, cfg_now):
+                        if best is not None:
+                            _bem = best.get("email") or account_email(best["id"], best.get("name", ""))
+                            _brem = max(0.0, 100.0 - (best.get("five") or 0))
+                            adv.append(("↪", s("dash_adv_switch_down", cfg_now).format(
+                                email=_bem, best=f"{_brem:.0f}"), theme.warn_bold))
+                    else:
+                        _crem = max(0.0, 100.0 - (cur_q.get("five") or 0))
+                        if _crem <= 20:
+                            _best5 = (max(cands, key=lambda c: 100.0 - (c.get("five") or 0))
+                                      if cands else None)
+                            _best5_rem = (max(0.0, 100.0 - (_best5.get("five") or 0))
+                                          if _best5 is not None else -1.0)
+                            if _best5 is not None and _best5_rem >= _crem + 5:
+                                _bem = _best5.get("email") or account_email(_best5["id"], _best5.get("name", ""))
+                                adv.append(("↪", s("dash_adv_switch_low", cfg_now).format(
+                                    email=_bem, cur=f"{_crem:.0f}", best=f"{_best5_rem:.0f}"), theme.warn_bold))
+                            else:
+                                adv.append(("!", s("dash_adv_low_no_alt", cfg_now).format(
+                                    cur=f"{_crem:.0f}"), theme.warn))
+                if usable_n == 0 and total > 0 and not loading_n:
+                    now = time.time()
+                    earliest = None
+                    for q in pool:
+                        acfg = account_cfg_for(q, cfg_now)
+                        if acfg.get("shelved") or not acfg.get("enabled", True) or q.get("_loading"):
+                            continue
+                        at, _why = _account_recovery_at(q, cfg_now, now)
+                        if at and at > now and (earliest is None or at < earliest):
+                            earliest = at
+                    if earliest is not None:
+                        adv.append(("✕", s("dash_adv_no_usable_until", cfg_now).format(
+                            when=short_reset(_ts_to_iso(earliest), cfg_now)), theme.err_bold))
+                    else:
+                        adv.append(("✕", s("dash_adv_no_usable", cfg_now), theme.err_bold))
+                if expired_n:
+                    adv.append(("✕", s("dash_adv_expired", cfg_now).format(n=expired_n), theme.err))
+                if pend_paused:
+                    adv.append(("＋", s("dash_adv_pending", cfg_now).format(n=pend_paused), theme.warn))
+                if marked_n:
+                    adv.append(("○", s("dash_adv_marked", cfg_now).format(n=marked_n), theme.warn))
+                if nodata_n:
+                    adv.append(("!", s("dash_adv_nodata", cfg_now).format(n=nodata_n), theme.warn))
+                if shelved_n:
+                    adv.append(("◌", s("dash_adv_shelved", cfg_now).format(n=shelved_n), theme.muted))
+                if not adv:
+                    if loading_n:
+                        adv.append(("⏳", s("dash_loading", cfg_now), theme.warn))
+                    else:
+                        adv.append(("✓", s("dash_adv_ok", cfg_now), theme.ok))
+            line2 = [("  ", theme.text)]
+            used_w2 = 2
+            for i, (ic, txt, attr) in enumerate(adv):
+                seg = (("  ·  " if i else "") + ic + " " + txt)
+                seg_w = _disp_width(seg)
+                if used_w2 + seg_w > max_w:
+                    if i == 0:
+                        _room = max_w - used_w2
+                        if _room > 0:
+                            line2.append((trunc_disp(ic + " " + txt, _room), attr))
+                    break
+                if i:
+                    line2.append(("  ·  ", theme.muted))
+                line2.append((ic + " ", attr))
+                line2.append((txt, attr))
+                used_w2 += seg_w
+            return [line1, line2]
 
         def draw():
             nonlocal cfg, tab_hitboxes, row_hitboxes
@@ -12867,7 +12959,7 @@ def run_tui():
             _qwhen = time.strftime("%H:%M", time.localtime(max(_qt))) if _qt else "--:--"
 
             # Row 0-1: horizontal tab bar + active underline hairline
-            tab_labels = [s("tab_accounts", cfg), s("tab_actions", cfg), s("tab_settings", cfg)]
+            tab_labels = [s("tab_accounts", cfg), s("tab_settings", cfg)]
             svc_dot = ("● " + s("running", cfg), theme.ok) if sys_state["active"] else ("○ " + s("stopped", cfg), theme.muted)
             cur_max = 32 if wide else 20
             cur_short = trunc_disp(cur_email or cur or "?", cur_max)
@@ -12896,10 +12988,16 @@ def run_tui():
                 safe(2, 0, banner[0], banner[1])
             show_tip = not cfg.get("merge_sessions_on_switch")
             body_limit = h - (3 if show_tip else 2)
-            view_h = max(1, body_limit - body_top)
+            _conc_draw = (_degrade_concurrency_status(cfg)
+                          if t_key == "accounts" else None)
+            _deg_conc_keys = ({str(a.get("key") or "")
+                               for a in ((_conc_draw or {}).get("active") or [])}
+                              if t_key == "accounts" else set())
+            content_top = body_top + (2 if t_key == "accounts" else 0)
+            view_h = max(1, body_limit - content_top)
 
             span_by_si = {}
-            ly = body_top + (1 if t_key == "accounts" else 0)
+            ly = content_top + (1 if t_key == "accounts" else 0)
             si = 0
             for r in rows_list:
                 if r["kind"] in ("sep", "section"):
@@ -12909,11 +13007,11 @@ def run_tui():
                 span_by_si[si] = (ly, ly + hgt - 1)
                 si += 1
                 ly += hgt
-            total_h = max(0, ly - body_top)
+            total_h = max(0, ly - content_top)
             scr = tab_scroll[active_tab]
             if sel_cur in span_by_si:
                 s_start, s_end = span_by_si[sel_cur]
-                rel_start, rel_end = s_start - body_top, s_end - body_top
+                rel_start, rel_end = s_start - content_top, s_end - content_top
                 if rel_start < scr:
                     scr = rel_start
                 elif rel_end >= scr + view_h:
@@ -12923,11 +13021,8 @@ def run_tui():
 
             rpad = 2 if total_h > view_h else 0
             _chk_marks = latest_check_marks() if t_key == "accounts" else None
-            _deg_conc_keys = set()
-            if t_key == "accounts":
-                _conc_draw = _degrade_concurrency_status(cfg)
-                _deg_conc_keys = {str(a.get("key") or "")
-                                  for a in (_conc_draw.get("active") or [])}
+            dash_lines = (_dashboard_lines(cfg, cur, _conc_draw, w - max(2, rpad))
+                          if t_key == "accounts" else [])
             _acct_pre = {}
             _acct_cols = None
             if t_key == "accounts":
@@ -12999,16 +13094,16 @@ def run_tui():
                     "x_prio": _x_prio, "x_mark": _x_mark, "x_chk": _x_chk,
                 }
             acct_meta = ""
-            if t_key == "accounts" and results:
-                avail_cnt = sum(1 for qq in results if qq.get("ok") and usable(qq, cfg))
-                acct_meta = s("pool_avail_meta", cfg).format(avail=avail_cnt, total=len(results))
-                if wide and cands:
-                    nxt = cands[0].get("email") or account_email(cands[0]["id"], cands[0].get("name", ""))
-                    acct_meta += " · " + s("pool_next_meta", cfg).format(email=trunc_disp(nxt, 22))
+            if t_key == "accounts" and wide and cands:
+                nxt = cands[0].get("email") or account_email(cands[0]["id"], cands[0].get("name", ""))
+                acct_meta = s("pool_next_meta", cfg).format(email=trunc_disp(nxt, 22))
 
             row_hitboxes = []
-            cv.clip_bounds = (body_top, body_limit)
-            y = body_top - scr
+            cv.clip_bounds = None
+            for i, segs in enumerate(dash_lines):
+                cv.segs(body_top + i, 0, segs, right_pad=max(2, rpad))
+            cv.clip_bounds = (content_top, body_limit)
+            y = content_top - scr
             if t_key == "accounts":
                 y = cv.section(y, s("sec_accounts", cfg), meta=acct_meta, right_pad=rpad)
             si = -1
@@ -13021,8 +13116,8 @@ def run_tui():
                 is_sel = (si == sel_cur)
                 rail = ("▌ ", theme.sel_rail) if is_sel else ("  ", theme.text)
                 if row["kind"] == "account":
-                    if y + 2 >= body_top and y < body_limit:
-                        row_hitboxes.append((max(body_top, y), min(body_limit - 1, y + 2), si))
+                    if y + 2 >= content_top and y < body_limit:
+                        row_hitboxes.append((max(content_top, y), min(body_limit - 1, y + 2), si))
                     q = row["q"]
                     acfg = account_cfg_for(q, cfg)
                     prio = acfg.get("priority", 0)
@@ -13145,7 +13240,7 @@ def run_tui():
                     continue
 
                 if row["kind"] == "addslot":
-                    if body_top <= y < body_limit:
+                    if content_top <= y < body_limit:
                         row_hitboxes.append((y, y + 1, si))
                     _add_lbl = s("add_slot_label", cfg)
                     _add_hint = s("add_slot_hint", cfg)
@@ -13159,7 +13254,7 @@ def run_tui():
                     y += 2
                     continue
 
-                if body_top <= y < body_limit:
+                if content_top <= y < body_limit:
                     row_hitboxes.append((y, y, si))
                 label_col = pad_disp(row["label"], 16)
                 lbl_attr = theme.sel_pill if is_sel else theme.text
@@ -13239,7 +13334,7 @@ def run_tui():
                 y += 1
 
             cv.clip_bounds = None
-            cv.scrollbar(body_top, body_limit, scr, view_h, total_h)
+            cv.scrollbar(content_top, body_limit, scr, view_h, total_h)
             if show_tip:
                 safe(h - 3, 0, s("tip_merge_off", cfg), theme.muted)
             if pending_del is not None:
@@ -14728,7 +14823,7 @@ def run_tui():
             if ch == getattr(curses, "KEY_BTAB", -999):  # Shift+Tab: previous tab
                 active_tab = (active_tab - 1) % len(TABS)
                 continue
-            if ch in (ord("1"), ord("2"), ord("3")):
+            if ch in (ord("1"), ord("2")):
                 active_tab = ch - ord("1")
                 continue
             if ch in (curses.KEY_DOWN, ord("j")):
@@ -14831,6 +14926,18 @@ def run_tui():
                     dirty = True
                 start_add_account()
                 continue
+            if ch == ord("G") and active_tab == 0:
+                # Batch re-login of every expired account on the Accounts tab
+                # (the per-account `g` shortcut handles the selected one).
+                _gcfg = _cfg_now()
+                _has_expired = any(
+                    not is_archived(qq, _gcfg) and _account_login_expired(qq)
+                    for qq in results)
+                if _has_expired:
+                    start_relogin(None)
+                else:
+                    message = s("relogin_none", _gcfg)
+                continue
             if not selectable:
                 continue
             row = selectable[sel]
@@ -14885,7 +14992,7 @@ def run_tui():
                     _sync_local_view()
                     message = s("disabled_done" if acfg.get("enabled", True) else "enabled_done", cfg).format(
                         email=account_email(q['id'], q.get('name','')))
-                elif ch in (ord("g"), ord("G")):  # g: re-login the selected account
+                elif ch == ord("g"):  # g: re-login the selected account
                     # Direct shortcut: re-login is safe to trigger on any account.
                     # Previously g was gated on the login-expired classification,
                     # so a revoked token showing as HTTP 401 / nodata could not be
@@ -14900,11 +15007,6 @@ def run_tui():
                         message = s("shelve_current", cfg)
                     else:
                         start_shelve(_zemail, q["id"])
-                elif ch == ord("u"):  # u: manually cancel detection mark
-                    _unflag_account(q["id"])
-                    _sync_local_view()
-                    message = s("unflagged_done", cfg).format(
-                        email=account_email(q['id'], q.get('name','')))
                 elif ch == ord("i"):  # i: account detail
                     _dd = _account_detail_data(q, cfg, st=load_state())
                     detail_rows = _account_detail_rows(_dd, cfg)
@@ -15040,46 +15142,6 @@ def run_tui():
                     ok, msg = toggle_service()
                     message = msg
                     refresh_sys_state()
-            elif row["kind"] == "action" and row.get("key") == "account_ops":
-                if ch in (curses.KEY_LEFT, ord("h"), curses.KEY_RIGHT, ord("l")):
-                    _opts = _account_ops_target_options(cfg)
-                    _vals = [v for v, _l in _opts]
-                    _cur = action_targets.get("account_ops")
-                    _idx = _vals.index(_cur) if _cur in _vals else 0
-                    _step = -1 if ch in (curses.KEY_LEFT, ord("h")) else 1
-                    action_targets["account_ops"] = _vals[(_idx + _step) % len(_vals)]
-                elif ch in (curses.KEY_ENTER, 10, 13, 32):
-                    script = _relogin_script_path()
-                    _otgt = action_targets.get("account_ops")
-                    if script is None:
-                        message = s("relogin_missing", cfg)
-                    elif _otgt == "__add__":
-                        start_add_account()
-                    else:
-                        start_relogin(_otgt)
-            elif row["kind"] == "action" and row.get("key") == "degrade_check":
-                if ch in (curses.KEY_LEFT, ord("h"), curses.KEY_RIGHT, ord("l")):
-                    _opts = _degrade_target_options(cfg)
-                    _vals = [v for v, _l in _opts]
-                    _cur = action_targets.get("degrade_check")
-                    _idx = _vals.index(_cur) if _cur in _vals else 0
-                    _step = -1 if ch in (curses.KEY_LEFT, ord("h")) else 1
-                    action_targets["degrade_check"] = _vals[(_idx + _step) % len(_vals)]
-                elif ch in (curses.KEY_ENTER, 10, 13, 32):
-                    _dtgt = action_targets.get("degrade_check")
-                    if not _dtgt or _dtgt == current_provider_id():
-                        start_degrade_check()
-                    elif _is_slot_backend(cfg):
-                        _opts = _degrade_target_options(cfg)
-                        _dem = next((lbl for v, lbl in _opts if v == _dtgt), str(_dtgt))
-                        start_degrade_check(target_pid=_dtgt, target_email=_dem)
-                    else:
-                        _opts = _degrade_target_options(cfg)
-                        _dem = next((lbl for v, lbl in _opts if v == _dtgt), str(_dtgt))
-                        pending_check = (_dtgt, _dem)
-            elif row["kind"] == "action" and row.get("key") == "degrade_result":
-                if ch in (curses.KEY_ENTER, 10, 13, 32):
-                    open_result_panel()
 
     _QUIET_LOG = True  # worker-thread log lines must not corrupt the curses screen
     try:

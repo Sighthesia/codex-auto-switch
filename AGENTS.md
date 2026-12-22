@@ -6,8 +6,9 @@ usage limit, restart the Codex app-server daemon, and resume Herdr panes.
 ## Layout
 
 - `codex-auto-switch` — single-file Python 3 program (stdlib only):
-  watch loop, `status` quota view, `tui` (scrollable CC-Switch-style account
-  cards, Actions/Info/Settings sections), `config`/`pool`/`switch` commands.
+  watch loop, `status` quota view, `tui` (two tabs: scrollable
+  CC-Switch-style account cards with a pinned advice overview board, and
+  Settings), `config`/`pool`/`switch` commands.
 - `codex-auto-switch.service` — systemd user unit (`%h/.local/bin/...`,
   runs `watch`). Bare command on a TTY opens the TUI; non-TTY runs the loop.
 - `codex-auto-switch.timer` + `-ensure.service` — on-demand startup: the
@@ -31,10 +32,11 @@ usage limit, restart the Codex app-server daemon, and resume Herdr panes.
   email---password---2FA` one-command profile creation + ChatGPT login +
   browser OAuth + atomic OAuth store commit + GUI restart + provider-card
   sync/`meta.providerType` repair; never uses device-code login. Clipboard
-  mode consumes the CC Switch GUI authorize link. Exposed in TUI Actions as
-  the merged Account ops action (targets: all expired / one account / add);
-  its configurable params are published via `--describe` and rendered/passed
-  generically by the TUI.
+  mode consumes the CC Switch GUI authorize link. Exposed on the TUI
+  Accounts tab: `a`/bottom add row (add), `g` (selected account re-login),
+  `G` (all expired accounts re-login); its configurable params are
+  published via `--describe` and rendered/passed generically by the TUI
+  (Settings → Account Ops).
 - `tools/degrade-check.py` — standalone degrade detector (installed as
   `codex-auto-switch-degrade`): all probe/verdict/evidence logic (audio,
   latency, fingerprint, capability layers, luna control, model selection
@@ -69,9 +71,10 @@ usage limit, restart the Codex app-server daemon, and resume Herdr panes.
   resume gates accept both usage-limit and capacity/flag completion errors
   (`_error_is_resumable`). Manual checks (TUI/CLI) apply the same annotation
   + auto-disable on a degraded verdict. Manual re-enable (`pool enable` / TUI
-  Space) clears the annotation; `pool unflag` / TUI `u` cancels only the
-  mark (re-enabling an auto-disabled account, keeping a plain manual
-  disable). Both leave an explicit clear tombstone (`flagged_cleared`) and
+  Space) clears the annotation and mark; the CLI `pool unflag` cancels only
+  the mark (re-enabling an auto-disabled account, keeping a plain manual
+  disable). There is no per-account unflag key in the TUI. Both clear paths
+  leave an explicit clear tombstone (`flagged_cleared`) and
   drop related trigger cooldowns, so a stale writer cannot revive the old
   mark while a fresh detection re-marks the account immediately.
   `save_state` unions on-disk `flagged_accounts` with the in-memory copy so a
@@ -98,7 +101,8 @@ usage limit, restart the Codex app-server daemon, and resume Herdr panes.
   and `_degrade_update_peak` persists the monotonic historical peak in
   `degrade-check-peak.json`; `_degrade_concurrency_status` probes the permit
   locks to report current/max (running accounts + trigger), peak + timestamp.
-  Shown in TUI Actions as a compact `并发 当前/历史峰值` pair (`0/2`) and as
+  Shown in the TUI Accounts-tab advice overview board as a compact
+  `并发 当前/历史峰值` chip (`0/2`) and as
   `⏳ 检测中` on checking account cards, `status` text/JSON
   (`degrade_concurrency`), `check --concurrency [--json]` (full detail), and
   batch headers/summaries. Every completed check
@@ -185,7 +189,7 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   is one command (`slot add email---password---2FA`, credential also via
   stdin `-`): `_slot_allocate_for_email` reuses the slot already bound to
   that email or inits the lowest free `slot-NN`, then runs
-  `relogin --slot <id> --add` into it; the TUI Account-ops add dispatches
+  `relogin --slot <id> --add` into it; the TUI Accounts-tab add dispatches
   the same way in slot mode (never into the CC Switch OAuth store).
   Pre-slot host sessions are bulk-imported with `slot import-host`
   (`slot_import_host_sessions`: host threads rows -> destination slot via
@@ -265,7 +269,7 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
 - Helper scripts are the source of truth for their own parameters:
   `--describe` prints a JSON param schema (bool/enum/int/text/multi),
   `_script_schema()` caches it by path+mtime, `_schema_rows()` renders it
-  as TUI rows (both Settings → Degrade Check and Actions → Account ops),
+  as TUI rows (both Settings → Degrade Check and Settings → Account Ops),
   and `_script_config_args()` turns `flag`-annotated values into CLI args.
   Add/rename a parameter in the script only. A helper that resolves slot
   proxies must carry the slot keys in its own config whitelist
@@ -339,10 +343,16 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   `m` toggle masking (`_mask_check_text`: emails/suffix/Bearer/JWT/sk-/
   token JSON/home paths), `o` open containing folder
   (`_open_containing_folder`). Resize re-wraps entries.
-- TUI layout: body clipped above the tip/message/footer lines with automatic
-  scrolling so the selected row stays visible; the 3-line account cards
-  mirror CC Switch (plan/login date/provider count + remaining bars/percent/
-  reset/relative update).
+- TUI layout: two tabs, Accounts and Settings (`Tab`/`Shift+Tab`/`1`-`2`).
+  The Accounts tab pins a two-line advice overview board above the account
+  list (`建议总览`: availability/expired/auto-disabled/shelved/pending/
+  concurrency chips and prioritized advice such as the switch target,
+  earliest recovery, expired re-login hints, or all-clear). Body clipped
+  above the tip/message/footer lines with automatic scrolling so the
+  selected row stays visible; the 3-line account cards mirror CC Switch
+  (plan/login date/provider count + remaining bars/percent/reset/relative
+  update). Settings hosts policy, Degrade Check, Account Ops and
+  System & Service rows.
 - TUI live quota: every `tui_live_refresh_sec` (default 15 s, `0` disables)
   the background silently refreshes ONLY the active account and merges it
   via `merge_live_quota_row` (no spinner/message; auto-mode failure keeps

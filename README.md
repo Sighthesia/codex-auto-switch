@@ -66,7 +66,7 @@ supporting feature so you can see why a switch happened (and to whom).
   same flag immediately without waiting for `task_complete`. Manual `check`
   / TUI checks apply the same annotation and auto-disable on a degraded
   verdict; re-enabling the account (`pool enable` or TUI Space) clears the
-  annotation, and `pool unflag <account>` (TUI `u`) manually cancels a mark
+  annotation, and `pool unflag <account>` (CLI only) manually cancels a mark
   either way; a fresh detection re-marks it. Run the full check or a single layer manually; every probe is
   serial, checks are single-flight per account across watcher/TUI/CLI
   (per-account lock files and per-account `degrade_check_min_interval_sec`,
@@ -77,8 +77,9 @@ supporting feature so you can see why a switch happened (and to whom).
   permit pool). Probe starts are paced globally across processes by
   `degrade_check_request_interval_sec` (default 2 s); a skipped check sends
   no requests. `check --all-slots` checks every enabled slot with a stored
-  token concurrently and prints one summary. TUI Actions (`Concurrency`),
-  `status`, `check --concurrency [--json]` and batch output show the
+  token concurrently and prints one summary. The TUI Accounts-tab advice
+  board (`Concurrency` chip), `status`, `check --concurrency [--json]` and
+  batch output show the
   current running count/limit, running accounts with trigger, and the
   persisted historical peak (with time and accounts); accounts being
   checked show `⏳ checking` on their TUI card. After each
@@ -108,7 +109,8 @@ supporting feature so you can see why a switch happened (and to whom).
   countdown). `--watch` refreshes it in place; `--json` is machine-readable.
   (The CC Switch CLI only offers per-provider quota queries; this fills the
   aggregate-view gap.)
-- **Automatic re-login** — the TUI **Account ops** action or
+- **Automatic re-login** — the TUI Accounts-tab `G` shortcut (all expired) /
+  `g` (selected account) or
   `tools/relogin-moltskin.py --auto --all` drives the Moltskin browser
   profile named after each account: it first completes the ChatGPT web
   login with the profile's stored password/TOTP when the session expired,
@@ -123,10 +125,11 @@ supporting feature so you can see why a switch happened (and to whom).
   auto-creates the card from OAuth-store changes, `--add` creates the card
   directly (GUI stopped, locks, DB backup) and reuses/repairs an existing
   OAuth-only account with the same email; `--ensure-cards` backfills missing
-  cards. The TUI exposes both through one merged **Account ops** action
-  (target: all expired / one account / add account); the account helper
+  cards. The TUI exposes both on the Accounts tab (`a` or the bottom add
+  row for a new account, `g` to re-login the selected account, `G` for all
+  expired accounts); the account helper
   publishes its configurable parameters via `--describe` and the TUI renders
-  them directly.
+  them directly in Settings → Account Ops.
 - **Single-source quota and token safety** — quotas come only from
   `cc-switch provider quota`; live scans are serialized with a cross-process
   `quota.lock`, and the watch service forces one fresh check on every start
@@ -184,7 +187,7 @@ pane shows usage-limit dialog ────────────────�
     cache stays in sync
 - Codex CLI (official, ChatGPT login) on `PATH` (tested 0.177.4 with the
   0.178.0 managed app-server daemon)
-- For automatic re-login (TUI row or `tools/relogin-moltskin.py`):
+- For automatic re-login (TUI `g`/`G` shortcuts or `tools/relogin-moltskin.py`):
   [Moltskin](https://github.com/yushui2022/Moltskin-Browser) browser with one
   profile named exactly after each account email, and its local API service
   (started automatically via `moltskin --serve` when absent). Clipboard mode
@@ -436,26 +439,34 @@ Environment variables: `CC_SWITCH_DB`, `CODEX_STATE_DB`,
 ## TUI
 
 `codex-auto-switch tui` opens a full-screen curses UI (requires an
-interactive terminal): official accounts on top, then **Actions**, **Info**
-and **Settings** sections. The body scrolls automatically to keep the selected
+interactive terminal) with two tabs, **Accounts** and **Settings**
+(`Tab`/`Shift+Tab`/`1`-`2`). Accounts pins a two-line **advice overview**
+above the account cards: a status chip row (`可用 n/total`,
+`失效 n`, `异常停用 n`, `静置 n`, `新增中 n`, `并发 当前/峰值`, non-zero
+issues only) and a prioritized recommendation line (switch to the best
+account when the current one is unusable or its 5h quota is ≤20%, earliest
+recovery when no account is usable, re-login / enable / resume hints, or
+all-clear). The body scrolls automatically to keep the selected
 account/setting visible; the bottom tip/message/footer lines stay fixed and
 never overwrite the last setting. The UI is bilingual (中文/English via the
 `language` config or the Language row in the TUI; default follows your
 locale). The TUI also shows the resolved paths (home collapsed to `~`):
 **Settings → Degrade Check** has a **Degrade script** row followed by the
-helper's parameters, **Actions → Account Actions** has one merged **Account
-ops** action, the **Account script** path and its parameters, and
-**Actions → System & Service** shows the **Config path**; press Enter on a
-path row to view the full path in the message line. Helper parameters are
-rendered from each script's `--describe` JSON, so adding/renaming a script
-option only requires editing the script. Keys:
+helper's parameters, **Settings → Account Ops** has the **Account script**
+path and its parameters, and **Settings → System & Service** has the
+service toggle, autostart, check-updates and **Config path** rows; press
+Enter on a path row to view the full path in the message line. Helper
+parameters are rendered from each script's `--describe` JSON, so
+adding/renaming a script option only requires editing the script. Keys:
 
 | Key | Action |
 |---|---|
 | `↑`/`↓` or `j`/`k` | select account or setting |
 | `Space` | account: enable/disable · bool setting: toggle |
-| `Enter` | account: manual switch (with confirmation) · bool: toggle · enum/int: cycle · prompt text: edit (blank = auto/none) · action rows (check updates / service / **Account ops** / **Degrade check**) run |
-| `g` | login-expired account: start its re-login directly in the background (`--auto --account <email>`); stage logs stream on the message line and that account's quota refreshes on success (shown in the key bar when selected) |
+| `Enter` | account: manual switch (with confirmation) · bottom add row: add account · bool: toggle · enum/int: cycle · prompt text: edit (blank = auto/none) · action rows (check updates / service) run |
+| `a` | add a new account from the Accounts tab (focuses the bottom add row and opens the credential prompt) |
+| `g` | re-login the selected account directly in the background (`--auto --account <email>`, or `--slot <id> --auto` in slot mode); stage logs stream on the message line and that account's quota refreshes on success |
+| `G` | re-login all expired accounts on the Accounts tab (`--auto --all`); shows "没有失效账号" when none are expired |
 | `z` | shelve/unshelve (refuses the current account): shelve signs out of the Moltskin web profile and revokes the refresh token server-side, excluding the account (card kept); unshelve re-logs in automatically and restores it |
 | `r` | query the selected account (or current account when a non-account row is selected); spinner shows on that row |
 | `R` | query all accounts (spinner on every row) |
@@ -474,11 +485,12 @@ Each account row follows CC Switch's layout in three compact lines: an
 initial avatar + email, then `Plan · login date`, then provider count (with
 status/priority); on the right are the 5-hour and weekly remaining bars,
 remaining percentages, 5-hour/weekly reset countdowns and relative last-update time.
-Sections separate **Actions** (check updates, service toggle, re-login, add account,
-degrade check), **Info** (version, autostart) and **Settings** (policy, including
-degrade-check settings: auto check after switch, auto-check level, fingerprint
-samples, auto-check model, check proxy). Enter on the **Degrade check** action (or the `d` shortcut) runs a four-layer
-check on the current account for the newest flagship + luna control (serial, live
+Sections separate **Accounts** (advice overview + account cards + bottom
+add row) and **Settings** (policy, degrade-check settings: auto check after
+switch, auto-check level, fingerprint samples, auto-check model, check
+proxy; account-ops helper options; system/service rows). The `d` shortcut
+runs a four-layer check on the current account (or the selected account in
+slot mode) for the newest flagship + luna control (serial, live
 stage in the message line); on completion a scrollable result panel opens with the
 verdict, reasons, per-model audio-input/latency results, fingerprint
 prediction/top3/luna rank/sample stats, per-question capability passes (wrong
@@ -488,8 +500,7 @@ suspicious, ✕ red degraded/dead, ? muted inconclusive) and expands into a
 colour-coded, icon-prefixed detail view — verdict/account header, numbered
 judgement reasons (✓ support, ✕ degradation evidence, ▲ missing/unavailable),
 and per-layer sections with one line per model/sample/question (`✓` pass, `✕`
-fail or predicted luna, `▲` overloaded/mismatch, `•` control baseline). Press `v` or the
-**Check results** action any time to reopen the latest result; it shares the
+fail or predicted luna, `▲` overloaded/mismatch, `•` control baseline). Press `v` any time to reopen the latest result; it shares the
 single-flight flag with the after-switch auto check, so they never overlap.
 Quota data loads asynchronously: the screen renders immediately, a braille
 spinner marks every row being queried, and `r`/`R` never freeze input. All
@@ -498,11 +509,10 @@ manual switch from the TUI goes through `cc-switch provider switch` plus the
 configured daemon restart. A failed switch shows the actual `cc-switch` error
 (e.g. `Refresh Token 失效或已过期`) with a re-login hint; an expired login
 also marks that row and the quota snapshot as unavailable and removes it from
-the candidate list. The merged **Account ops** action picks a target with `←`/`→`: all expired
-accounts (runs `codex-auto-switch-relogin --auto --all`), a single account
-(`--auto --account`), or **Add account**. Re-login runs in a background
-thread, so the UI stays responsive and reports the completion/failure summary
-at the bottom. Add opens a semi-masked input line for `email---password---2FA`
+the candidate list. Re-login runs from the Accounts tab: `g` on the selected
+account (`--auto --account` / `--slot <id> --auto`) or `G` for all expired
+accounts (`--auto --all`). Add is the bottom row or `a`; it
+opens a semi-masked input line for `email---password---2FA`
 (email stays plaintext; password and 2FA show `*`; Ctrl+U clears,
 Ctrl+A/Ctrl+E jump to start/end), runs `--add` in the background, and resumes
 automatically after any manual browser verification. Config-valued script
@@ -586,8 +596,8 @@ GUI is running instead. If a workspace ID changed for the same ChatGPT user,
 the binding is updated. Device-code login is never used (Team workspaces
 disable it).
 
-Both modes first ensure the profile's ChatGPT *web* login (the TUI `g`
-shortcut and **Account ops** use this same `--auto` path): if the browser
+Both modes first ensure the profile's ChatGPT *web* login (the TUI `g`/`G`
+shortcuts and Account Ops helper use this same `--auto` path): if the browser
 session has expired, the script fills the stored password and TOTP code
 for that profile and clicks Continue, then opens the authorize link for
 the OAuth flow above; an already logged-in profile passes through in
