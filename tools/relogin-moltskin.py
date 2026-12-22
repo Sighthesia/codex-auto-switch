@@ -1190,7 +1190,8 @@ def drive_browser_login(mk, pid, url, email, expected_ws, plan_type, timeout=90,
             raise ReloginError(f"登录页返回错误: {text[:300]}")
         is_add_phone = ("add-phone" in u) or ("add your phone number" in low) or ("phone number required" in low)
         is_phone_otp = (("phone-verification" in u) or ("check your phone" in low)
-                        or ("verification code we just sent" in low) or ("sent to +" in low))
+                        or ("verification code we just sent" in low) or ("sent to +" in low)
+                        or ("whatsapp" in low and "verification code" in low))
         if is_add_phone or is_phone_otp:
             # Phone-number / SMS step: only the user can supply these in
             # the visible window. Never fill anything ourselves; scrub any
@@ -1204,7 +1205,8 @@ def drive_browser_login(mk, pid, url, email, expected_ws, plan_type, timeout=90,
                 phone_clicked_val = ""
                 phone_tel_seen = ""
                 phone_tel_since = 0.0
-                _auto = _zaoci.enabled and (step == "add-phone" or _zaoci.order is not None)
+                _auto = (_zaoci.enabled and not _zaoci.acquire_blocked
+                         and (step == "add-phone" or _zaoci.order is not None))
                 if step == "add-phone":
                     if _auto:
                         log(f"  📱 已进入手机号验证，zaoci 自动接码中（租号→填入→提交），无需手动操作"
@@ -1673,6 +1675,7 @@ class ZaociSmsClient:
                 msg = raw.strip()[:120] or None
             err = ZaociError(f"{path} HTTP {e.code}: {msg or 'request failed'}")
             err.status = e.code
+            err.insufficient = bool(msg and "余额" in str(msg))
             try:
                 err.retry_after = float(e.headers.get("Retry-After") or 0)
             except Exception:
@@ -1685,6 +1688,14 @@ class ZaociSmsClient:
             self._req("POST", "/api/account/login",
                       {"email": self.email, "password": self.password})
         return True
+
+    def balance_fen(self):
+        sess = self._req("GET", "/api/session")
+        bal = sess.get("balance")
+        try:
+            return int(bal) if bal is not None else None
+        except (TypeError, ValueError):
+            return None
 
     def best_route(self):
         data = self._req("GET", f"/api/live/catalog?service={self.service_id}"
@@ -1703,6 +1714,12 @@ class ZaociSmsClient:
 
     def acquire_number(self, timeout=120):
         self.ensure_login()
+        bal = self.balance_fen()
+        if bal is not None and bal < self.price_fen:
+            err = ZaociError(
+                f"zaoci 余额不足：当前 ¥{bal / 100:.2f}，租一个号需要 ¥{self.price_fen / 100:.2f}，请充值后重试")
+            err.insufficient = True
+            raise err
         route, version = self.best_route()
         body = {"route": route, "expectedPrice": self.price_fen,
                 "requestId": str(uuid.uuid4()), "confirmLive": True,
@@ -1769,7 +1786,12 @@ class ZaociSmsClient:
 
 _BAD_NUMBER_HINTS = ("invalid phone", "not a valid phone", "could not send",
                      "unable to send", "try a different phone",
-                     "use a different phone", "suspended", "号码无效", "无法发送")
+                     "use a different phone", "suspended", "号码无效", "无法发送",
+                     "couldn't send a text message", "could not send a text message",
+                     "switched to whatsapp", "verification code on whatsapp")
+_WHATSAPP_SWITCH_HINTS = ("couldn't send a text message", "could not send a text message",
+                          "switched to whatsapp", "verification code on whatsapp",
+                          "continue to send a verification code on whatsapp")
 
 
 class _ZaociSmsFlow:
@@ -1793,6 +1815,9 @@ class _ZaociSmsFlow:
         self.just_acquired = False
         self.codes_seen = False
         self._cleared_val = ""
+        self.next_acquire_at = 0.0
+        self.acquire_error = ""
+        self._acquire_warned = False
 
     @property
     def enabled(self):
@@ -1804,6 +1829,31 @@ class _ZaociSmsFlow:
         anything already sitting in the code box is Moltskin's stray TOTP
         autofill, never a submittable SMS code."""
         return self.order is not None and not self.codes_seen
+
+    @property
+    def acquire_blocked(self):
+        return self.order is None and time.time() < self.next_acquire_at
+
+    def _try_acquire(self):
+        """Acquire with circuit-breaker backoff: warn once per failure
+        episode (e.g. zaoci 余额不足 with the exact amounts), then retry
+        silently after the backoff so a top-up resumes automation."""
+        if time.time() < self.next_acquire_at:
+            return False
+        try:
+            self._acquire()
+        except ZaociError as e:
+            self.acquire_error = str(e)
+            delay = 60 if getattr(e, "insufficient", False) else 20
+            self.next_acquire_at = time.time() + delay
+            if not self._acquire_warned:
+                self._acquire_warned = True
+                log(f"  ⚠ zaoci 自动接码暂不可用：{e}（本轮回退人工等待，{delay}s 后自动重试）")
+            return False
+        self.acquire_error = ""
+        self._acquire_warned = False
+        self.next_acquire_at = 0.0
+        return True
 
     def _acquire(self):
         if self.numbers >= self.MAX_NUMBERS:
@@ -1830,7 +1880,32 @@ class _ZaociSmsFlow:
                 log(f"  WARN zaoci 取消订单失败（{why}）: {e}")
         self.order = None
         self.national = ""
-        self._acquire()
+        self._try_acquire()
+
+    def _select_sms_channel(self, mk, pid, tid):
+        """Select the Text message/SMS channel when the add-phone page offers
+        a channel choice (never WhatsApp); no-op when there is no selector."""
+        try:
+            r = mk.js(pid, tid, """(()=>{
+              const vis=e=>{if(!e)return false;try{const st=getComputedStyle(e);
+                if(!st||st.display==='none'||st.visibility==='hidden')return false;
+                const rc=e.getBoundingClientRect();return rc.width>0&&rc.height>0;}catch(_){return false;}};
+              const norm=s=>(s||'').replace(/\\s+/g,' ').trim();
+              const cands=[...document.querySelectorAll('label,button,[role=radio],[role=option]')].filter(vis);
+              const el=cands.find(e=>{const t=norm(e.innerText||e.textContent).toLowerCase();
+                return (/text message/.test(t)||t==='sms'||t.includes('短信'))&&!/whatsapp/.test(t);});
+              if(!el)return 'none';
+              (el.closest('label')||el).click();
+              return norm(el.innerText||el.textContent).slice(0,60);})()""")
+        except Exception:
+            return "none"
+        if r and r != "none":
+            log(f"  已选择短信渠道（非 WhatsApp）: {r!r}")
+        return r or "none"
+
+    def _fill_tel(self, mk, pid, tid):
+        self._select_sms_channel(mk, pid, tid)
+        return _fill_input(mk, pid, tid, "input[type=tel]", self.national)
 
     def handle_add_phone(self, mk, pid, tid, tel, text):
         low = text.lower()
@@ -1839,14 +1914,17 @@ class _ZaociSmsFlow:
                 and time.time() - self.acquired_at > 4):
             log("  ⚠ 页面报错/号码不可用，取消订单换号")
             self._rotate("号码报错不可用")
-            _fill_input(mk, pid, tid, "input[type=tel]", self.national)
+            if self.order is None:
+                return "acquire-blocked"
+            self._fill_tel(mk, pid, tid)
             return "rotated+filled"
         if self.order is None:
-            self._acquire()
-            _fill_input(mk, pid, tid, "input[type=tel]", self.national)
+            if not self._try_acquire():
+                return "acquire-blocked"
+            self._fill_tel(mk, pid, tid)
             return "acquired+filled"
         if _digits_only(tel) != _digits_only(self.national):
-            _fill_input(mk, pid, tid, "input[type=tel]", self.national)
+            self._fill_tel(mk, pid, tid)
             return "filled"
         return "waiting-submit"
 
@@ -1855,6 +1933,14 @@ class _ZaociSmsFlow:
             return "no-order"  # 号码是之前绑定的本机号，非本轮租号 -> 回退人工
         now = time.time()
         low = text.lower()
+        if any(h in low for h in _WHATSAPP_SWITCH_HINTS):
+            # OpenAI failed to SMS this number and switched the channel to
+            # WhatsApp: never continue on WhatsApp - cancel, rent a new
+            # number, go back and resubmit with the SMS channel selected.
+            log("  ⚠ OpenAI 短信发送失败并切到 WhatsApp，取消该号换号重选短信渠道")
+            self._rotate("OpenAI 切到 WhatsApp")
+            self._try_back_to_add_phone(mk, pid, tid)
+            return "rotated"
         if any(h in low for h in ("suspended", "account disabled", "try a different phone",
                                    "use a different phone")):
             log("  ⚠ OpenAI 报告号码/账号异常，取消订单换号")
@@ -1927,7 +2013,7 @@ class _ZaociSmsFlow:
     def _try_back_to_add_phone(self, mk, pid, tid):
         try:
             clicked = _click_continue(mk, pid, tid,
-                                      "^Back$|different phone|use another|重新输入|返回上一步")
+                                      "^Back$|different phone|different number|use another|change number|try another|重新输入|返回上一步|上一步")
             if clicked != "none":
                 log(f"  已尝试回到换号页面: {clicked!r}（新号将自动填入）")
         except Exception:
@@ -2141,7 +2227,8 @@ def login_chatgpt_web(mk, pid, email, password, totp_secret, manual_timeout=600,
         is_add_phone = (("/add-phone" in url) or ("add your phone number" in low)
                         or ("phone number required" in low))
         is_phone_otp = (("/phone-verification" in url) or ("check your phone" in low)
-                        or ("verification code we just sent" in low) or ("sent to +" in low))
+                        or ("verification code we just sent" in low) or ("sent to +" in low)
+                        or ("whatsapp" in low and "verification code" in low))
         is_mfa = (("mfa-challenge" in url) or ("authenticator" in low)
                   or ("authentication app" in low)
                   or ("two-factor" in low and "code" in low))
@@ -2179,8 +2266,9 @@ def login_chatgpt_web(mk, pid, email, password, totp_secret, manual_timeout=600,
             reason = "2FA 验证码（未配置可用的 TOTP 自动填充）"
             mkey = "mfa:" + path
         if need_manual:
-            _auto_phone = _zaoci.enabled and (mkey.startswith("add-phone")
-                                              or (mkey.startswith("phone-otp") and _zaoci.order is not None))
+            _auto_phone = (_zaoci.enabled and not _zaoci.acquire_blocked
+                           and (mkey.startswith("add-phone")
+                                or (mkey.startswith("phone-otp") and _zaoci.order is not None)))
             if manual_key != mkey or manual_deadline is None:
                 manual_key = mkey
                 manual_deadline = time.time() + manual_timeout
