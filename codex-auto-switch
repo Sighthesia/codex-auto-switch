@@ -3102,6 +3102,13 @@ def _slot_flatten_fork_rollout(home, thread_id):
                 _flat_id_ok = False
             if _flat_id_ok:
                 _slot_quarantine_duplicate_rollouts(home, thread_id, keep=flat)
+                if not flat.exists():
+                    # Quarantine kept a covering segment candidate instead of
+                    # this flat; the fork file's lineage resolves through it,
+                    # so point the row back at the fork file, never at the
+                    # moved flat.
+                    _ok_upd, _err_upd = _slot_repoint_rollout(db, thread_id, final)
+                    return (_ok_upd, None, _err_upd)
                 _ok_upd, _err_upd = _slot_repoint_rollout(db, thread_id, flat)
                 return (_ok_upd, str(flat) if _ok_upd else None, _err_upd)
             # Same-size stale flat with a wrong head id: rebuild over it.
@@ -3131,6 +3138,14 @@ def _slot_flatten_fork_rollout(home, thread_id):
             pass
         return False, None, f"{type(e).__name__}: {e}"
     _slot_quarantine_duplicate_rollouts(home, thread_id, keep=flat)
+    if not flat.exists():
+        # Quarantine kept a covering segment candidate instead of this flat;
+        # repointing at the moved flat would strand the row on a missing
+        # file. The fork file's lineage resolves through the kept segment.
+        _ok_upd, _err_upd = _slot_repoint_rollout(db, thread_id, final)
+        if not _ok_upd:
+            return False, None, _err_upd
+        return True, None, ""
     _ok_upd, _err_upd = _slot_repoint_rollout(db, thread_id, flat)
     if not _ok_upd:
         return False, None, _err_upd
