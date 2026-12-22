@@ -423,7 +423,12 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   union-merged in `save_state`; `今日用量 ≈N×` = today's switches + current
   account's consumed 5h fraction (estimate: each limit switch spent one
   window); pool capacity (`总余量`) in full-window units (sum of remaining
-  %/100 over enabled healthy accounts, 5h and 7d); earliest recovery.
+  %/100 over enabled healthy accounts, 5h and 7d); `使用/恢复比 r5/r7
+  （5h/周）` = Σused_fraction / Σelapsed_fraction over enabled healthy
+  accounts for the 5h and weekly rolling windows, where elapsed_fraction
+  (clamped 0.02–1) = (now − (reset − window_len)) / window_len is the
+  linear recovery progress; ratio ≥1.5 appends `·偏快` (warn), ≥3 `·过快`
+  (err); earliest recovery.
   `建议`: prioritized advice such as the switch target, earliest recovery,
   expired re-login hints, or all-clear — the disabled/shelved advice items
   carry no keyboard-shortcut hints.

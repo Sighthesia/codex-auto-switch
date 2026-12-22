@@ -830,6 +830,9 @@ _STR = {
         "dash_week_adds": "加号数 {n}/{total}（本周/总）",
         "dash_nodata": "无数据 {n}",
         "dash_capacity": "总余量 ≈{five:.1f}×(5h) / {seven:.1f}×(周)",
+        "dash_use_ratio": "使用/恢复比 {r5:.1f}×/{r7:.1f}×（5h/周{verdict}）",
+        "dash_use_fast": "·偏快",
+        "dash_use_faster": "·过快",
         "dash_recovery": "最早恢复 {when}",
         "dash_switches": "切号次数 {d}/{w}（今日/本周）",
         "dash_today_usage": "今日用量 ≈{x:.1f}×",
@@ -1073,6 +1076,9 @@ _STR = {
         "dash_week_adds": "added {n}/{total} (week/total)",
         "dash_nodata": "no-data {n}",
         "dash_capacity": "pool ≈{five:.1f}×(5h) / {seven:.1f}×(7d)",
+        "dash_use_ratio": "use/recover {r5:.1f}×/{r7:.1f}× (5h/7d{verdict})",
+        "dash_use_fast": "·fast",
+        "dash_use_faster": "·too fast",
         "dash_recovery": "earliest recovery {when}",
         "dash_switches": "switches {d}/{w} (today/week)",
         "dash_today_usage": "used today ≈{x:.1f}×",
@@ -14442,6 +14448,7 @@ def run_tui():
             usage_cells = []
             _cap5 = _cap7 = 0.0
             _cap5_n = _cap7_n = 0
+            _r5u = _r5e = _r7u = _r7e = 0.0
             _now = time.time()
             _earliest_rec = None
             _cur_used = 0.0
@@ -14459,6 +14466,26 @@ def run_tui():
                 if q.get("seven") is not None:
                     _cap7 += max(0.0, 100.0 - float(q["seven"]))
                     _cap7_n += 1
+                # Usage/recovery ratio: consumed fraction vs elapsed fraction
+                # of the rolling window (linear recovery = elapsed fraction).
+                for _uk, _rk, _dur, _acc in (("five", "resets5", 5 * 3600, "5"),
+                                             ("seven", "resets7", 7 * 86400, "7")):
+                    if q.get(_uk) is None or not q.get(_rk):
+                        continue
+                    _dt = parse_iso(q.get(_rk))
+                    if _dt is None:
+                        continue
+                    try:
+                        _el = max(0.02, min(1.0, (_now - (_dt.timestamp() - _dur)) / _dur))
+                    except (TypeError, ValueError, OSError):
+                        continue
+                    _uf = max(0.0, min(100.0, float(q[_uk]))) / 100.0
+                    if _acc == "5":
+                        _r5u += _uf
+                        _r5e += _el
+                    else:
+                        _r7u += _uf
+                        _r7e += _el
                 if not usable(q, cfg_now):
                     _at, _why = _account_recovery_at(q, cfg_now, _now)
                     if _at and _at > _now and (_earliest_rec is None or _at < _earliest_rec):
@@ -14478,6 +14505,17 @@ def run_tui():
                 usage_cells.append((s("dash_capacity", cfg_now).format(
                     five=_cap5 / 100.0, seven=(_cap7 / 100.0 if _cap7_n else 0.0)),
                     theme.text))
+            if _r5e > 0 or _r7e > 0:
+                _r5 = (_r5u / _r5e) if _r5e > 0 else 0.0
+                _r7 = (_r7u / _r7e) if _r7e > 0 else 0.0
+                _rmax = max(_r5, _r7)
+                _vtxt, _vattr = "", theme.text
+                if _rmax >= 3.0:
+                    _vtxt, _vattr = s("dash_use_faster", cfg_now), theme.err
+                elif _rmax >= 1.5:
+                    _vtxt, _vattr = s("dash_use_fast", cfg_now), theme.warn
+                usage_cells.append((s("dash_use_ratio", cfg_now).format(
+                    r5=_r5, r7=_r7, verdict=_vtxt), _vattr))
             if _earliest_rec is not None:
                 usage_cells.append((s("dash_recovery", cfg_now).format(
                     when=short_reset(_ts_to_iso(_earliest_rec), cfg_now)), theme.text))
