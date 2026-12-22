@@ -326,6 +326,11 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   display snapshot (`quota-cache.json`) is invalidated on every successful
   account switch (`_invalidate_quota_snapshot`) so `status` never keeps the
   old account's `current` marker until the reset-anchored TTL expires.
+  `_load_quota_snapshot` validates its row ids against the CURRENT backend
+  (slot ids via `_slot_providers`, cc-switch provider table otherwise;
+  `cfg` passed through from every caller): comparing slot ids to the CC
+  Switch provider table rejected every snapshot in slot mode, so reopening
+  the TUI re-queried live every time.
   When every other account's quota query fails (`ok=false`, e.g. transient
   proxy/network error), the watcher must NOT report "所有账号额度已用完":
   it notifies a quota-query failure and retries; scan logs include each
@@ -384,10 +389,16 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   latency without fingerprint shows `连接(探针)`). `环境`: account-ops
   (relogin) script update date + `codex-auto-switch vX.Y.Z·MM-DD` +
   isolation method (`隔离 bwrap/<proxy label>` for slot backend or
-  `隔离 无（CC Switch）`) + Moltskin health/version
-  (`/api/v1/health`, localhost manager-port, never starts the service) +
-  SMS balance (`接码 ¥x.xx` via smszaoci `/api/session` login, warns when
-  below price_fen). Dynamic Moltskin/SMS data is refreshed in a daemon
+  `隔离 无（CC Switch）`) + browser-profile health/version shown as
+  `浏览器 {ver}` (Moltskin health, `/api/v1/health`, localhost manager-port,
+  never starts the service) + SMS balance (`接码 ¥x.00` via smszaoci
+  `/api/session` login, warns when below price_fen). Terminology: Moltskin
+  is displayed as "浏览器", `resume_backend=herdr` as "续跑" (enum labels),
+  and slot proxy mode `shared` as "共享出口" (shared egress, NOT shared
+  conversation — sessions are controlled by `share_sessions`). The Accounts
+  section header row (`账号 ───`) is pinned at `content_top`; rows scroll
+  below it (`list_top = content_top + 1`) so the divider stays visible when
+  scrolling. Dynamic Moltskin/SMS data is refreshed in a daemon
   thread with a 60 s TTL (`_overview_external_status`, included in TUI busy
   state so completion redraws; placeholders while loading, failure keeps
   last good data). `状态`: availability/dead(expired+auto-disabled)/no-data/

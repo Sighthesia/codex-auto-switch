@@ -115,7 +115,7 @@ rollout 出现 usage_limit_exceeded / capacity ─┐
   双份 machine-id（系统 + dbus）、独立 hostname 与 `TZ`/`LANG`；
   宿主 `~/.codex` 与同机其他槽位以只读空掩码遮蔽，防串号、防误读。
 - **网络隔离（fail-closed）**：每槽可设代理模式 `direct`（禁代理变量）/
-  `shared`（共享代理 URL）/ `slot_gateway`（本机 sing-box 网关，
+  `shared`（共享出口 URL，即共享代理）/ `slot_gateway`（本机 sing-box 网关，
   OpenAI 域名只走该槽上游、禁 IPv6 与直连兜底）；配置缺失即拒绝发请求，
   不会静默直连。
 - **单活切换**：同时只跑一个槽的 app-server daemon；切换时停旧验活、
@@ -184,6 +184,12 @@ Windows `%APPDATA%\codex-auto-switch\config.json`（可用
   改完主脚本重跑 `./install.sh` 并重启服务后才算生效。
 - 其余开发约定、子命令细节、槽位目录契约与验收标准见仓库根目录
   [`AGENTS.md`](AGENTS.md)；槽位设计细节在 `.specs/slot-isolation.md`。
+
+## 界面用语
+
+- **浏览器** = Moltskin 浏览器配置（加号/重登/静置用）。
+- **续跑** = Herdr 原 pane 续跑（配置 `resume_backend=herdr`）；无 Herdr 时用无头 `codex exec resume`。
+- **共享出口** = 槽位代理模式 `shared` 的共享网络出口（共享代理），不是对话共享；会话是否跨槽共享由 `share_sessions` 控制。
 
 ## 注意
 

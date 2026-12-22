@@ -356,7 +356,7 @@ def _maybe_notify_low_pool(st, cfg, results=None, cooldown_sec=24 * 3600):
         return False
     if results is None:
         ttl = cfg.get("quota_cache_ttl_sec", 120) or 0
-        snap = _load_quota_snapshot(fallback_ttl=max(120, ttl)) if ttl > 0 else None
+        snap = _load_quota_snapshot(fallback_ttl=max(120, ttl), cfg=cfg) if ttl > 0 else None
         results = snap[1] if snap else None
     if not results:
         return False
@@ -734,7 +734,7 @@ _STR = {
         "pend_removed": "已删除占位: {email}",
         "pend_no_cred": "占位记录缺少凭据，请删除后重新新增",
         "pend_resuming": "正在继续新增 {email}…",
-        "confirm_delete": "删除 {email}？（保留 Moltskin） [y/N]",
+        "confirm_delete": "删除 {email}？（保留浏览器配置） [y/N]",
         "delete_running": "正在删除账号 {email}…",
         "delete_done": "已删除账号：{summary}",
         "delete_failed": "删除账号失败: {err}",
@@ -811,9 +811,9 @@ _STR = {
         "dash_account_ops": "账号管理 {date}",
         "dash_account_ops_missing": "账号管理 未安装",
         "dash_isolation": "隔离 {method}",
-        "dash_moltskin_up": "Moltskin {ver}",
-        "dash_moltskin_loading": "Moltskin …",
-        "dash_moltskin_down": "Moltskin 离线",
+        "dash_moltskin_up": "浏览器 {ver}",
+        "dash_moltskin_loading": "浏览器 …",
+        "dash_moltskin_down": "浏览器 离线",
         "dash_sms_balance": "接码 ¥{amount:.2f}",
         "dash_sms_loading": "接码 …",
         "dash_sms_unconfigured": "接码 未配置",
@@ -971,7 +971,7 @@ _STR = {
         "pend_removed": "Placeholder removed: {email}",
         "pend_no_cred": "Placeholder has no stored credential — remove it and add again",
         "pend_resuming": "Resuming add for {email}…",
-        "confirm_delete": "Delete {email}? (keep Moltskin) [y/N]",
+        "confirm_delete": "Delete {email}? (keep browser profile) [y/N]",
         "delete_running": "Deleting account {email}…",
         "delete_done": "Deleted account: {summary}",
         "delete_failed": "Delete account failed: {err}",
@@ -1048,9 +1048,9 @@ _STR = {
         "dash_account_ops": "account mgmt {date}",
         "dash_account_ops_missing": "account mgmt n/a",
         "dash_isolation": "isolation {method}",
-        "dash_moltskin_up": "Moltskin {ver}",
-        "dash_moltskin_loading": "Moltskin …",
-        "dash_moltskin_down": "Moltskin down",
+        "dash_moltskin_up": "Browser {ver}",
+        "dash_moltskin_loading": "Browser …",
+        "dash_moltskin_down": "Browser down",
         "dash_sms_balance": "SMS ¥{amount:.2f}",
         "dash_sms_loading": "SMS …",
         "dash_sms_unconfigured": "SMS n/a",
@@ -2578,7 +2578,7 @@ def _slot_proxy_mode_label(mode, cfg=None):
     m = str(mode or "direct")
     labels = {
         "direct": ("直连", "direct"),
-        "shared": ("共享代理", "shared proxy"),
+        "shared": ("共享出口", "shared egress"),
         "slot_gateway": ("槽位网关", "slot gateway"),
     }
     if m in labels:
@@ -5111,7 +5111,7 @@ def _snapshot_valid_until(results, saved_at, fallback_ttl=120):
         return best
     return saved_at + max(0, fallback_ttl or 0)
 
-def _load_quota_snapshot(fallback_ttl=120):
+def _load_quota_snapshot(fallback_ttl=120, cfg=None):
     """(saved_at, results, cands, valid_until, meta) from disk, or None.
     Rows are returned exactly as stored at query time (current flag,
     labels and emails included); nothing is refreshed from live DB/cfg."""
@@ -5123,16 +5123,23 @@ def _load_quota_snapshot(fallback_ttl=120):
         if not isinstance(results, list) or not results:
             return None
         by_id = {q.get("id"): q for q in results if isinstance(q, dict)}
-        # A provider card added/removed since the snapshot was written must
+        # An account added/removed since the snapshot was written must
         # invalidate the cache immediately, otherwise a newly added account
-        # stays invisible until the next quota reset boundary.
+        # stays invisible until the next quota reset boundary. Compare
+        # against the CURRENT backend's ids: slot rows use slot-NN ids,
+        # which never match the CC Switch provider table (comparing those
+        # rejected every snapshot in slot mode, so each TUI open re-queried).
         try:
-            con = sqlite3.connect(f"file:{CC_DB}?mode=ro", uri=True)
-            try:
-                cur_ids = {r[0] for r in con.execute(
-                    "SELECT id FROM providers WHERE app_type='codex' AND category='official'")}
-            finally:
-                con.close()
+            cfg_e = cfg if cfg is not None else CFG
+            if _is_slot_backend(cfg_e):
+                cur_ids = {pid for pid, _ in _slot_providers(cfg_e)}
+            else:
+                con = sqlite3.connect(f"file:{CC_DB}?mode=ro", uri=True)
+                try:
+                    cur_ids = {r[0] for r in con.execute(
+                        "SELECT id FROM providers WHERE app_type='codex' AND category='official'")}
+                finally:
+                    con.close()
         except Exception:
             cur_ids = set()
         if cur_ids and set(by_id) != cur_ids:
@@ -5208,7 +5215,7 @@ def scan_candidates_cached(cfg, force=False):
     re-queries live. Decision paths keep using scan_candidates."""
     ttl = cfg.get("quota_cache_ttl_sec", 120) or 0
     if not force and ttl > 0:
-        snap = _load_quota_snapshot(fallback_ttl=ttl)
+        snap = _load_quota_snapshot(fallback_ttl=ttl, cfg=cfg)
         if snap and time.time() < snap[3]:
             _SNAP_META.update({"saved_at": snap[0], "valid_until": snap[3], "from_cache": True,
                                "queried_at_max": snap[4].get("queried_at_max", 0),
@@ -5219,7 +5226,7 @@ def scan_candidates_cached(cfg, force=False):
                        "queried_at_max": 0, "cfg_snapshot": None})
     if ttl > 0:
         _save_quota_snapshot(results, cands, fallback_ttl=ttl, cfg=cfg)
-        snap = _load_quota_snapshot(fallback_ttl=ttl)
+        snap = _load_quota_snapshot(fallback_ttl=ttl, cfg=cfg)
         if snap:
             _SNAP_META.update({"saved_at": snap[0], "valid_until": snap[3], "from_cache": False,
                                "queried_at_max": snap[4].get("queried_at_max", 0),
@@ -9459,7 +9466,7 @@ def cmd_pool(args):
         _argv += ["--shelve", _email] + _extras
         r = subprocess.run(_argv, timeout=900)
         if r.returncode == 0:
-            print(f"已静置（退出 CC Switch 与 Moltskin 登录）: {_email}")
+            print(f"已静置（退出 CC Switch 与浏览器登录）: {_email}")
             return 0
         save_account_cfg(pid, {"shelved": None, "shelved_at": None})
         print(f"静置失败 rc={r.returncode}，已回滚静置标记: {_email}", file=sys.stderr)
@@ -10773,7 +10780,7 @@ def _report_exit_label(iso, cfg):
     mode = iso.get("proxy_mode")
     if mode == "direct":
         return ("直连" if zh else "direct")
-    return iso.get("proxy_label") or ("共享代理" if zh else "shared proxy")
+    return iso.get("proxy_label") or ("共享出口" if zh else "shared egress")
 
 
 def _pool_report_data(cfg, st=None, days=30, now=None):
@@ -13786,7 +13793,7 @@ def run_tui():
         import threading
         cur0 = current_provider_id()
         _ttl = cfg.get("quota_cache_ttl_sec", 120) or 0
-        _snap = _load_quota_snapshot(fallback_ttl=_ttl) if _ttl > 0 else None
+        _snap = _load_quota_snapshot(fallback_ttl=_ttl, cfg=cfg) if _ttl > 0 else None
         _snap_fresh = bool(_snap and time.time() < _snap[3])
         if _snap_fresh:
             results, cands = _snap[1], _snap[2]
@@ -13820,7 +13827,7 @@ def run_tui():
                 cfg = load_config()
                 ttl = cfg.get("quota_cache_ttl_sec", 120) or 0
                 if not force and ttl > 0:
-                    snap = _load_quota_snapshot(fallback_ttl=ttl)
+                    snap = _load_quota_snapshot(fallback_ttl=ttl, cfg=cfg)
                     if snap and time.time() < snap[3]:
                         _SNAP_META.update({"saved_at": snap[0], "valid_until": snap[3],
                                            "from_cache": True,
@@ -13846,7 +13853,7 @@ def run_tui():
                                    "queried_at_max": 0, "cfg_snapshot": None})
                 if ttl > 0:
                     _save_quota_snapshot(r, c, fallback_ttl=ttl, cfg=cfg)
-                    snap = _load_quota_snapshot(fallback_ttl=ttl)
+                    snap = _load_quota_snapshot(fallback_ttl=ttl, cfg=cfg)
                     if snap:
                         _SNAP_META.update({"saved_at": snap[0], "valid_until": snap[3],
                                            "from_cache": False,
@@ -14094,7 +14101,13 @@ def run_tui():
             rows.append({"kind": "enum", "key": "notify", "label": s("pol_notify", cfg),
                          "options": list(NOTIFY_MODES)})
             rows.append({"kind": "enum", "key": "selection", "label": s("pol_selection", cfg), "options": SELECTIONS})
-            rows.append({"kind": "enum", "key": "resume_backend", "label": s("pol_resume_backend", cfg), "options": RESUME_BACKENDS})
+            _rb_zh = ui_lang(cfg) != "en"
+            rows.append({"kind": "enum", "key": "resume_backend",
+                         "label": s("pol_resume_backend", cfg),
+                         "options": RESUME_BACKENDS,
+                         "labels": ({"auto": "自动", "herdr": "续跑", "exec": "无头", "none": "关闭"}
+                                    if _rb_zh else
+                                    {"auto": "auto", "herdr": "resume", "exec": "headless", "none": "off"})})
             rows.append({"kind": "enum", "key": "quota_refresh_mode", "label": s("pol_quota_refresh", cfg), "options": QUOTA_REFRESH_MODES})
             rows.append({"kind": "int", "key": "tui_live_refresh_sec", "label": s("pol_tui_live_refresh", cfg)})
             rows.append({"kind": "enum", "key": "tui_live_refresh_source",
@@ -14538,10 +14551,13 @@ def run_tui():
                                for a in ((_conc_draw or {}).get("active") or [])}
                               if t_key == "accounts" else set())
             content_top = body_top + (6 if t_key == "accounts" else 0)
-            view_h = max(1, body_limit - content_top)
+            # Accounts: the section header row sits pinned at content_top;
+            # rows scroll below it from list_top.
+            list_top = content_top + (1 if t_key == "accounts" else 0)
+            view_h = max(1, body_limit - list_top)
 
             span_by_si = {}
-            ly = content_top + (1 if t_key == "accounts" else 0)
+            ly = list_top
             si = 0
             for r in rows_list:
                 if r["kind"] in ("sep", "section"):
@@ -14551,11 +14567,11 @@ def run_tui():
                 span_by_si[si] = (ly, ly + hgt - 1)
                 si += 1
                 ly += hgt
-            total_h = max(0, ly - content_top)
+            total_h = max(0, ly - list_top)
             scr = tab_scroll[active_tab]
             if sel_cur in span_by_si:
                 s_start, s_end = span_by_si[sel_cur]
-                rel_start, rel_end = s_start - content_top, s_end - content_top
+                rel_start, rel_end = s_start - list_top, s_end - list_top
                 if rel_start < scr:
                     scr = rel_start
                 elif rel_end >= scr + view_h:
@@ -14646,10 +14662,12 @@ def run_tui():
             cv.clip_bounds = None
             for i, segs in enumerate(dash_lines):
                 cv.segs(body_top + i, 0, segs, right_pad=max(2, rpad))
-            cv.clip_bounds = (content_top, body_limit)
-            y = content_top - scr
             if t_key == "accounts":
-                y = cv.section(y, s("sec_accounts", cfg), meta=acct_meta, right_pad=rpad)
+                # Sticky section divider: pinned below the overview, never
+                # scrolled away with the account list.
+                cv.section(content_top, s("sec_accounts", cfg), meta=acct_meta, right_pad=rpad)
+            cv.clip_bounds = (list_top, body_limit)
+            y = list_top - scr
             si = -1
             for row in rows_list:
                 if row["kind"] in ("sep", "section"):
@@ -14660,8 +14678,8 @@ def run_tui():
                 is_sel = (si == sel_cur)
                 rail = ("▌ ", theme.sel_rail) if is_sel else ("  ", theme.text)
                 if row["kind"] == "account":
-                    if y + 2 >= content_top and y < body_limit:
-                        row_hitboxes.append((max(content_top, y), min(body_limit - 1, y + 2), si))
+                    if y + 2 >= list_top and y < body_limit:
+                        row_hitboxes.append((max(list_top, y), min(body_limit - 1, y + 2), si))
                     q = row["q"]
                     acfg = account_cfg_for(q, cfg)
                     prio = acfg.get("priority", 0)
@@ -14784,7 +14802,7 @@ def run_tui():
                     continue
 
                 if row["kind"] == "addslot":
-                    if content_top <= y < body_limit:
+                    if list_top <= y < body_limit:
                         row_hitboxes.append((y, y + 1, si))
                     _add_lbl = s("add_slot_label", cfg)
                     _add_hint = s("add_slot_hint", cfg)
@@ -14798,7 +14816,7 @@ def run_tui():
                     y += 2
                     continue
 
-                if content_top <= y < body_limit:
+                if list_top <= y < body_limit:
                     row_hitboxes.append((y, y, si))
                 label_col = pad_disp(row["label"], 16)
                 lbl_attr = theme.sel_pill if is_sel else theme.text
@@ -14878,7 +14896,7 @@ def run_tui():
                 y += 1
 
             cv.clip_bounds = None
-            cv.scrollbar(content_top, body_limit, scr, view_h, total_h)
+            cv.scrollbar(list_top, body_limit, scr, view_h, total_h)
             if show_tip:
                 safe(h - 3, 0, s("tip_merge_off", cfg), theme.muted)
             if pending_del is not None:
@@ -15947,7 +15965,7 @@ def run_tui():
                         _ttl2 = cfg_now.get("quota_cache_ttl_sec", 120) or 0
                         if _ttl2 > 0:
                             _save_quota_snapshot(results, cands, fallback_ttl=_ttl2, cfg=cfg_now)
-                            _snap2 = _load_quota_snapshot(fallback_ttl=_ttl2)
+                            _snap2 = _load_quota_snapshot(fallback_ttl=_ttl2, cfg=cfg_now)
                             if _snap2:
                                 _SNAP_META.update({"saved_at": _snap2[0], "valid_until": _snap2[3],
                                                    "from_cache": False,

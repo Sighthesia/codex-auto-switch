@@ -133,7 +133,7 @@ Switching back to `cc-switch` never touches slot data; slots are Linux-only
   dbus), its own hostname and `TZ`/`LANG`; the host `~/.codex` and sibling
   slots are masked read-only, so slots cannot leak into each other.
 - **Network isolation (fail-closed)**: per-slot proxy modes — `direct`
-  (proxy vars unset), `shared` (shared proxy URL), `slot_gateway` (local
+  (proxy vars unset), `shared` (shared egress URL, i.e. shared proxy), `slot_gateway` (local
   sing-box gateway; OpenAI domains go only through that slot's upstream, no
   IPv6, no direct fallback). Missing/invalid config refuses to send any
   request instead of silently going direct.
@@ -217,6 +217,12 @@ them in Settings (see Development below).
 - Everything else — dev conventions, subcommand details, the slot directory
   contract and acceptance criteria — is in the repo-root
   [`AGENTS.md`](AGENTS.md); slot design detail in `.specs/slot-isolation.md`.
+
+## UI terminology
+
+- **Browser** = the Moltskin browser profile (used for onboarding/re-login/shelving).
+- **Resume** = in-pane resume via Herdr (`resume_backend=herdr`); without Herdr, headless `codex exec resume` is used.
+- **Shared egress** = the shared network proxy of slot proxy mode `shared` — not conversation sharing, which is controlled by `share_sessions`.
 
 ## Notes
 
