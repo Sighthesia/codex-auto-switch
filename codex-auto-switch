@@ -5837,8 +5837,19 @@ def codex_panes():
     for a in d.get("result", {}).get("agents", []):
         if a.get("agent") != "codex":
             continue
+        pane = a["pane_id"]
         sess = (a.get("agent_session") or {}).get("value")
-        out.append({"pane": a["pane_id"], "session": sess,
+        # Herdr's agent_session binding can be stale (a pane where the user
+        # exited one session and resumed another keeps the old id). The
+        # foreground process argv is the truth; override when it names a
+        # session.
+        try:
+            _pi = _pane_tui_info(pane)
+        except Exception:
+            _pi = None
+        if _pi and _pi.get("sid"):
+            sess = _pi["sid"]
+        out.append({"pane": pane, "session": sess,
                     "status": a.get("agent_status"),
                     "cwd": a.get("cwd") or a.get("foreground_cwd") or ""})
     return out
