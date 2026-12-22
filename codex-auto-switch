@@ -827,15 +827,15 @@ _STR = {
         "dash_marked": "异常停用 {n}",
         "dash_dead": "废号数 {n}（失效 {a}·降智停用 {b}·归档 {c}）",
         "dash_dead_zero": "废号数 0",
-        "dash_week_adds": "本周加号数 {n}",
+        "dash_week_adds": "加号数 {n}/{total}（本周/总）",
         "dash_nodata": "无数据 {n}",
         "dash_capacity": "总余量 ≈{five:.1f}×(5h) / {seven:.1f}×(周)",
         "dash_recovery": "最早恢复 {when}",
-        "dash_switches": "切号次数 今日 {d}（自动 {a}·手动 {m}）· 本周 {w}",
+        "dash_switches": "切号次数 {d}/{w}（今日/本周）",
         "dash_today_usage": "今日用量 ≈{x:.1f}×",
         "dash_shelved": "静置 {n}",
         "dash_pending": "新增中 {n}",
-        "dash_conc": "并发数 {pair}",
+        "dash_conc": "并发数 {pair}（当前/最大）",
         "dash_loading": "额度加载中…",
         "dash_adv_empty": "还没有账号，按 a 新增",
         "dash_adv_ok": "当前账号可用，无需操作",
@@ -1070,15 +1070,15 @@ _STR = {
         "dash_marked": "auto-off {n}",
         "dash_dead": "dead {n} (expired {a}·auto-off {b}·archived {c})",
         "dash_dead_zero": "dead 0",
-        "dash_week_adds": "added this week {n}",
+        "dash_week_adds": "added {n}/{total} (week/total)",
         "dash_nodata": "no-data {n}",
         "dash_capacity": "pool ≈{five:.1f}×(5h) / {seven:.1f}×(7d)",
         "dash_recovery": "earliest recovery {when}",
-        "dash_switches": "switches today {d} (auto {a}·manual {m}) · this week {w}",
+        "dash_switches": "switches {d}/{w} (today/week)",
         "dash_today_usage": "used today ≈{x:.1f}×",
         "dash_shelved": "shelved {n}",
         "dash_pending": "adding {n}",
-        "dash_conc": "concurrency {pair}",
+        "dash_conc": "concurrency {pair} (now/peak)",
         "dash_loading": "Loading quota…",
         "dash_adv_empty": "No accounts yet — press a to add",
         "dash_adv_ok": "Current account is fine — no action needed",
@@ -9993,22 +9993,45 @@ def _overview_week_adds(cfg, now=None, results=None):
 
 
 def _overview_dep_flags():
-    """Installed/available checks for the overview 环境 row (no network)."""
+    """Version strings for the overview 环境 row (None when missing).
+
+    cc-switch and codex are required; bwrap matters for the slot backend;
+    herdr and Moltskin are optional (rendered as missing only if required —
+    optional missing deps are hidden instead of flagged).
+    """
     def _has(cmd):
         try:
             return bool(shutil.which(cmd))
         except Exception:
             return False
+
+    def _ver(argv):
+        try:
+            r = subprocess.run(argv, capture_output=True, text=True, timeout=2)
+        except Exception:
+            return None
+        raw = ((r.stdout or "") + " " + (r.stderr or "")).strip()
+        if not raw:
+            return None
+        m = re.search(r"\b(\d+(?:\.\d+)+[\w.+-]*)\b", raw)
+        if m:
+            return m.group(1)
+        first = raw.splitlines()[0].strip()
+        return first[:24] or None
+
+    out = {}
+    for cmd, argv in (("cc-switch", ["cc-switch", "--version"]),
+                      ("codex", ["codex", "--version"]),
+                      ("herdr", ["herdr", "--version"]),
+                      ("bwrap", ["bwrap", "--version"])):
+        out[cmd] = _ver(argv) if _has(cmd) else None
     d = _moltskin_data_dir()
     try:
         ms_data = d.exists() and any(d.iterdir())
     except Exception:
         ms_data = d.exists()
-    return {"cc-switch": _has("cc-switch"),
-            "codex": _has("codex"),
-            "herdr": _has("herdr"),
-            "bwrap": _has("bwrap"),
-            "moltskin": (_has("moltskin") or ms_data)}
+    out["moltskin"] = bool(_has("moltskin") or ms_data)
+    return out
 
 
 def _overview_external_probe():
@@ -14397,8 +14420,10 @@ def run_tui():
             else:
                 status_cells.append((s("dash_dead_zero", cfg_now), theme.muted))
             _week_adds = _overview_week_adds(cfg_now, time.time(), results)
-            status_cells.append((s("dash_week_adds", cfg_now).format(n=_week_adds),
-                                 theme.text))
+            _all_total = len({str(_q.get("id") or "") for _q in results
+                              if isinstance(_q, dict) and _q.get("id")})
+            status_cells.append((s("dash_week_adds", cfg_now).format(
+                n=_week_adds, total=_all_total or total), theme.text))
             if nodata_n:
                 status_cells.append((s("dash_nodata", cfg_now).format(n=nodata_n), theme.warn))
             if shelved_n:
@@ -14443,8 +14468,7 @@ def run_tui():
             except Exception:
                 _sw = {"today": 0, "today_auto": 0, "today_manual": 0, "week": 0}
             usage_cells.append((s("dash_switches", cfg_now).format(
-                d=_sw["today"], a=_sw["today_auto"], m=_sw["today_manual"],
-                w=_sw["week"]), theme.text))
+                d=_sw["today"], w=_sw["week"]), theme.text))
             # Today's usage ≈ one window per switch today + current account's
             # consumed 5h fraction (estimate: limit switches mean the outgoing
             # account's window was spent).
@@ -14554,25 +14578,27 @@ def run_tui():
             _deps = _ext.get("deps")
             _ms = _ext.get("moltskin")
             if isinstance(_deps, dict):
-                # Dependency readiness (installed/missing), not online/offline:
-                # shows which environment pieces the features need are present.
+                # Dependency readiness: installed deps show their version
+                # (no ✓ when a version is known); missing REQUIRED deps show
+                # ✗; missing OPTIONAL deps (herdr, Moltskin) are hidden.
                 _slot_backend_now = _is_slot_backend(cfg_now)
                 for _dk in ("cc-switch", "codex", "herdr", "bwrap"):
                     if _dk == "bwrap" and not _slot_backend_now:
                         continue
                     _nm = s("dash_dep_herdr", cfg_now) if _dk == "herdr" else _dk
-                    if _deps.get(_dk):
-                        env_cells.append((s("dash_dep_ok", cfg_now).format(name=_nm), theme.ok))
-                    else:
+                    _dv = _deps.get(_dk)
+                    _required = _dk in ("cc-switch", "codex", "bwrap")
+                    if _dv:
+                        env_cells.append((f"{_nm} {_dv}", theme.ok))
+                    elif _required:
                         env_cells.append((s("dash_dep_missing", cfg_now).format(name=_nm), theme.warn))
                 _ms_inst = bool(_deps.get("moltskin")) or (isinstance(_ms, dict) and _ms.get("ok"))
-                if not _ms_inst:
-                    env_cells.append((s("dash_moltskin_missing", cfg_now), theme.warn))
-                elif isinstance(_ms, dict) and _ms.get("ok") and _ms.get("version"):
-                    env_cells.append((s("dash_moltskin_up", cfg_now).format(
-                        ver=_ms.get("version")), theme.ok))
-                else:
-                    env_cells.append((s("dash_moltskin_ok", cfg_now), theme.ok))
+                if _ms_inst:
+                    if isinstance(_ms, dict) and _ms.get("ok") and _ms.get("version"):
+                        env_cells.append((s("dash_moltskin_up", cfg_now).format(
+                            ver=_ms.get("version")), theme.ok))
+                    else:
+                        env_cells.append((s("dash_moltskin_ok", cfg_now), theme.ok))
             else:
                 env_cells.append((s("dash_deps_loading", cfg_now), theme.muted))
             env_cells.append((s("dash_isolation", cfg_now).format(

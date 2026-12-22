@@ -389,12 +389,15 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   latency without fingerprint shows `连接(探针)`). `环境`: starts with
   `codex-auto-switch vX.Y.Z·MM-DD` (first cell so width truncation never
   hides the version), then a dependency-readiness checklist instead of
-  online/offline status: `cc-switch ✓/✗`, `codex ✓/✗`, `续跑(herdr) ✓/✗`,
-  `bwrap ✓/✗` (slot backend only), Moltskin `Moltskin {ver}` when the
-  local manager answers `/api/v1/health` (localhost manager-port, never
-  starts the service), else `Moltskin ✓` when installed (binary on PATH or
-  non-empty data dir, `_overview_dep_flags`) and `Moltskin ✗` when missing —
-  never an online/offline label. Then isolation method (`隔离
+  online/offline status: installed tools show their version, never a ✓
+  (`cc-switch 5.13.0`, `codex 0.179.0`, `续跑(herdr) 0.9.5`, `bwrap 0.13.1`,
+  `Moltskin 1.0.8`); a missing REQUIRED dep shows `{name} ✗` (cc-switch,
+  codex, bwrap when slot backend); a missing OPTIONAL dep is hidden
+  (herdr, Moltskin). `_overview_dep_flags` runs `<cmd> --version` (2 s
+  timeout, daemon probe thread) and extracts the version token; Moltskin
+  uses the manager `/api/v1/health` version (localhost manager-port, never
+  starts the service) or `Moltskin ✓` when installed without a version
+  (binary on PATH or non-empty data dir). Then isolation method (`隔离
   bwrap/<proxy label>` or `隔离 无（CC Switch）`), SMS balance (`接码 ¥x.00`
   via smszaoci `/api/session` login, warns when below price_fen), account-ops
   script update date. Terminology: Moltskin keeps its product name,
@@ -407,12 +410,14 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   thread with a 60 s TTL (`_overview_external_status`, included in TUI busy
   state so completion redraws; placeholders while loading, failure keeps
   last good data). `状态`: `可用 n/总数`, always-visible `废号数` (expired +
-  auto-disabled + archived; archived counts as dead), `本周加号数` (accounts
-  added since local Monday 00:00 via `_overview_week_adds`: slot.json
-  `created_at` for slots, token `login_at` proxy for cc-switch), then
-  no-data/shelved/pending when non-zero and `并发数` counters. `用量`: `切号次数` today
-  (since local midnight, split auto/manual) + this week (since Monday 00:00)
-  from state `switch_history` — 90-day `[ts, kind]` ring appended by
+  auto-disabled + archived; archived counts as dead), `加号数 {week}/{total}
+  （本周/总）` (accounts added since local Monday 00:00 via
+  `_overview_week_adds`: slot.json `created_at` for slots, token `login_at`
+  proxy for cc-switch; total = all accounts incl. archived), then
+  no-data/shelved/pending when non-zero and `并发数 {now}/{peak}
+  （当前/最大）`. `用量`: `切号次数 {today}/{week}（今日/本周）` (since
+  local midnight / Monday 00:00, from state `switch_history`) — 90-day
+  `[ts, kind]` ring appended by
   `switch_and_resume` (auto), `_record_switch_event` (manual) and the
   watcher's external-switch detection (manual, de-duped within 120 s),
   union-merged in `save_state`; `今日用量 ≈N×` = today's switches + current
