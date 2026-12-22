@@ -802,6 +802,11 @@ _STR = {
         "dash_avail": "可用 {n}/{total}",
         "dash_expired": "失效 {n}",
         "dash_marked": "异常停用 {n}",
+        "dash_dead": "废 {n}（失效{a}·降智停用{b}）",
+        "dash_nodata": "无数据 {n}",
+        "dash_capacity": "总余量 ≈{five:.1f}×(5h) / {seven:.1f}×(周)",
+        "dash_recovery": "最早恢复 {when}",
+        "dash_switches": "切号 24h {d}（自动 {a}·手动 {m}）· 7天 {w}",
         "dash_shelved": "静置 {n}",
         "dash_pending": "新增中 {n}",
         "dash_conc": "并发 {pair}",
@@ -1011,6 +1016,11 @@ _STR = {
         "dash_avail": "avail {n}/{total}",
         "dash_expired": "expired {n}",
         "dash_marked": "auto-off {n}",
+        "dash_dead": "dead {n} (expired {a}·auto-off {b})",
+        "dash_nodata": "no-data {n}",
+        "dash_capacity": "pool ≈{five:.1f}×(5h) / {seven:.1f}×(7d)",
+        "dash_recovery": "earliest recovery {when}",
+        "dash_switches": "switches 24h {d} (auto {a}·manual {m}) · 7d {w}",
         "dash_shelved": "shelved {n}",
         "dash_pending": "adding {n}",
         "dash_conc": "conc {pair}",
@@ -1188,6 +1198,14 @@ def save_state(st):
             merged = [t for t in merged if now_s - t < 3600]
             if merged or st.get("switch_times") or disk.get("switch_times"):
                 st["switch_times"] = merged
+            # Switch history (90d): union disk+memory so a stale watcher
+            # copy cannot erase switches recorded by a manual/TUI process.
+            _hist_pairs = set()
+            for _src in (disk.get("switch_history"), st.get("switch_history")):
+                for _ts, _kind in _switch_history_normalize(_src, now_s):
+                    _hist_pairs.add((round(_ts, 3), _kind))
+            if _hist_pairs or disk.get("switch_history") or st.get("switch_history"):
+                st["switch_history"] = [[t, k] for t, k in sorted(_hist_pairs)]
             # Same-field union for flagged accounts: an older watcher copy or
             # a concurrent manual check may hold a stale in-memory state.
             # Never let such a writer silently clear a capacity flag. Explicit
@@ -5278,6 +5296,56 @@ def _enable_account(provider_id):
     save_state(st)
 
 
+SWITCH_HISTORY_RETENTION_SEC = 90 * 86400
+
+
+def _switch_history_normalize(hist, now=None):
+    """Normalize state switch_history entries to sorted [ts, kind] pairs."""
+    now = time.time() if now is None else now
+    out = []
+    for e in hist or []:
+        try:
+            if isinstance(e, (list, tuple)) and len(e) >= 2:
+                ts, kind = float(e[0]), str(e[1])
+            else:
+                ts, kind = float(e), "auto"
+        except (TypeError, ValueError):
+            continue
+        if kind not in ("auto", "manual"):
+            kind = "auto"
+        if 0 <= now - ts < SWITCH_HISTORY_RETENTION_SEC:
+            out.append([ts, kind])
+    out.sort()
+    return out
+
+
+def _record_switch_history(st, kind="auto", ts=None):
+    """Append a switch timestamp (retained 90d) for dashboard 24h/7d counts."""
+    if not isinstance(st, dict):
+        return
+    ts = time.time() if ts is None else float(ts)
+    # Prune against the real clock, not the appended ts: entries newer
+    # than ts (out-of-order backfill in tests) must survive.
+    hist = _switch_history_normalize(st.get("switch_history"))
+    hist.append([ts, kind if kind in ("auto", "manual") else "auto"])
+    hist.sort()
+    st["switch_history"] = hist
+
+
+def switch_history_stats(st, now=None):
+    """Rolling 24h/7d switch counts split by auto/manual."""
+    now = time.time() if now is None else now
+    hist = _switch_history_normalize((st or {}).get("switch_history"), now)
+    stats = {"h24": 0, "h24_auto": 0, "h24_manual": 0, "d7": 0}
+    for ts, kind in hist:
+        if now - ts < 7 * 86400:
+            stats["d7"] += 1
+        if now - ts < 86400:
+            stats["h24"] += 1
+            stats["h24_auto" if kind == "auto" else "h24_manual"] += 1
+    return stats
+
+
 def _bump_account_event(st, pid, counter, ts_field=None, extra=None):
     """Increment a per-account counter in a state dict (in-memory or loaded)."""
     if not isinstance(st, dict) or not pid:
@@ -5307,6 +5375,7 @@ def _record_switch_event(provider_id):
     try:
         st = load_state()
         _bump_account_event(st, provider_id, "switches_to", "last_switch_at")
+        _record_switch_history(st, "manual")
         save_state(st)
     except Exception:
         pass
@@ -7710,6 +7779,7 @@ def switch_and_resume(candidate, pane_ids, st, cfg, previous_email="", exec_sess
         return False
     recent.append(now)
     st["switch_times"] = recent
+    _record_switch_history(st, "auto", now)
     st["_last_current_account"] = candidate["id"]
     _bump_account_event(st, candidate["id"], "switches_to", "last_switch_at")
     _invalidate_quota_snapshot()
@@ -13098,11 +13168,13 @@ def run_tui():
             return s("keys_info", cfg_now)
 
         def _dashboard_lines(cfg_now, cur, conc, avail_w):
-            """Accounts-tab advice overview: status chips + prioritized advice.
+            """Accounts-tab advice overview: status chips + stats + advice.
 
-            Always returns two lines (the second may be empty) so the layout
-            height is stable; items that do not fit `avail_w` are dropped
-            instead of being clipped mid-phrase.
+            Always returns three lines (later ones may be empty) so the
+            layout height is stable; items that do not fit `avail_w` are
+            dropped instead of being clipped mid-phrase. Line 2 shows pool
+            capacity in full-window units, earliest recovery and rolling
+            24h/7d switch counts (from state switch_history).
             """
             pool = [q for q in results if not is_archived(q, cfg_now)]
             total = len(pool)
@@ -13146,17 +13218,20 @@ def run_tui():
             if loading_n and total - loading_n == 0 and not pend_n:
                 return [[(s("dash_title", cfg_now), theme.accent_bold),
                          ("  ", theme.text),
-                         ("⏳ " + s("dash_loading", cfg_now), theme.warn)], []]
+                         ("⏳ " + s("dash_loading", cfg_now), theme.warn)], [], []]
             conc_cur = int((conc or {}).get("current") or 0)
             line1 = [(s("dash_title", cfg_now), theme.accent_bold), ("  ", theme.text)]
             used_w = _disp_width(s("dash_title", cfg_now)) + 2
             max_w = max(10, int(avail_w or 80))
             chips = [(s("dash_avail", cfg_now).format(n=usable_n, total=total),
                       theme.ok if usable_n > 0 else (theme.muted if loading_n else theme.err))]
-            if expired_n:
-                chips.append((s("dash_expired", cfg_now).format(n=expired_n), theme.err))
-            if marked_n:
-                chips.append((s("dash_marked", cfg_now).format(n=marked_n), theme.warn))
+            _dead_n = expired_n + marked_n
+            if _dead_n:
+                chips.append((s("dash_dead", cfg_now).format(n=_dead_n, a=expired_n,
+                                                               b=marked_n),
+                              theme.err if expired_n else theme.warn))
+            if nodata_n:
+                chips.append((s("dash_nodata", cfg_now).format(n=nodata_n), theme.warn))
             if shelved_n:
                 chips.append((s("dash_shelved", cfg_now).format(n=shelved_n), theme.muted))
             if pend_n:
@@ -13173,6 +13248,59 @@ def run_tui():
                     line1.append((sep, theme.muted))
                 line1.append((txt, attr))
                 used_w += seg_w
+
+            # Line 2 (stats): pool capacity in "one full account window"
+            # units (sum of remaining % / 100 over enabled, healthy
+            # accounts), earliest recovery, and rolling switch counts.
+            stats_segs = []
+            _cap5 = _cap7 = 0.0
+            _cap5_n = _cap7_n = 0
+            _now = time.time()
+            _earliest_rec = None
+            for q in pool:
+                if q.get("_loading") or not q.get("ok"):
+                    continue
+                acfg = account_cfg_for(q, cfg_now)
+                if acfg.get("shelved") or not acfg.get("enabled", True):
+                    continue
+                if q.get("five") is not None:
+                    _cap5 += max(0.0, 100.0 - float(q["five"]))
+                    _cap5_n += 1
+                if q.get("seven") is not None:
+                    _cap7 += max(0.0, 100.0 - float(q["seven"]))
+                    _cap7_n += 1
+                if not usable(q, cfg_now):
+                    _at, _why = _account_recovery_at(q, cfg_now, _now)
+                    if _at and _at > _now and (_earliest_rec is None or _at < _earliest_rec):
+                        _earliest_rec = _at
+            _stats_txt = []
+            if _cap5_n and _cap7_n:
+                _stats_txt.append(s("dash_capacity", cfg_now).format(
+                    five=_cap5 / 100.0, seven=_cap7 / 100.0))
+            elif _cap5_n:
+                _stats_txt.append(s("dash_capacity", cfg_now).format(
+                    five=_cap5 / 100.0, seven=0.0))
+            if _earliest_rec is not None:
+                _stats_txt.append(s("dash_recovery", cfg_now).format(
+                    when=short_reset(_ts_to_iso(_earliest_rec), cfg_now)))
+            try:
+                _sw = switch_history_stats(load_state(), _now)
+            except Exception:
+                _sw = None
+            if _sw and (_sw["h24"] or _sw["d7"]):
+                _stats_txt.append(s("dash_switches", cfg_now).format(
+                    d=_sw["h24"], a=_sw["h24_auto"], m=_sw["h24_manual"], w=_sw["d7"]))
+            used_w2 = 2
+            for i, txt in enumerate(_stats_txt):
+                seg = (("  · " if i else "") + txt)
+                seg_w = _disp_width(seg)
+                if used_w2 + seg_w > max_w:
+                    break
+                if i:
+                    stats_segs.append(("  · ", theme.muted))
+                stats_segs.append((txt, theme.text))
+                used_w2 += seg_w
+            line2 = [("  ", theme.text)] + stats_segs
 
             adv = []  # (icon, text, attr)
             cur_q = next((q for q in pool if q.get("id") == cur), None)
@@ -13233,23 +13361,23 @@ def run_tui():
                         adv.append(("⏳", s("dash_loading", cfg_now), theme.warn))
                     else:
                         adv.append(("✓", s("dash_adv_ok", cfg_now), theme.ok))
-            line2 = [("  ", theme.text)]
-            used_w2 = 2
+            line3 = [("  ", theme.text)]
+            used_w3 = 2
             for i, (ic, txt, attr) in enumerate(adv):
                 seg = (("  ·  " if i else "") + ic + " " + txt)
                 seg_w = _disp_width(seg)
-                if used_w2 + seg_w > max_w:
+                if used_w3 + seg_w > max_w:
                     if i == 0:
-                        _room = max_w - used_w2
+                        _room = max_w - used_w3
                         if _room > 0:
-                            line2.append((trunc_disp(ic + " " + txt, _room), attr))
+                            line3.append((trunc_disp(ic + " " + txt, _room), attr))
                     break
                 if i:
-                    line2.append(("  ·  ", theme.muted))
-                line2.append((ic + " ", attr))
-                line2.append((txt, attr))
-                used_w2 += seg_w
-            return [line1, line2]
+                    line3.append(("  ·  ", theme.muted))
+                line3.append((ic + " ", attr))
+                line3.append((txt, attr))
+                used_w3 += seg_w
+            return [line1, line2, line3]
 
         def draw():
             nonlocal cfg, tab_hitboxes, row_hitboxes
@@ -13304,7 +13432,7 @@ def run_tui():
             _deg_conc_keys = ({str(a.get("key") or "")
                                for a in ((_conc_draw or {}).get("active") or [])}
                               if t_key == "accounts" else set())
-            content_top = body_top + (2 if t_key == "accounts" else 0)
+            content_top = body_top + (3 if t_key == "accounts" else 0)
             view_h = max(1, body_limit - content_top)
 
             span_by_si = {}
@@ -15515,6 +15643,11 @@ def cycle(st, cfg, from_start=False):
     if _cur_now and st.get("_last_current_account") and _cur_now != st.get("_last_current_account"):
         log(f"EVENT account changed {str(st.get('_last_current_account'))[:8]} -> {_cur_now[:8]} (manual/external switch presumed)")
         st["switch_times"] = list(st.get("switch_times") or []) + [time.time()]
+        # Manual CLI/TUI switches already recorded history in their own
+        # process; don't double-count when the watcher notices afterwards.
+        _hist = _switch_history_normalize(st.get("switch_history"))
+        if not _hist or time.time() - _hist[-1][0] > 120:
+            _record_switch_history(st, "manual")
         st["_last_current_account"] = _cur_now
         # An external switch means another client/UI may have used the
         # pool since our ledger was written; drop it so the next decision

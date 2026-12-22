@@ -350,10 +350,16 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   token JSON/home paths), `o` open containing folder
   (`_open_containing_folder`). Resize re-wraps entries.
 - TUI layout: two tabs, Accounts and Settings (`Tab`/`Shift+Tab`/`1`-`2`).
-  The Accounts tab pins a two-line advice overview board above the account
-  list (`建议总览`: availability/expired/auto-disabled/shelved/pending/
-  concurrency chips and prioritized advice such as the switch target,
-  earliest recovery, expired re-login hints, or all-clear). Body clipped
+  The Accounts tab pins a three-line advice overview board above the account
+  list (`建议总览`: line 1 availability/dead(expired+auto-disabled)/no-data/
+  shelved/pending/concurrency chips; line 2 pool capacity in full-window
+  units (sum of remaining %/100 over enabled healthy accounts, 5h and 7d),
+  earliest recovery, and rolling 24h/7d switch counts split auto/manual
+  from state `switch_history` — 90-day `[ts, kind]` ring appended by
+  `switch_and_resume` (auto), `_record_switch_event` (manual) and the
+  watcher's external-switch detection (manual, de-duped within 120 s),
+  union-merged in `save_state`; line 3 prioritized advice such as the
+  switch target, earliest recovery, expired re-login hints, or all-clear). Body clipped
   above the tip/message/footer lines with automatic scrolling so the
   selected row stays visible; the 3-line account cards mirror CC Switch
   (plan/login date/provider count + remaining bars/percent/reset/relative
