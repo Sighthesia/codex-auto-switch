@@ -1884,27 +1884,59 @@ class _ZaociSmsFlow:
 
     def _select_sms_channel(self, mk, pid, tid):
         """Select the Text message/SMS channel when the add-phone page offers
-        a channel choice (never WhatsApp); no-op when there is no selector."""
-        try:
-            r = mk.js(pid, tid, """(()=>{
-              const vis=e=>{if(!e)return false;try{const st=getComputedStyle(e);
-                if(!st||st.display==='none'||st.visibility==='hidden')return false;
-                const rc=e.getBoundingClientRect();return rc.width>0&&rc.height>0;}catch(_){return false;}};
-              const norm=s=>(s||'').replace(/\\s+/g,' ').trim();
-              const cands=[...document.querySelectorAll('label,button,[role=radio],[role=option]')].filter(vis);
-              const el=cands.find(e=>{const t=norm(e.innerText||e.textContent).toLowerCase();
-                return (/text message/.test(t)||t==='sms'||t.includes('短信'))&&!/whatsapp/.test(t);});
-              if(!el)return 'none';
-              (el.closest('label')||el).click();
-              return norm(el.innerText||el.textContent).slice(0,60);})()""")
-        except Exception:
+        one (never WhatsApp); no-op when absent. OpenAI disables the SMS
+        radio entirely for WhatsApp-only numbers - then rotation, not
+        clicking, is the fix. Verify the checked state actually flipped."""
+        probe = """(()=>{const lab=[...document.querySelectorAll('label')].find(e=>{const t=(e.innerText||'').trim().toLowerCase();return (/text message/.test(t)||t==='sms')&&!/whatsapp/.test(t);});
+          if(!lab)return JSON.stringify({found:false});
+          const inp=lab.querySelector('input[type=radio]');
+          return JSON.stringify({found:true,checked:inp?inp.checked:false,disabled:inp?inp.disabled:true});})()"""
+        def _state():
+            try:
+                return json.loads(mk.js(pid, tid, probe) or "{}")
+            except Exception:
+                return {}
+        st = _state()
+        if not st.get("found"):
             return "none"
-        if r and r != "none":
-            log(f"  已选择短信渠道（非 WhatsApp）: {r!r}")
-        return r or "none"
+        if st.get("checked"):
+            return "already"
+        if st.get("disabled"):
+            log("  ⚠ Text Message 渠道被禁用（号码为 WhatsApp-only），选不了短信渠道")
+            return "disabled"
+        try:
+            mk.js(pid, tid, """(()=>{const lab=[...document.querySelectorAll('label')].find(e=>{const t=(e.innerText||'').trim().toLowerCase();return (/text message/.test(t)||t==='sms')&&!/whatsapp/.test(t);});
+              const inp=lab&&lab.querySelector('input[type=radio]'); if(inp)inp.click(); return 'clicked';})()""")
+        except Exception:
+            pass
+        time.sleep(0.5)
+        if _state().get("checked"):
+            log("  已选择短信渠道（非 WhatsApp）")
+            return "selected"
+        # JS click did not flip the controlled radio: trusted CDP click.
+        try:
+            mk.js(pid, tid, """(()=>{document.querySelectorAll('[data-cas-radio]').forEach(e=>e.removeAttribute('data-cas-radio'));
+              const lab=[...document.querySelectorAll('label')].find(e=>{const t=(e.innerText||'').trim().toLowerCase();return (/text message/.test(t)||t==='sms')&&!/whatsapp/.test(t);});
+              const inp=lab&&lab.querySelector('input[type=radio]'); if(inp)inp.setAttribute('data-cas-radio','1'); return inp?'tagged':'no-input';})()""")
+            mk.call(f"/profiles/{pid}/pages/click", "POST",
+                    {"selector": "[data-cas-radio]", "target_id": tid, "input_mode": "fast"}, timeout=30)
+            time.sleep(0.5)
+        except Exception as e:
+            log(f"  WARN 选择短信渠道失败: {e}")
+        if _state().get("checked"):
+            log("  已选择短信渠道（非 WhatsApp）")
+            return "selected"
+        log("  WARN 短信渠道点击后未选中（可能被 OpenAI 锁定）")
+        return "unselected"
 
     def _fill_tel(self, mk, pid, tid):
-        self._select_sms_channel(mk, pid, tid)
+        r = self._select_sms_channel(mk, pid, tid)
+        if r in ("disabled", "unselected"):
+            # Clearing the number first resets OpenAI's channel lock
+            # (WhatsApp-only state) back to SMS; then select + fill.
+            _fill_input(mk, pid, tid, "input[type=tel]", "")
+            time.sleep(0.8)
+            self._select_sms_channel(mk, pid, tid)
         return _fill_input(mk, pid, tid, "input[type=tel]", self.national)
 
     def handle_add_phone(self, mk, pid, tid, tel, text):
@@ -2016,6 +2048,15 @@ class _ZaociSmsFlow:
                                       "^Back$|different phone|different number|use another|change number|try another|重新输入|返回上一步|上一步")
             if clicked != "none":
                 log(f"  已尝试回到换号页面: {clicked!r}（新号将自动填入）")
+                return
+        except Exception:
+            pass
+        # The phone-verification page has no Back control (only Continue /
+        # Resend): fall back to history.back(), which lands on choose-account
+        # or add-phone - both handled by the caller's loop.
+        try:
+            mk.js(pid, tid, "(()=>{history.back();return 'back'})()")
+            log("  已尝试浏览器返回（history.back）回到换号页（新号将自动填入）")
         except Exception:
             pass
 
