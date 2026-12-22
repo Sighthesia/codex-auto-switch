@@ -31,15 +31,32 @@ Codex 账号自动添加和验证，限流/降智时自动切号并续跑会话�
 
 ## 依赖与选型理由
 
-| 依赖 | 必需 | 为什么选它 |
+| 依赖 | 何时需要 | 作用 / 为什么选它 |
 |---|---|---|
-| Python 3.10+（纯标准库） | 是 | 单文件零依赖：易审计、易移植、fork 后改一处即可 |
-| [CC Switch](https://github.com/farion1231/cc-switch) CLI/GUI | cc-switch 后端 | 账号与额度的唯一数据源；官方账号原生不进故障转移队列，只能经其 CLI 切号/查额度，令牌轮换由它负责 |
-| [Codex CLI](https://github.com/openai/codex)（ChatGPT 登录） | 是 | 实际客户端：daemon、会话 rollout 都归它管 |
-| [Moltskin](https://github.com/yushui2022/Moltskin-Browser) | 加号/重登时 | 每账号一个浏览器配置，才能自动网页登录（密码+TOTP）+浏览器 OAuth；设备码登录对 Team 账号不可用，故不用 |
-| [Herdr](https://herdr.dev) | 否 | 有它才能在原 pane 里续跑；没有则无头 `codex exec resume` |
-| `bwrap` / sing-box | slot 后端（Linux） | bwrap 做命名空间隔离；sing-box 做每槽独立出口网关，配额/凭据也可走本机代理 |
-| Bun + `lmfpd` | 指纹检测时 | 官方 Dubias 指纹判定 CLI，经 `bunx lmfpd@latest` 调用，缺失只影响指纹层 |
+| Python 3.10+（纯标准库） | 总是 | 单文件零依赖：易审计、易移植、fork 后改一处即可 |
+| [Codex CLI](https://github.com/openai/codex)（ChatGPT 登录） | 总是 | 实际客户端：daemon、会话 rollout 都归它管 |
+| [CC Switch](https://github.com/farion1231/cc-switch) CLI/GUI | 取决于后端（见下） | 官方账号不进其故障转移队列，cc-switch 后端只能经其 CLI 切号/查额度，令牌轮换由它负责；slot 后端仅只读用于中转暂停信号与旧数据统计 |
+| [Moltskin](https://github.com/yushui2022/Moltskin-Browser) | 加号/重登/静置时 | 每账号一个浏览器配置，才能自动网页登录（密码+TOTP）+浏览器 OAuth；设备码登录对 Team 账号不可用，故不用 |
+| [Herdr](https://herdr.dev) | 可选 | 有它才能在原 pane 里续跑；没有则无头 `codex exec resume` |
+| `bwrap` | slot 后端必需（Linux） | 命名空间隔离：独立 `CODEX_HOME`/machine-id/hostname |
+| `sing-box` | 可选（仅 slot 的 `slot_gateway` 出口模式） | 每槽独立出口网关；`shared` 共享出口模式不需要 |
+| Bun + `lmfpd` | 可选（指纹检测层） | 官方 Dubias 指纹判定 CLI，经 `bunx lmfpd@latest` 调用，缺失只影响指纹层 |
+
+### CC Switch 的角色与后端选择
+
+- `account_backend: "cc-switch"`（默认）：**核心依赖**。账号池、额度、切号、OAuth 库与令牌轮换都以 CC Switch 为唯一数据源，经 `cc-switch provider quota/switch` 驱动。
+- `account_backend: "slot"`：账号、额度、切号、重登、令牌全部走槽位原生（槽内 `auth.json` + `wham/usage` + `slot_activate`），全程不经 CC Switch CLI；但仍有两处**只读** CC Switch：
+  1. **中转暂停信号**：`pause_on_non_official` 读 CC Switch 当前 provider 卡判断是否非官方。
+  2. **旧数据统计**：`slot import-legacy`、`pool report`、`pool detail` 读取 CC Switch DB/OAuth 库里的隔离前旧账号与历史。
+- 两种后端都必需：Python、Codex CLI；做加号/重登/静置还需 Moltskin。
+
+### 切到中转站会冲突吗？
+
+不会，看门狗会自动暂停（默认 `pause_on_non_official: true`）：
+
+- 检测到 CC Switch 当前卡是非官方（中转/自定义）后，整周期暂停：不查额度、不降智检测、不标记、不自动切号，并推进 rollout 偏移避免中转期间的完成事件在切回后误触发；切回官方卡后自动恢复。手动切号（TUI 确认 / `switch`）仍然可用。
+- `slot` 后端额外会取消发布宿主 control socket/`auth.json` 软链并停掉当前槽位 daemon，让宿主 Codex 直接使用 CC Switch 写入的中转配置；`cc-switch` 后端只停自动动作（daemon 与 `~/.codex` 配置本就归 CC Switch/Codex 管）。
+- 若设为 `false`，自动切号可能把中转配置覆盖回官方卡，建议保持开启。
 
 ## 系统适配与安装
 
@@ -76,7 +93,7 @@ codex-auto-switch pool list|detail|pin|enable|disable|unflag|shelve|unshelve|arc
 codex-auto-switch pool report [--days 30] [--json]   # 账号体检：废号（含归档）、出口与连带标记相关性
 codex-auto-switch switch <account>
 codex-auto-switch sessions [--search 词]     # 跨账号会话：resume <id>|merge
-codex-auto-switch slot init|add|list|verify|activate|sync|import-host
+codex-auto-switch slot init|add|list|verify|activate|sync|import-host|import-legacy
 codex-auto-switch config show|set <key> <value>
 codex-auto-switch-relogin --auto --all       # 全部失效账号自动重登
 codex-auto-switch-relogin --add 'email---password---2FA'
@@ -103,7 +120,7 @@ rollout 出现 usage_limit_exceeded / capacity ─┐
 | | `cc-switch`（默认） | `slot`（可选，Linux） |
 |---|---|---|
 | 隔离 | 无：共享 `~/.codex`、`auth.json`、state DB | 每账号独立 `codex-home` + 沙箱，互不可见 |
-| 账号/额度来源 | CC Switch CLI 与其令牌库 | 槽内 `auth.json` + `wham/usage`，不碰 CC Switch 库 |
+| 账号/额度来源 | CC Switch CLI 与其令牌库 | 槽内 `auth.json` + `wham/usage`（CC Switch 仅作暂停信号与旧数据统计） |
 | 切换方式 | `provider switch` + 重启 daemon | 停旧槽、启新槽并原子发布宿主软链 |
 | 适用 | 简单、与 CC Switch 完全共存 | 多账号防串扰、需独立代理出口时 |
 
@@ -125,7 +142,8 @@ rollout 出现 usage_limit_exceeded / capacity ─┐
   （含关闭会话全量同步 `slot sync` 与宿主会话批量导入 `slot import-host`）；
   关闭共享的槽位之间不拷任何会话、也不带摘要，新槽从全新会话开始。
 - **原生令牌管理**：槽位 auth 只存槽内 `codex-home/auth.json`，
-  额度走 `wham/usage`、刷新走加锁原子写，全程不碰 CC Switch 数据库。
+  额度走 `wham/usage`、刷新走加锁原子写，该路径全程不碰 CC Switch 数据库
+  （仅有中转暂停信号与旧数据统计两处只读）。
 
 ```bash
 codex-auto-switch slot add 'email---password---2FA'   # 一条命令：分配槽位+登录+建卡

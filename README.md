@@ -44,15 +44,32 @@ independently in its own isolated environment, and account shelving.
 
 ## Dependencies and why
 
-| Dependency | Required | Why this choice |
+| Dependency | When needed | Role / why this choice |
 |---|---|---|
-| Python 3.10+ (stdlib only) | yes | Single file, zero dependencies: easy to audit, port, and fork |
-| [CC Switch](https://github.com/farion1231/cc-switch) CLI/GUI | cc-switch backend | The single source of truth for accounts/quotas; official accounts never join its failover queue, so switching/quota must go through its CLI, and it owns token rotation |
-| [Codex CLI](https://github.com/openai/codex) (ChatGPT login) | yes | The actual client: it owns the daemon and session rollouts |
-| [Moltskin](https://github.com/yushui2022/Moltskin-Browser) | onboarding/re-login | One browser profile per account enables automatic web login (password+TOTP) + browser OAuth; device-code login is unavailable for Team accounts, so it is never used |
+| Python 3.10+ (stdlib only) | always | Single file, zero dependencies: easy to audit, port, and fork |
+| [Codex CLI](https://github.com/openai/codex) (ChatGPT login) | always | The actual client: it owns the daemon and session rollouts |
+| [CC Switch](https://github.com/farion1231/cc-switch) CLI/GUI | depends on backend (below) | Official accounts never join its failover queue, so the cc-switch backend must switch/query through its CLI and it owns token rotation; the slot backend only reads it for the relay-pause signal and legacy statistics |
+| [Moltskin](https://github.com/yushui2022/Moltskin-Browser) | onboarding/re-login/shelving | One browser profile per account enables automatic web login (password+TOTP) + browser OAuth; device-code login is unavailable for Team accounts, so it is never used |
 | [Herdr](https://herdr.dev) | optional | Enables in-pane resume; without it, headless `codex exec resume` is used |
-| `bwrap` / sing-box | slot backend (Linux) | bwrap provides namespace isolation; sing-box provides a per-slot egress gateway (quota/credentials may also use a host proxy) |
-| Bun + `lmfpd` | fingerprint layer | The official Dubias fingerprint CLI, invoked via `bunx lmfpd@latest`; missing it only affects that layer |
+| `bwrap` | required for slot backend (Linux) | Namespace isolation: private `CODEX_HOME` / machine-id / hostname |
+| `sing-box` | optional (slot `slot_gateway` egress mode only) | Per-slot egress gateway; the `shared` egress mode does not need it |
+| Bun + `lmfpd` | optional (fingerprint layer) | Official Dubias fingerprint CLI via `bunx lmfpd@latest`; missing it only affects that layer |
+
+### The role of CC Switch and choosing a backend
+
+- `account_backend: "cc-switch"` (default): **core dependency**. Accounts, quotas, switching, the OAuth store and token rotation all use CC Switch as the single source of truth, driven through `cc-switch provider quota/switch`.
+- `account_backend: "slot"`: accounts, quotas, switching, re-login and tokens are native to each slot (slot `auth.json` + `wham/usage` + `slot_activate`), never through the CC Switch CLI; CC Switch is still **read-only** in two places:
+  1. **Relay-pause signal**: `pause_on_non_official` reads CC Switch's current provider card to detect a non-official provider.
+  2. **Legacy statistics**: `slot import-legacy`, `pool report` and `pool detail` read pre-slot accounts/history from the CC Switch DB/OAuth store.
+- Both backends always need Python and the Codex CLI; onboarding/re-login/shelving also need Moltskin.
+
+### What happens when CC Switch is switched to a relay?
+
+No conflict — the watcher pauses itself (`pause_on_non_official: true` by default):
+
+- When CC Switch's current card is non-official (relay/custom), the whole cycle pauses: no quota queries, degrade checks, marking or automatic switching, and rollout offsets advance so relay-era events cannot fire stale triggers after switching back; it resumes automatically once an official card is current again. Manual switches (TUI confirm / `switch`) still work.
+- The `slot` backend additionally unpublishes the host control socket/`auth.json` symlinks and stops the active slot daemon so host Codex uses the relay config CC Switch wrote; the `cc-switch` backend only stops automatic actions (daemon/`~/.codex` config are owned by CC Switch/Codex anyway).
+- With `false`, automatic switching could overwrite the relay config back to an official card, so keep it enabled.
 
 ## Platform support and install
 
@@ -91,7 +108,7 @@ codex-auto-switch pool list|detail|pin|enable|disable|unflag|shelve|unshelve|arc
 codex-auto-switch pool report [--days 30] [--json]   # audit: dead accounts (incl. archived), egress + collateral-mark correlation
 codex-auto-switch switch <account>
 codex-auto-switch sessions [--search term]   # cross-account sessions: resume <id>|merge
-codex-auto-switch slot init|add|list|verify|activate|sync|import-host
+codex-auto-switch slot init|add|list|verify|activate|sync|import-host|import-legacy
 codex-auto-switch config show|set <key> <value>
 codex-auto-switch-relogin --auto --all       # re-login all expired accounts
 codex-auto-switch-relogin --add 'email---password---2FA'
@@ -119,7 +136,7 @@ The trade-off between the two backends:
 | | `cc-switch` (default) | `slot` (optional, Linux) |
 |---|---|---|
 | Isolation | none: shared `~/.codex`, `auth.json`, state DB | private `codex-home` + sandbox per account, mutually invisible |
-| Account/quota source | CC Switch CLI and its token store | slot-local `auth.json` + `wham/usage`; never touches the CC Switch DB |
+| Account/quota source | CC Switch CLI and its token store | slot-local `auth.json` + `wham/usage` (CC Switch read-only for relay-pause signal + legacy stats) |
 | Switching | `provider switch` + daemon restart | stop old slot, start new one, atomically republish host symlinks |
 | Fit | simple, fully coexists with CC Switch | many accounts without cross-talk, or per-account proxy egress needed |
 
@@ -147,7 +164,8 @@ Switching back to `cc-switch` never touches slot data; slots are Linux-only
   nothing is copied and no summary is carried — the new slot starts fresh.
 - **Native token handling**: slot auth lives only in the slot's
   `codex-home/auth.json`; quota uses `wham/usage` and refresh uses locked
-  atomic writes — the CC Switch DB is never touched on this path.
+  atomic writes — the CC Switch DB is never touched on this path (only
+  two read-only uses remain: relay-pause signal and legacy statistics).
 
 ```bash
 codex-auto-switch slot add 'email---password---2FA'   # one shot: allocate slot + login + card
