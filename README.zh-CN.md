@@ -16,7 +16,7 @@ Codex 账号自动添加和验证，限流/降智时自动切号并续跑会话�
   独立 `CODEX_HOME`、machine-id、主机名、时区与代理，单活 daemon 切换。
 - **降智 / 限流检测** — 事件驱动识别 `usage_limit_exceeded` 与
   「Selected model is at capacity」；`check` 四层探针（音频/延迟/指纹/能力差分，
-  luna 对照）判降智，被标记账号自动标注停用、不再被选中。
+  luna 对照；延迟层复用指纹层响应，不额外发请求）判降智，被标记账号自动标注停用、不再被选中。
 - **自动切号续跑** — 切到额度最健康的账号，重启 app-server daemon，
   关掉限额弹窗给 Herdr pane 发 `continue`（无 Herdr 时无头 `codex exec resume`）；
   全部耗尽时通知一次并等任一恢复后自动切。跨账号会话可迁移/合并，

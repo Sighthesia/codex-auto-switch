@@ -41,6 +41,13 @@ usage limit, restart the Codex app-server daemon, and resume Herdr panes.
   `codex-auto-switch-degrade`): all probe/verdict/evidence logic (audio,
   latency, fingerprint, capability layers, luna control, model selection
   from `degrade_check_models` (empty = auto newest flagship + luna control)).
+  Connectivity (`latency`) reuses the fingerprint layer's probe responses
+  whenever both layers are selected: TTFT-based median verdict, luna control
+  excluded, overload markers from `sse_error` still flag capacity, evidence
+  records `source: "fingerprint"` — so full checks send no standalone
+  connectivity probes (saving quota); selecting `latency` alone, or a
+  fingerprint layer with no reusable samples, falls back to the lightweight
+  standalone probe (`source: "probe"`).
   Capability probes astra >= 6.3 at `reasoning.effort=disabled` (GPT-6.3
   Astra's persistent effort; the luna control stays at `medium`): a
   `unsupported_value` rejection or capacity overload on that effort proves
@@ -369,10 +376,12 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   token JSON/home paths), `o` open containing folder
   (`_open_containing_folder`). Resize re-wraps entries.
 - TUI layout: two tabs, Accounts and Settings (`Tab`/`Shift+Tab`/`1`-`2`).
-  The Accounts tab pins a four-line table-style overview board above the
+  The Accounts tab pins a five-line table-style overview board above the
   account list (`总览`: title line, then fixed-label rows `状态` / `用量` /
-  `建议` with cells joined by ` │ `; cells that do not fit the width are
-  dropped whole). `状态`: availability/dead(expired+auto-disabled)/no-data/
+  `建议` / `检测` with cells joined by ` │ `; cells that do not fit the width are
+  dropped whole). `检测`: degrade-check script update date (script file
+  mtime) and configured detection method label (e.g. `音频→指纹+连接→能力`;
+  latency without fingerprint shows `连接(探针)`). `状态`: availability/dead(expired+auto-disabled)/no-data/
   shelved/pending/concurrency (`并发数`) counters. `用量`: `切号次数` today
   (since local midnight, split auto/manual) + this week (since Monday 00:00)
   from state `switch_history` — 90-day `[ts, kind]` ring appended by

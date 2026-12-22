@@ -802,6 +802,10 @@ _STR = {
         "dash_row_status": "状态",
         "dash_row_usage": "用量",
         "dash_row_advice": "建议",
+        "dash_row_check": "检测",
+        "dash_script_updated": "脚本更新 {date}",
+        "dash_script_missing": "脚本未安装",
+        "dash_check_method": "方式 {method}",
         "dash_avail": "可用 {n}/{total}",
         "dash_expired": "失效 {n}",
         "dash_marked": "异常停用 {n}",
@@ -1024,6 +1028,10 @@ _STR = {
         "dash_row_status": "status",
         "dash_row_usage": "usage",
         "dash_row_advice": "advice",
+        "dash_row_check": "check",
+        "dash_script_updated": "script updated {date}",
+        "dash_script_missing": "script missing",
+        "dash_check_method": "method {method}",
         "dash_avail": "avail {n}/{total}",
         "dash_expired": "expired {n}",
         "dash_marked": "auto-off {n}",
@@ -9776,6 +9784,41 @@ def _degrade_script_path():
     return None
 
 
+def _degrade_script_update_date(script=None):
+    """Local update date (YYYY-MM-DD) of the degrade-check script, or None."""
+    p = script if script is not None else _degrade_script_path()
+    if not p:
+        return None
+    try:
+        return time.strftime("%Y-%m-%d", time.localtime(Path(p).stat().st_mtime))
+    except OSError:
+        return None
+
+
+def _degrade_method_text(cfg, zh=True):
+    """Compact overview label for the configured detection method.
+
+    With both latency and fingerprint enabled, connectivity reuses the
+    fingerprint probe responses (no separate request) -> 指纹+连接; a latency
+    layer without fingerprint falls back to its lightweight standalone probe.
+    """
+    layers = _degrade_layers_from_cfg(cfg)
+    picked = set(layers)
+    tokens = []
+    labels = {"audio": ("音频", "Audio"), "fingerprint": ("指纹", "Fingerprint"),
+              "capability": ("能力", "Capability")}
+    for layer in layers:
+        if layer == "latency":
+            if "fingerprint" in picked:
+                continue
+            tokens.append("连接(探针)" if zh else "Link(probe)")
+        elif layer == "fingerprint" and "latency" in picked:
+            tokens.append("指纹+连接" if zh else "Fingerprint+Link")
+        elif layer in labels:
+            tokens.append(labels[layer][0 if zh else 1])
+    return "→".join(tokens)
+
+
 def _degrade_min_interval(cfg):
     try:
         return max(0, min(86400, int(cfg.get(
@@ -11703,7 +11746,12 @@ def format_check_evidence_rich(ev, lang="zh", width=96, masked=False):
     lat = layers.get("latency")
     if lat:
         lrows = [r for r in (lat.get("rows") or []) if isinstance(r, dict)]
-        section(f"{t('连接层', 'Connectivity')} · {len(lrows)} {t('个模型', 'model(s)')}")
+        if lat.get("source") == "fingerprint":
+            section(f"{t('连接层', 'Connectivity')} · "
+                    f"{t('复用指纹层响应', 'reused from fingerprint')} · "
+                    f"{len(lrows)} {t('条样本', 'sample(s)')}")
+        else:
+            section(f"{t('连接层', 'Connectivity')} · {len(lrows)} {t('个模型', 'model(s)')}")
         trows = []
         for r in lrows:
             m = str(r.get("model_req") or r.get("model") or "?")
@@ -13994,14 +14042,15 @@ def run_tui():
             return s("keys_info", cfg_now)
 
         def _dashboard_lines(cfg_now, cur, conc, avail_w):
-            """Accounts-tab overview: table-style title + 状态/用量/建议 rows.
+            """Accounts-tab overview: table-style title + 状态/用量/建议/检测 rows.
 
-            Always returns four lines (later ones may be empty) so the
+            Always returns five lines (later ones may be empty) so the
             layout height is stable; cells that do not fit `avail_w` are
             dropped whole instead of being clipped. 状态 = pool counters;
             用量 = switch counts today/this week, today's usage multiple,
             capacity in full-window units, earliest recovery; 建议 =
-            prioritized advice (no shortcut hints for disabled/shelved).
+            prioritized advice (no shortcut hints for disabled/shelved);
+            检测 = degrade-check script update date and configured method.
             """
             pool = [q for q in results if not is_archived(q, cfg_now)]
             total = len(pool)
@@ -14046,13 +14095,13 @@ def run_tui():
             if loading_n and total - loading_n == 0 and not pend_n:
                 return [[(_dt, theme.accent_bold)],
                         [("  ", theme.text), ("⏳ " + s("dash_loading", cfg_now), theme.warn)],
-                        [], []]
+                        [], [], []]
             conc_cur = int((conc or {}).get("current") or 0)
             max_w = max(10, int(avail_w or 80))
             # Table-style rows: fixed label column + cells joined by " │ ";
             # cells that do not fit `avail_w` are dropped whole.
             _lbls = [s("dash_row_status", cfg_now), s("dash_row_usage", cfg_now),
-                     s("dash_row_advice", cfg_now)]
+                     s("dash_row_advice", cfg_now), s("dash_row_check", cfg_now)]
             lbl_w = max(_disp_width(x) for x in _lbls) + 2
 
             def _row(label, cells):
@@ -14213,7 +14262,17 @@ def run_tui():
                 line3.append((txt, attr))
                 used_w3 += seg_w
             line0 = [(_dt, theme.accent_bold)]
-            return [line0, line1, line2, line3]
+            check_cells = []
+            _dg_date = _degrade_script_update_date()
+            if _dg_date:
+                check_cells.append((s("dash_script_updated", cfg_now).format(date=_dg_date),
+                                    theme.muted))
+            else:
+                check_cells.append((s("dash_script_missing", cfg_now), theme.warn))
+            check_cells.append((s("dash_check_method", cfg_now).format(
+                method=_degrade_method_text(cfg_now, ui_lang(cfg_now) != "en")), theme.text))
+            line4 = _row(_lbls[3], check_cells)
+            return [line0, line1, line2, line3, line4]
 
         def draw():
             nonlocal cfg, tab_hitboxes, row_hitboxes
@@ -14268,7 +14327,7 @@ def run_tui():
             _deg_conc_keys = ({str(a.get("key") or "")
                                for a in ((_conc_draw or {}).get("active") or [])}
                               if t_key == "accounts" else set())
-            content_top = body_top + (4 if t_key == "accounts" else 0)
+            content_top = body_top + (5 if t_key == "accounts" else 0)
             view_h = max(1, body_limit - content_top)
 
             span_by_si = {}

@@ -228,7 +228,9 @@ def install(audio_rows, *, fp_verdict=None, cap_match=None):
     deg._check_latency = _mark("latency", [{"model_req": "gpt-6.3-astra", "status": 200,
                                             "ms": 1500, "ttft_ms": 300,
                                             "model_resp": "gpt-6.3-astra"}])
-    deg._check_fingerprint = _mark("fingerprint", {})
+    deg._check_fingerprint = _mark("fingerprint", {
+        "samples": [{"run": 1, "status": 200, "ms": 12000,
+                     "ttft_ms": 300, "n": 250}]})
     deg._check_capability = _mark("capability", {})
     deg._fingerprint_verdict = lambda *a, **k: fp_verdict or (set(), [], None)
     deg._capability_match = lambda *a, **k: cap_match or (set(), set(), [])

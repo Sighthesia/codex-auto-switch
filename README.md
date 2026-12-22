@@ -22,7 +22,8 @@ independently in its own isolated environment, and account shelving.
 - **Degrade / limit detection** — event-driven detection of
   `usage_limit_exceeded` and "Selected model is at capacity"; `check` runs
   four probe layers (audio / latency / fingerprint / capability differential
-  against a luna control). Flagged accounts are annotated, auto-disabled and
+  against a luna control; connectivity reuses fingerprint responses without
+  extra requests). Flagged accounts are annotated, auto-disabled and
   excluded from selection.
 - **Automatic switch & resume** — switches to the healthiest account,
   restarts the app-server daemon, dismisses the limit dialog and sends

@@ -14,6 +14,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import re
 import sys
 import tempfile
 import time
@@ -242,14 +243,16 @@ rows = run_session(110, 24, [("WAIT", 0.35), (ord("q"), 0.0)])
 header = rows[0]
 assert "账号" in header and "设置" in header, header
 assert "操作" not in header, header
-# dashboard rows sit right under the tab bar
-dash1 = rows[2]
-dash2 = rows[3]
-for piece in ("建议总览", "可用 3/6", "失效 1", "异常停用 1", "静置 1"):
-    assert piece in dash1, (piece, dash1)
-assert "建议切换到 two@example.com" in dash2, dash2
-assert "当前 5h 剩 12%" in dash2 and "对方 80%" in dash2, dash2
-assert "1 个账号登录失效" in dash2 and "G 全部" in dash2, dash2
+# dashboard rows sit right under the tab bar: title / status / usage / advice / check
+title_row, status_row, adv_row, check_row = rows[2], rows[3], rows[5], rows[6]
+assert "总览" in title_row, title_row
+for piece in ("可用 3/6", "废号 2（失效 1·降智停用 1）", "静置 1"):
+    assert piece in status_row, (piece, status_row)
+assert "建议切换到 two@example.com" in adv_row, adv_row
+assert "当前 5h 剩 12%" in adv_row and "对方 80%" in adv_row, adv_row
+assert "1 个账号登录失效" in adv_row and "G 全部" in adv_row, adv_row
+assert "检测" in check_row and "方式 音频→指纹+连接→能力" in check_row, check_row
+assert re.search(r"脚本更新 \d{4}-\d{2}-\d{2}", check_row), check_row
 _, sec_row = find_row(rows, "下选 two@example.com")
 assert "账号" in sec_row, sec_row
 keybar = rows[-1]
@@ -289,27 +292,49 @@ assert "系统与服务" in "\n".join(rows) or "切号与续跑" in "\n".join(ro
 # ---- 4. Narrow + English dashboard rendering ------------------------------
 write_snapshot(MIXED, ["a2", "a6"])
 rows = run_session(80, 24, [("WAIT", 0.35), (ord("q"), 0.0)])
-dash2 = rows[3]
-assert "建议切换到 two@example.com" in dash2, dash2
-assert "…" not in dash2, dash2  # width-aware packing, no clipped half-phrase
+adv_row = rows[5]
+assert "建议切换到 two@example.com" in adv_row, adv_row
+assert "…" not in adv_row, adv_row  # width-aware packing, no clipped half-phrase
+assert "检测" in rows[6] and "指纹+连接" in rows[6], rows[6]
 
 write_cfg("en")
 rows = run_session(110, 24, [("WAIT", 0.35), (ord("q"), 0.0)])
-assert "Advice" in rows[2] and "avail 3/6" in rows[2], rows[2]
-assert "expired 1" in rows[2] and "auto-off 1" in rows[2], rows[2]
-assert "Switch to two@example.com" in rows[3], rows[3]
+assert "status" in rows[3] and "avail 3/6" in rows[3], rows[3]
+assert "dead 2 (expired 1·auto-off 1)" in rows[3], rows[3]
+assert "Switch to two@example.com" in rows[5], rows[5]
+assert "check" in rows[6] and "method" in rows[6], rows[6]
+assert "Audio→Fingerprint+Link→Capability" in rows[6], rows[6]
+assert re.search(r"script updated \d{4}-\d{2}-\d{2}", rows[6]), rows[6]
 
 # ---- 5. healthy and exhausted pool advice ---------------------------------
 write_cfg("zh")
 write_snapshot(HEALTHY, [])
 rows = run_session(100, 24, [("WAIT", 0.35), (ord("q"), 0.0)])
-assert "建议总览" in rows[2] and "可用 1/1" in rows[2], rows[2]
-assert "当前账号可用，无需操作" in rows[3], rows[3]
+assert "总览" in rows[2] and "可用 1/1" in rows[3], rows[3]
+assert "当前账号可用，无需操作" in rows[5], rows[5]
 
 write_snapshot(EXHAUSTED, [])
 rows = run_session(100, 24, [("WAIT", 0.35), (ord("q"), 0.0)])
-assert "可用 0/2" in rows[2], rows[2]
-assert "池内暂无可用账号" in rows[3] and "恢复" in rows[3], rows[3]
+assert "可用 0/2" in rows[3], rows[3]
+assert "池内暂无可用账号" in rows[5] and "恢复" in rows[5], rows[5]
+
+# ---- 5b. overview detection row: script update date + method label ---------
+for layers, zh, en in (
+    (["audio", "latency", "fingerprint", "capability"],
+     "音频→指纹+连接→能力", "Audio→Fingerprint+Link→Capability"),
+    (["latency"], "连接(探针)", "Link(probe)"),
+    (["audio", "latency"], "音频→连接(探针)", "Audio→Link(probe)"),
+    (["fingerprint", "capability"], "指纹→能力", "Fingerprint→Capability"),
+):
+    cfg_t = {"degrade_check_layers": layers}
+    assert cas._degrade_method_text(cfg_t, True) == zh, (layers, cas._degrade_method_text(cfg_t, True))
+    assert cas._degrade_method_text(cfg_t, False) == en, (layers, cas._degrade_method_text(cfg_t, False))
+_fake_dg = _tmp / "fake-degrade.py"
+_fake_dg.write_text("# fake\n", encoding="utf-8")
+_t = time.mktime((2026, 12, 1, 12, 0, 0, 0, 0, -1))
+os.utime(_fake_dg, (_t, _t))
+assert cas._degrade_script_update_date(_fake_dg) == "2026-12-01"
+assert cas._degrade_script_update_date(_tmp / "missing-degrade.py") is None
 
 # ---- 6. `G` re-logs in all expired accounts; no-op message when none ------
 write_cfg("zh")

@@ -949,6 +949,8 @@ def _is_overloaded(row):
 
 
 def _check_latency(opener, token, account, originator, models, progress=None):
+    """Standalone lightweight probe: fallback when no fingerprint responses
+    can be reused as connectivity samples (e.g. latency selected alone)."""
     rows = []
     for i, m in enumerate(models):  # serial: one request in flight at a time
         if progress:
@@ -991,10 +993,12 @@ def _check_fingerprint(opener, token, account, originator, model, runs, count, s
               if 1 <= int(x) <= 355]
         diffs = [abs(y - x) for x, y in zip(ns, ns[1:])]
         samples.append({"run": i + 1, "status": r.get("status"), "ms": r.get("ms"),
+                        "ttft_ms": r.get("ttft_ms"), "model_resp": r.get("model_resp"),
                         "n": len(ns),
                         "mean": round(statistics.mean(ns), 1) if ns else None,
                         "adj_diff": round(statistics.mean(diffs), 1) if diffs else None,
-                        "error": r.get("error") or r.get("error_body")})
+                        "error": r.get("error") or r.get("error_body"),
+                        "sse_error": r.get("sse_error")})
         outs.append({"text": r.get("text", ""), "expected_count": count})
     CHECKS_DIR.mkdir(parents=True, exist_ok=True)
     in_path = CHECKS_DIR / f"{stamp}-dubias-input-{model}.json"
@@ -1224,25 +1228,57 @@ def _audio_verdict(rows):
     return bad, notes
 
 
+def _connectivity_rows_from_fingerprint(entries, luna):
+    """Reuse fingerprint probe responses as connectivity samples.
+
+    Only the claimed (non-control) models count: luna control responses come
+    from another pool and would skew the latency median.  One row per sample.
+    """
+    rows = []
+    for model, entry in (entries or {}).items():
+        if model == luna or not isinstance(entry, dict):
+            continue
+        for s in entry.get("samples") or []:
+            if not isinstance(s, dict):
+                continue
+            rows.append({"model_req": model, "status": s.get("status"),
+                         "ms": s.get("ms"), "ttft_ms": s.get("ttft_ms"),
+                         "model_resp": s.get("model_resp"),
+                         "error": s.get("error"), "sse_error": s.get("sse_error")})
+    return rows
+
+
+def _latency_stat_ms(row):
+    """Connectivity timing: first-token time when available (fingerprint
+    responses are long generations, so total ms is not a connectivity signal),
+    else the standalone probe's total ms."""
+    v = row.get("ttft_ms")
+    if isinstance(v, int) and not isinstance(v, bool):
+        return v
+    v = row.get("ms")
+    return v if isinstance(v, int) and not isinstance(v, bool) else None
+
+
 def _latency_verdict(rows):
     if not rows:
         return "inconclusive", ["连接层: 无样本"]
     if any(_is_overloaded(r) for r in rows):
         return "degraded", ["连接层: 出现 server_is_overloaded/upstream_unavailable 过载体"
                             "（Selected model is at capacity：账号已被标记）"]
-    oks = [r["ms"] for r in rows
-           if r.get("status") == 200 and isinstance(r.get("ms"), int)]
+    oks = [ms for ms in (_latency_stat_ms(r) for r in rows
+                         if r.get("status") == 200) if ms is not None]
     if not oks:
-        sample_err = next((r.get("error_body") or r.get("error") or ""
-                           for r in rows if r.get("status") or r.get("error")), "")
+        sample_err = next((r.get("error_body") or r.get("sse_error") or r.get("error") or ""
+                           for r in rows if r.get("status") or r.get("error")
+                           or r.get("sse_error")), "")
         return "error", [f"连接层: 全部模型无成功响应 {str(sample_err)[:120]}"]
     med = statistics.median(oks)
     if med > 5000:
         return (("degraded" if len(oks) >= 3 else "suspicious"),
-                [f"连接层: 成功响应中位耗时 {med:.0f}ms > 5000ms（基线 1000–4000ms）"])
+                [f"连接层: 成功响应首 token 中位耗时 {med:.0f}ms > 5000ms（基线 1000–4000ms）"])
     if med > 4000:
-        return "suspicious", [f"连接层: 成功响应中位耗时 {med:.0f}ms > 4000ms"]
-    return "healthy", [f"连接层: {len(oks)} 个模型成功响应, 中位耗时 {med:.0f}ms"]
+        return "suspicious", [f"连接层: 成功响应首 token 中位耗时 {med:.0f}ms > 4000ms"]
+    return "healthy", [f"连接层: {len(oks)} 个模型成功响应, 首 token 中位耗时 {med:.0f}ms"]
 
 
 def _fingerprint_verdict(entries, luna):
@@ -1478,12 +1514,16 @@ def run_degrade_check(kind="full", models=None, source="codex", runs=2, count=25
             return ev, path
     lat_v = None
     flagged, matched, control_ok = set(), set(), None
-    if "latency" in requested and lat_models:
-        rows = _check_latency(opener, token, account, originator, lat_models, progress)
-        ev["layers"]["latency"] = {"rows": rows, "models": lat_models}
-        lat_v, lr = _latency_verdict(rows)
-        reasons += lr
-    if "fingerprint" in requested and fp_models:
+    want_lat = bool("latency" in requested and lat_models)
+    want_fp = bool("fingerprint" in requested and fp_models)
+    lat_rows = None
+    lat_source = None
+    if want_lat and not want_fp:
+        lat_rows = _check_latency(opener, token, account, originator, lat_models, progress)
+        lat_source = "probe"
+    fp_layer = None
+    fp_notes = []
+    if want_fp:
         targets = list(fp_models)
         if not no_control and not single_model and luna not in targets:
             targets.append(luna)
@@ -1491,10 +1531,35 @@ def run_degrade_check(kind="full", models=None, source="codex", runs=2, count=25
         for m in targets:  # serial per model
             entries[m] = _check_fingerprint(opener, token, account, originator,
                                             m, runs, count, stamp, luna, progress)
-        ev["layers"]["fingerprint"] = {"entries": entries, "luna_control": luna,
-                                       "runs": runs, "count": count}
-        flagged, fr, control_ok = _fingerprint_verdict(entries, luna)
-        reasons += fr
+        fp_layer = {"entries": entries, "luna_control": luna,
+                    "runs": runs, "count": count}
+        flagged, fp_notes, control_ok = _fingerprint_verdict(entries, luna)
+        if want_lat:
+            # Reuse the fingerprint layer's own probe responses as connectivity
+            # samples: no extra request, no extra quota.
+            lat_rows = _connectivity_rows_from_fingerprint(entries, luna)
+            if lat_rows:
+                lat_source = "fingerprint"
+            else:
+                # No reusable response (e.g. fingerprint entries empty): keep
+                # the lightweight standalone probe as a fallback.
+                lat_rows = _check_latency(opener, token, account, originator,
+                                          lat_models, progress)
+                lat_source = "probe"
+    if want_lat:
+        if lat_source == "fingerprint":
+            ev["layers"]["latency"] = {
+                "rows": lat_rows,
+                "models": [m for m in lat_models if m != luna],
+                "source": "fingerprint"}
+        else:
+            ev["layers"]["latency"] = {"rows": lat_rows, "models": lat_models,
+                                       "source": "probe"}
+        lat_v, lr = _latency_verdict(lat_rows)
+        reasons += lr
+    if fp_layer is not None:
+        ev["layers"]["fingerprint"] = fp_layer
+        reasons += fp_notes
     cap = {}
     cbad = set()
     if "capability" in requested and cap_models:
@@ -1603,8 +1668,12 @@ def _print_check_report(ev, path):
             print("  " + c("33", "▲ 音频层已命中, 后续层级未执行"))
     lat = layers.get("latency")
     if lat:
-        print(f"── 连接层（{len(lat.get('rows') or [])} 个模型）──")
-        for r in lat.get("rows") or []:
+        _lrows = lat.get("rows") or []
+        if lat.get("source") == "fingerprint":
+            print(f"── 连接层（复用指纹层响应，{len(_lrows)} 条样本）──")
+        else:
+            print(f"── 连接层（{len(lat.get('models') or _lrows)} 个模型）──")
+        for r in _lrows:
             overloaded = _is_overloaded(r)
             ok = r.get("status") == 200 and not overloaded
             if overloaded:
@@ -1613,7 +1682,8 @@ def _print_check_report(ev, path):
                 mi, mc = "✓", "32"
             else:
                 mi, mc = "✕", "31"
-            line = (f"{c(mc, mi)} {r.get('model_req'):16s} status={r.get('status')} "
+            line = (f"{c(mc, mi)} {str(r.get('model_req') or r.get('model') or '?'):16s} "
+                    f"status={r.get('status')} "
                     f"ttft={r.get('ttft_ms')}ms total={r.get('ms')}ms "
                     f"resp={r.get('model_resp') or '-'}")
             if overloaded:

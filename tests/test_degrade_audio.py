@@ -93,7 +93,9 @@ def install(audio_rows):
     deg._check_latency = _mark("latency", [{"model_req": "gpt-6.3-astra", "status": 200,
                                             "ms": 1500, "ttft_ms": 300,
                                             "model_resp": "gpt-6.3-astra"}])
-    deg._check_fingerprint = _mark("fingerprint", {})
+    deg._check_fingerprint = _mark("fingerprint", {
+        "samples": [{"run": 1, "status": 200, "ms": 42000,
+                     "ttft_ms": 350, "n": 250}]})
     deg._check_capability = _mark("capability", {})
     deg._fingerprint_verdict = lambda *a, **k: (set(), [], None)
     deg._capability_match = lambda *a, **k: (set(), set(), [])
@@ -116,10 +118,12 @@ try:
     install([{"model": "gpt-6.3-astra", "status": 200, "outcome": "ok"}])
     ev, _ = deg.run_degrade_check("full", cfg=cfg, save=False)
     assert ev["verdict"] == "healthy", ev
-    assert calls[:2] == ["audio", "latency"] and calls.count("fingerprint") == 2 \
-        and calls[-1] == "capability", calls
+    assert calls[:1] == ["audio"] and calls.count("fingerprint") == 2 \
+        and calls[-1] == "capability" and "latency" not in calls, calls
     assert "skipped_after_audio" not in ev
     assert "audio" in ev["layers"] and "latency" in ev["layers"]
+    assert ev["layers"]["latency"]["source"] == "fingerprint"
+    assert ev["layers"]["latency"]["rows"][0]["ttft_ms"] == 350
 
     # 5c. standalone audio level never runs later layers
     install([{"model": "gpt-6.3-astra", "status": 200, "outcome": "ok"}])
