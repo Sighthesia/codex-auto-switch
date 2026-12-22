@@ -686,6 +686,28 @@ def _invalidate_quota_cache():
 
 # ---------------- Moltskin API ----------------
 
+def _niri_focused_window_id():
+    if not os.environ.get("WAYLAND_DISPLAY") or not shutil.which("niri"):
+        return None
+    try:
+        out = subprocess.run(["niri", "msg", "focused-window"],
+                             capture_output=True, text=True, timeout=5).stdout
+    except Exception:
+        return None
+    m = re.search(r"Window ID (\d+)", out or "")
+    return m.group(1) if m else None
+
+
+def _niri_focus_window(wid):
+    if not wid or not shutil.which("niri"):
+        return
+    try:
+        subprocess.run(["niri", "msg", "action", "focus-window", "--id", str(wid)],
+                       capture_output=True, timeout=5)
+    except Exception:
+        pass
+
+
 class Moltskin:
     def __init__(self, data_dir):
         self.data_dir = Path(data_dir).expanduser()
@@ -792,13 +814,25 @@ class Moltskin:
             # trusting the status, otherwise every page op fails later.
             log(f"  WARN Moltskin 配置 {pid} 状态 running 但浏览器进程 {st.get('pid')} 已不存在，重启该配置…")
             self.stop_profile(pid)
+        # Chromium launch raises+focuses its window even with background=True
+        # on Linux (verified on niri); snapshot focus and give it back after
+        # launch so automated runs never steal the user's foreground window.
+        prev_focus = _niri_focused_window_id()
         self.call(f"/profiles/{pid}/launch", "POST", {"background": bool(background)}, timeout=60)
         deadline = time.time() + 45
         while time.time() < deadline:
             st = self.profile_status(pid)
             if st.get("status") == "running" and self._pid_alive(st.get("pid")):
+                # The window maps (and grabs focus) slightly after the
+                # profile reports running; re-assert prev focus for a few
+                # seconds so the late steal is undone too.
+                for _ in range(8):
+                    time.sleep(0.5)
+                    if prev_focus and _niri_focused_window_id() != prev_focus:
+                        _niri_focus_window(prev_focus)
                 return True
             time.sleep(0.5)
+        _niri_focus_window(prev_focus)
         raise ReloginError(f"Moltskin 配置 {pid} 启动超时: {st}")
 
     def find_profile_optional(self, name):
@@ -1170,13 +1204,26 @@ def drive_browser_login(mk, pid, url, email, expected_ws, plan_type, timeout=90,
                 phone_clicked_val = ""
                 phone_tel_seen = ""
                 phone_tel_since = 0.0
+                _auto = _zaoci.enabled and (step == "add-phone" or _zaoci.order is not None)
                 if step == "add-phone":
-                    log(f"  ⚠ 需要你在 Moltskin 浏览器窗口填写手机号并点 Continue（脚本不会代填）；"
-                        f"完成后脚本会自动继续（最多等待 {manual_timeout}s，页面会保留）。")
+                    if _auto:
+                        log(f"  📱 已进入手机号验证，zaoci 自动接码中（租号→填入→提交），无需手动操作"
+                            f"（最多等待 {manual_timeout}s，页面会保留）。")
+                    else:
+                        log(f"  ⚠ 需要你在 Moltskin 浏览器窗口填写手机号并点 Continue（脚本不会代填）；"
+                            f"完成后脚本会自动继续（最多等待 {manual_timeout}s，页面会保留）。")
                 else:
-                    log(f"  ⚠ 需要你在 Moltskin 浏览器窗口输入短信验证码并点 Continue（脚本不会填 2FA 码）；"
-                        f"完成后脚本会自动继续（最多等待 {manual_timeout}s，页面会保留）。")
+                    if _auto:
+                        log(f"  📱 已进入短信验证，zaoci 自动收码填入中，无需手动输入验证码"
+                            f"（最多等待 {manual_timeout}s，页面会保留）。")
+                    else:
+                        log(f"  ⚠ 需要你在 Moltskin 浏览器窗口输入短信验证码并点 Continue（脚本不会填 2FA 码）；"
+                            f"完成后脚本会自动继续（最多等待 {manual_timeout}s，页面会保留）。")
             if time.time() > manual_deadline:
+                if _zaoci.enabled and _zaoci.order is not None:
+                    raise ManualVerificationRequired(
+                        f"等待 zaoci 自动接码超时（{manual_timeout}s），已在 Moltskin 窗口中保留页面。"
+                        "可重新运行同一命令重试，或在窗口中手动完成验证。")
                 raise ManualVerificationRequired(
                     f"等待人工完成手机验证超时（{manual_timeout}s），已在 Moltskin 窗口中保留页面。"
                     "完成后重新运行同一命令即可继续。")
@@ -1240,13 +1287,16 @@ def drive_browser_login(mk, pid, url, email, expected_ws, plan_type, timeout=90,
                             phone_clicked_val = ""
             else:
                 if len(_code) >= 6 and _is_totp_like(mk, pid, totp_secret, _code, totp_cache):
-                    log("  WARN 检测到短信验证码框被自动填入 2FA 动态码（Moltskin 自动填充），已清空，请手动输入短信验证码")
+                    if _zaoci.awaiting_code:
+                        log("  WARN 短信框误填 2FA 动态码，已清空（等待 zaoci 短信验证码）")
+                    else:
+                        log("  WARN 检测到短信验证码框被自动填入 2FA 动态码（Moltskin 自动填充），已清空，请手动输入短信验证码")
                     try:
                         _fill_input(mk, pid, tid, CODE_INPUT_SEL, "")
                     except Exception:
                         pass
                     phone_clicked_val = ""
-                elif len(_code) >= 6 and _code != phone_clicked_val:
+                elif len(_code) >= 6 and _code != phone_clicked_val and not _zaoci.awaiting_code:
                     phone_clicked_val = _code
                     try:
                         _clicked = _click_continue(mk, pid, tid)
@@ -1741,10 +1791,19 @@ class _ZaociSmsFlow:
         self.poll_failures = 0
         self.numbers = 0
         self.just_acquired = False
+        self.codes_seen = False
+        self._cleared_val = ""
 
     @property
     def enabled(self):
         return self.client is not None
+
+    @property
+    def awaiting_code(self):
+        """True while zaoci owns the number and its SMS has not arrived yet:
+        anything already sitting in the code box is Moltskin's stray TOTP
+        autofill, never a submittable SMS code."""
+        return self.order is not None and not self.codes_seen
 
     def _acquire(self):
         if self.numbers >= self.MAX_NUMBERS:
@@ -1757,6 +1816,8 @@ class _ZaociSmsFlow:
         self.resend_done = False
         self.next_poll_at = 0.0
         self.poll_failures = 0
+        self.codes_seen = False
+        self._cleared_val = ""
         self.just_acquired = True
         log(f"  ✓ zaoci 已取号 ***{national[-4:]}（第{self.numbers}个，¥{self.client.price_fen / 100:.2f}）")
 
@@ -1800,6 +1861,18 @@ class _ZaociSmsFlow:
             self._rotate("页面报告 suspended/不可用")
             self._try_back_to_add_phone(mk, pid, tid)
             return "rotated"
+        # Moltskin's autofill watcher scribbles the profile TOTP into this
+        # box; while our SMS has not arrived anything in it is junk - clear
+        # on sight (once per distinct value) so no loop submits it as SMS.
+        if self.awaiting_code:
+            _cv = str(code_val or "").strip()
+            if _cv and _cv != self._cleared_val:
+                self._cleared_val = _cv
+                try:
+                    _fill_input(mk, pid, tid, CODE_INPUT_SEL, "")
+                    log("  zaoci 等待短信中：已清除短信框里的误填码（非短信验证码）")
+                except Exception:
+                    pass
         # Poll at the web UI's own cadence (6.5s); on 429 back off and do NOT
         # count blind time toward the 30s no-code windows (window_start only
         # advances on a successful poll that confirms no code yet).
@@ -1818,6 +1891,7 @@ class _ZaociSmsFlow:
                 self.poll_failures = 0
                 self.next_poll_at = now + 7
                 if codes:
+                    self.codes_seen = True
                     code = codes[-1]
                     if str(code_val or "").strip() != code:
                         _fill_input(mk, pid, tid, CODE_INPUT_SEL, code)
@@ -2105,13 +2179,23 @@ def login_chatgpt_web(mk, pid, email, password, totp_secret, manual_timeout=600,
             reason = "2FA 验证码（未配置可用的 TOTP 自动填充）"
             mkey = "mfa:" + path
         if need_manual:
+            _auto_phone = _zaoci.enabled and (mkey.startswith("add-phone")
+                                              or (mkey.startswith("phone-otp") and _zaoci.order is not None))
             if manual_key != mkey or manual_deadline is None:
                 manual_key = mkey
                 manual_deadline = time.time() + manual_timeout
                 deadline = max(deadline, manual_deadline)
-                log(f"  ⚠ 需要你在 Moltskin 浏览器窗口完成：{reason}。"
-                    f"完成后脚本会自动继续（最多等待 {manual_timeout}s）。")
+                if _auto_phone:
+                    log(f"  📱 {reason}：zaoci 自动接码中，无需手动操作"
+                        f"（最多等待 {manual_timeout}s，页面会保留）。")
+                else:
+                    log(f"  ⚠ 需要你在 Moltskin 浏览器窗口完成：{reason}。"
+                        f"完成后脚本会自动继续（最多等待 {manual_timeout}s）。")
             if time.time() > manual_deadline:
+                if _auto_phone:
+                    raise ManualVerificationRequired(
+                        f"等待 zaoci 自动接码超时（{manual_timeout}s），已在 Moltskin 窗口中保留页面。"
+                        "可重新运行同一命令重试，或在窗口中手动完成验证。")
                 raise ManualVerificationRequired(
                     f"等待人工完成「{reason}」超时（{manual_timeout}s），已在 Moltskin 窗口中保留页面。"
                     "完成后重新运行同一命令即可继续。")
@@ -2153,14 +2237,17 @@ def login_chatgpt_web(mk, pid, email, password, totp_secret, manual_timeout=600,
                     except Exception as e:
                         log(f"  WARN zaoci 自动接码失败（本轮回退人工等待）: {e}")
                 if len(_cv) >= 6 and _is_totp_like(mk, pid, totp_secret, _cv, totp_cache):
-                    log("  WARN 检测到短信验证码框被自动填入 2FA 动态码（Moltskin 自动填充），"
-                        "已清空，请手动输入短信验证码")
+                    if _zaoci.awaiting_code:
+                        log("  WARN 短信框误填 2FA 动态码，已清空（等待 zaoci 短信验证码）")
+                    else:
+                        log("  WARN 检测到短信验证码框被自动填入 2FA 动态码（Moltskin 自动填充），"
+                            "已清空，请手动输入短信验证码")
                     try:
                         _fill_input(mk, pid, tid, CODE_INPUT_SEL, "")
                     except Exception:
                         pass
                     last_manual_clicked = ""
-                elif len(_cv) >= 6 and _cv != last_manual_clicked:
+                elif len(_cv) >= 6 and _cv != last_manual_clicked and not _zaoci.awaiting_code:
                     # User typed the SMS code: click Continue/Verify for them.
                     last_manual_clicked = _cv
                     try:
