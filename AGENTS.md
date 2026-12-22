@@ -388,7 +388,7 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   detection method label (e.g. `降智检测 12-22 │ 方式 音频→指纹+连接→能力`;
   latency without fingerprint shows `连接(探针)`) + account-ops (relogin)
   script update date + isolation method with conversation sharing
-  (`隔离 bwrap/<proxy label>·对话共享/对话隔离`, via
+  (`环境隔离 bwrap/<proxy label>·对话共享/对话隔离`, via
   `_overview_share_status` over enabled slots' effective `share_sessions`;
   mixed shows `对话共享 n/total`; cc-switch backend is 对话共享 since it
   shares ~/.codex) + SMS balance (`接码 ¥x.00` via smszaoci `/api/session`
@@ -414,8 +414,12 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   scrolling. Dynamic Moltskin/SMS data is refreshed in a daemon
   thread with a 60 s TTL (`_overview_external_status`, included in TUI busy
   state so completion redraws; placeholders while loading, failure keeps
-  last good data). `状态`: `可用 n/总数`, always-visible `废号数` (expired +
-  auto-disabled + archived; archived counts as dead), `加号数 {week}/{total}
+  last good data). `状态`: `可用 n/总数`, always-visible `废号数
+  {week}/{total}（本周/总；detail）` via `_overview_dead_stats` (expired +
+  auto-disabled + archived; archived counts as dead; detail parts `失效 n`,
+  `降智停用 n`, `归档 n` omit any zero part; week counts deaths with
+  timestamp archived_at/disabled_at/last mark in the current local week —
+  expired logins carry no timestamp and count only in total), `加号数 {week}/{total}
   （本周/总）` (accounts added since local Monday 00:00 via
   `_overview_week_adds`: slot.json `created_at` for slots, token `login_at`
   proxy for cc-switch; total = all accounts incl. archived), then

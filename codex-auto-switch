@@ -811,7 +811,7 @@ _STR = {
         "dash_account_ops": "账号管理 {date}",
         "dash_account_ops_missing": "账号管理 未安装",
         "dash_isolation": "隔离 {method}",
-        "dash_isolation_share": "隔离 {method}·{share}",
+        "dash_isolation_share": "环境隔离 {method}·{share}",
         "dash_share_on": "对话共享",
         "dash_share_off": "对话隔离",
         "dash_share_mixed": "对话共享 {a}/{b}",
@@ -830,8 +830,11 @@ _STR = {
         "dash_avail": "可用 {n}/{total}",
         "dash_expired": "失效 {n}",
         "dash_marked": "异常停用 {n}",
-        "dash_dead": "废号数 {n}（失效 {a}·降智停用 {b}·归档 {c}）",
-        "dash_dead_zero": "废号数 0",
+        "dash_dead": "废号数 {w}/{n}（本周/总；{detail}）",
+        "dash_dead_zero": "废号数 0/0（本周/总）",
+        "dash_dead_expired": "失效 {n}",
+        "dash_dead_marked": "降智停用 {n}",
+        "dash_dead_archived": "归档 {n}",
         "dash_week_adds": "加号数 {n}/{total}（本周/总）",
         "dash_nodata": "无数据 {n}",
         "dash_capacity": "总余量 ≈{five:.1f}×(5h) / {seven:.1f}×(周)",
@@ -1081,8 +1084,11 @@ _STR = {
         "dash_avail": "avail {n}/{total}",
         "dash_expired": "expired {n}",
         "dash_marked": "auto-off {n}",
-        "dash_dead": "dead {n} (expired {a}·auto-off {b}·archived {c})",
-        "dash_dead_zero": "dead 0",
+        "dash_dead": "dead {w}/{n} (week/total; {detail})",
+        "dash_dead_zero": "dead 0/0 (week/total)",
+        "dash_dead_expired": "expired {n}",
+        "dash_dead_marked": "auto-off {n}",
+        "dash_dead_archived": "archived {n}",
         "dash_week_adds": "added {n}/{total} (week/total)",
         "dash_nodata": "no-data {n}",
         "dash_capacity": "pool ≈{five:.1f}×(5h) / {seven:.1f}×(7d)",
@@ -9988,6 +9994,53 @@ _OVERVIEW_EXT = {"ts": 0.0, "data": None, "thread": None}
 _OVERVIEW_EXT_TTL = 60.0
 
 
+def _overview_dead_stats(cfg, results, now=None):
+    """Dead-account stats over ALL known accounts (archived included, and
+    archived counts as dead; shelved is not dead).
+
+    Returns {"total", "week", "expired", "marked", "archived"}; `week`
+    counts deaths whose timestamp (archived_at / disabled_at / last mark)
+    falls in the current local week — expired logins carry no timestamp, so
+    they only count in `total`."""
+    now = time.time() if now is None else now
+    week0 = _local_week_start(now)
+    out = {"total": 0, "week": 0, "expired": 0, "marked": 0, "archived": 0}
+    try:
+        evs = (load_state() or {}).get("account_events") or {}
+    except Exception:
+        evs = {}
+    for q in results or []:
+        if not isinstance(q, dict):
+            continue
+        acfg = account_cfg_for(q, cfg)
+        if acfg.get("shelved") and not acfg.get("archived"):
+            continue
+        kind = None
+        ts = None
+        if acfg.get("archived"):
+            kind = "archived"
+            ts = acfg.get("archived_at")
+        elif (not q.get("ok")) and _account_login_expired(q):
+            kind = "expired"
+        else:
+            mk = _disabled_mark_kind(acfg)
+            if mk:
+                kind = "marked"
+                ts = acfg.get("disabled_at")
+                if not isinstance(ts, (int, float)) or isinstance(ts, bool):
+                    ts = (evs.get(str(q.get("id") or "")) or {}).get("last_mark_at")
+        if not kind:
+            continue
+        out["total"] += 1
+        out[kind] += 1
+        try:
+            if isinstance(ts, (int, float)) and not isinstance(ts, bool) and float(ts) >= week0:
+                out["week"] += 1
+        except (TypeError, ValueError):
+            pass
+    return out
+
+
 def _local_week_start(now=None):
     """Local Monday 00:00 epoch for `now` (matches switch_history_stats)."""
     now = time.time() if now is None else now
@@ -14451,15 +14504,22 @@ def run_tui():
 
             status_cells = [(s("dash_avail", cfg_now).format(n=usable_n, total=total),
                              theme.ok if usable_n > 0 else (theme.muted if loading_n else theme.err))]
-            _archived_n = sum(1 for _q in results if is_archived(_q, cfg_now))
-            _dead_n = expired_n + marked_n + _archived_n
-            if _dead_n:
+            _now = time.time()
+            _dstat = _overview_dead_stats(cfg_now, results, _now)
+            if _dstat["total"]:
+                _parts = []
+                if _dstat["expired"]:
+                    _parts.append(s("dash_dead_expired", cfg_now).format(n=_dstat["expired"]))
+                if _dstat["marked"]:
+                    _parts.append(s("dash_dead_marked", cfg_now).format(n=_dstat["marked"]))
+                if _dstat["archived"]:
+                    _parts.append(s("dash_dead_archived", cfg_now).format(n=_dstat["archived"]))
                 status_cells.append((s("dash_dead", cfg_now).format(
-                    n=_dead_n, a=expired_n, b=marked_n, c=_archived_n),
-                    theme.err if expired_n else theme.warn))
+                    w=_dstat["week"], n=_dstat["total"], detail="·".join(_parts)),
+                    theme.err if _dstat["expired"] else theme.warn))
             else:
                 status_cells.append((s("dash_dead_zero", cfg_now), theme.muted))
-            _week_adds = _overview_week_adds(cfg_now, time.time(), results)
+            _week_adds = _overview_week_adds(cfg_now, _now, results)
             _all_total = len({str(_q.get("id") or "") for _q in results
                               if isinstance(_q, dict) and _q.get("id")})
             status_cells.append((s("dash_week_adds", cfg_now).format(
@@ -14483,7 +14543,6 @@ def run_tui():
             _cap5 = _cap7 = 0.0
             _cap5_n = _cap7_n = 0
             _r5u = _r5e = _r7u = _r7e = 0.0
-            _now = time.time()
             _earliest_rec = None
             _cur_used = 0.0
             for q in pool:
