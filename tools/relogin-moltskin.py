@@ -1198,6 +1198,11 @@ def drive_browser_login(mk, pid, url, email, expected_ws, plan_type, timeout=90,
             # stray Moltskin autofill (email digit / 2FA code) and then
             # auto-click Continue once a valid number/code is present.
             step = "add-phone" if is_add_phone else "phone-otp"
+            if _zaoci.rate_limited(text):
+                _zaoci.cancel_current("OpenAI 手机验证限流")
+                raise ManualVerificationRequired(
+                    "OpenAI 提示手机号验证请求过多（You've made too many phone verification requests），"
+                    "已取消当前号码并停止自动接码；请冷却一段时间后重新运行同一命令继续（页面已保留，勿连续重试）。")
             if manual_key != step or manual_deadline is None:
                 manual_key = step
                 manual_deadline = time.time() + manual_timeout
@@ -1792,6 +1797,11 @@ _BAD_NUMBER_HINTS = ("invalid phone", "not a valid phone", "could not send",
 _WHATSAPP_SWITCH_HINTS = ("couldn't send a text message", "could not send a text message",
                           "switched to whatsapp", "verification code on whatsapp",
                           "continue to send a verification code on whatsapp")
+# OpenAI rate-limits phone verification after too many requests: submitting
+# more numbers/resends only extends the ban, so stop cleanly instead.
+_RATE_LIMIT_HINTS = ("too many phone verification requests",
+                     "too many verification requests",
+                     "made too many requests. please try again later")
 
 
 class _ZaociSmsFlow:
@@ -1871,15 +1881,23 @@ class _ZaociSmsFlow:
         self.just_acquired = True
         log(f"  ✓ zaoci 已取号 ***{national[-4:]}（第{self.numbers}个，¥{self.client.price_fen / 100:.2f}）")
 
-    def _rotate(self, why):
+    @staticmethod
+    def rate_limited(text):
+        low = str(text or "").lower()
+        return any(h in low for h in _RATE_LIMIT_HINTS)
+
+    def cancel_current(self, why):
         if self.order:
             try:
                 cancelled = self.client.cancel(self.order)
                 log(f"  zaoci 取消订单（{why}）: status={(cancelled or {}).get('status') or '?'}")
             except Exception as e:
                 log(f"  WARN zaoci 取消订单失败（{why}）: {e}")
-        self.order = None
-        self.national = ""
+            self.order = None
+            self.national = ""
+
+    def _rotate(self, why):
+        self.cancel_current(why)
         self._try_acquire()
 
     def _select_sms_channel(self, mk, pid, tid):
@@ -2310,6 +2328,11 @@ def login_chatgpt_web(mk, pid, email, password, totp_secret, manual_timeout=600,
             _auto_phone = (_zaoci.enabled and not _zaoci.acquire_blocked
                            and (mkey.startswith("add-phone")
                                 or (mkey.startswith("phone-otp") and _zaoci.order is not None)))
+            if (mkey.startswith("add-phone") or mkey.startswith("phone-otp")) and _zaoci.rate_limited(text):
+                _zaoci.cancel_current("OpenAI 手机验证限流")
+                raise ManualVerificationRequired(
+                    "OpenAI 提示手机号验证请求过多（You've made too many phone verification requests），"
+                    "已取消当前号码并停止自动接码；请冷却一段时间后重新运行同一命令继续（页面已保留，勿连续重试）。")
             if manual_key != mkey or manual_deadline is None:
                 manual_key = mkey
                 manual_deadline = time.time() + manual_timeout
