@@ -2,9 +2,10 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-A Codex multi-account watchdog: on usage limits or degradation it switches
-accounts and resumes your session, re-logs-in expired accounts automatically,
-and can run each account in an isolated slot so they never interfere.
+Automatic Codex account onboarding and verification, automatic account
+switching with session resume on usage limits or degradation, automatic
+re-login when a login expires, optional isolated slots so each account runs
+independently in its own isolated environment, and account shelving.
 
 ![TUI demo](docs/tui-demo.png)
 
