@@ -17,7 +17,7 @@ loop. The explicit `watch` subcommand runs the loop. Subcommands:
 status, tui, config, pool, switch, sessions, check (account degrade check).
 See README "Configuration".
 """
-import argparse, base64, contextlib, json, os, re, shutil, signal, socket, sqlite3, stat, statistics, subprocess, sys, tempfile, threading, time, unicodedata, uuid
+import argparse, base64, contextlib, hashlib, json, os, re, shutil, signal, socket, sqlite3, stat, statistics, subprocess, sys, tempfile, threading, time, unicodedata, uuid
 import urllib.request, urllib.error, urllib.parse
 import http.cookiejar
 from contextlib import contextmanager
@@ -3064,6 +3064,61 @@ def _prune_backups(cfg=None, dry_run=False):
             f"freed={stats['freed_bytes']} bytes kept={stats['kept']}")
     return stats
 
+def smart_copy(src, dst):
+    """Copy src -> dst atomically, best-effort CoW clone first.
+
+    Linux: FICLONE ioctl (btrfs/XFS); macOS: libc clonefile (APFS); other
+    platforms / any failure: plain shutil.copyfile. Writes to a temp file in
+    the destination directory, fsyncs, then os.replace()s onto dst, so dst is
+    never observed partially written. Raises on failure after cleaning the
+    temp file. Returns True on success.
+    """
+    src, dst = Path(src), Path(dst)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f".{dst.name}.{os.getpid()}.tmp")
+    cloned = False
+    try:
+        try:
+            tmp.unlink()
+        except FileNotFoundError:
+            pass
+        if sys.platform.startswith("linux"):
+            try:
+                with open(src, "rb") as sf, open(tmp, "wb") as df:
+                    fcntl.ioctl(df.fileno(), 0x40049409, sf.fileno())  # FICLONE
+                cloned = True
+            except Exception:
+                cloned = False
+        elif sys.platform == "darwin":
+            try:
+                import ctypes
+                libc = ctypes.CDLL("libc.dylib", use_errno=True)
+                rc = libc.clonefile(str(src).encode(), str(tmp).encode(), 0)
+                if rc != 0:
+                    raise OSError(ctypes.get_errno(), "clonefile failed")
+                cloned = True
+            except Exception:
+                cloned = False
+        if not cloned:
+            shutil.copyfile(src, tmp)
+        try:
+            os.chmod(tmp, src.stat().st_mode & 0o777)
+        except OSError:
+            pass
+        fd = os.open(tmp, os.O_RDWR)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, dst)
+        return True
+    except Exception:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
 def _slot_sqlite_backup(src_path, dst_path):
     try:
         if not Path(src_path).exists():
@@ -4903,6 +4958,126 @@ def cmd_slot(args):
                           "deduped_repair": len(_deduped_repair),
                           "failed": _failed}, ensure_ascii=False, indent=1))
         return 0 if not _failed else 1
+    if cmd == "dedupe":
+        # Reclaim duplicate bytes: identical large files (rollouts, runtime
+        # releases) across homes are replaced by smart_copy clones of one
+        # canonical copy, sharing extents on CoW filesystems. Offline only:
+        # non-active slots by default; --slot <active> stops watcher+daemon
+        # for the duration. Host home is a read-only canonical source, never
+        # a rewrite target (the desktop app may hold it open).
+        _one = _opt("--slot") or (pos[0] if pos else None)
+        _active_now = _slot_active()
+        if _one:
+            if _one == "host":
+                print("slot dedupe: host home is never a rewrite target "
+                      "(desktop app may hold it open)", file=sys.stderr)
+                return 2
+            if not SLOT_ID_RE.match(str(_one)) or _load_slot_meta(_one) is None:
+                print(f"槽位不存在: {_one}", file=sys.stderr)
+                return 1
+            _targets = [_one]
+        else:
+            _targets = [s for s in _slot_ids() if s != _active_now]
+        _dry = _flag("--dry-run")
+        _order = ["host"] + list(_slot_ids())
+        def _home_of(_src):
+            return (Path.home() / ".codex") if _src == "host" else _slot_home(_src)
+        def _collect(_src):
+            _home = _home_of(_src)
+            _out = []
+            _roots = [_home / "sessions",
+                      _home / "packages" / "app-server-daemon" / "releases"]
+            for _r in _roots:
+                if not _r.exists():
+                    continue
+                for _p in _r.rglob("*"):
+                    if not _p.is_file():
+                        continue
+                    try:
+                        _sz = _p.stat().st_size
+                    except OSError:
+                        continue
+                    if _sz >= 1024 * 1024:
+                        _out.append((_sz, _src, _p))
+            return _out
+        def _sha256(_p):
+            _h = hashlib.sha256()
+            with open(_p, "rb") as _f:
+                for _chunk in iter(lambda: _f.read(1 << 20), b""):
+                    _h.update(_chunk)
+            return _h.hexdigest()
+        _by_size = {}
+        for _src in _order:
+            for _sz, _s, _p in _collect(_src):
+                _by_size.setdefault(_sz, []).append((_src, _p))
+        _plan = []  # (canonical_path, target_path, size, target_src)
+        _target_set = set(_targets)
+        for _sz, _cands in _by_size.items():
+            if len(_cands) < 2:
+                continue
+            _by_hash = {}
+            for _src, _p in _cands:
+                try:
+                    _by_hash.setdefault(_sha256(_p), []).append((_src, _p))
+                except OSError:
+                    continue
+            for _hash, _group in _by_hash.items():
+                if len(_group) < 2:
+                    continue
+                _canon_src, _canon_path = _group[0]
+                for _src, _p in _group[1:]:
+                    if _src in _target_set:
+                        _plan.append((_canon_path, _p, _sz, _src))
+        _reclaim = sum(_sz for _c, _t, _sz, _s in _plan)
+        if _dry:
+            print(json.dumps({"dry_run": True, "targets": _targets,
+                              "files": len(_plan), "reclaim_bytes": _reclaim},
+                             ensure_ascii=False, indent=1))
+            return 0
+        _was_active = (_active_now in _target_set)
+        _watcher_stopped = False
+        def _restart_watcher_d():
+            if _watcher_stopped:
+                try:
+                    run(["systemctl", "--user", "start", "codex-auto-switch.timer"], timeout=60)
+                except Exception:
+                    pass
+        if _was_active:
+            for _unit in ("codex-auto-switch.timer", "codex-auto-switch.service"):
+                try:
+                    _r = run(["systemctl", "--user", "stop", _unit], timeout=60)
+                    _watcher_stopped = _watcher_stopped or _r.returncode == 0
+                except Exception:
+                    pass
+            if slot_daemon_running(_active_now, cfg):
+                if not slot_stop(_active_now, cfg) or slot_daemon_running(_active_now, cfg):
+                    print(f"slot dedupe 中止: 活跃槽位 {_active_now} 守护未停下", file=sys.stderr)
+                    _restart_watcher_d()
+                    return 1
+        _done_d, _failed_d = [], []
+        try:
+            for _canon, _target, _sz, _tsrc in _plan:
+                try:
+                    _st_before = _target.stat()
+                    smart_copy(_canon, _target)
+                    try:
+                        os.utime(_target, (_st_before.st_atime, _st_before.st_mtime))
+                    except OSError:
+                        pass
+                    _done_d.append(str(_target))
+                except Exception as e:
+                    _failed_d.append((str(_target), f"{type(e).__name__}: {e}"))
+                    log(f"WARN slot dedupe { _target}: {type(e).__name__}: {e}")
+        finally:
+            if _was_active:
+                _ok_act, _det_act = slot_activate(_active_now, cfg, None, migrate_sessions=[])
+                print(f"slot dedupe: 槽位 {_active_now} 已重新激活={_ok_act} ({_det_act})")
+                _restart_watcher_d()
+        print(json.dumps({"targets": _targets, "deduped": len(_done_d),
+                          "reclaim_bytes": _reclaim, "failed": _failed_d[:20],
+                          "failed_count": len(_failed_d)},
+                         ensure_ascii=False, indent=1))
+        return 0 if not _failed_d else 1
     if cmd == "prune-backups":
         _stats = _prune_backups(cfg, dry_run=_flag("--dry-run"))
         if "--json" in rest:
