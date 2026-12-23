@@ -96,10 +96,10 @@ def write_cfg(lang="zh", accounts=None, backend="cc-switch"):
                          "balance_fen": 928, "price_fen": 109}}}
 
 
-def mk_row(pid, cur, ok, five, seven, error=None, resets5=None):
+def mk_row(pid, cur, ok, five, seven, error=None, resets5=None, resets7=None):
     return {"id": pid, "name": pid, "email": EMAILS[pid], "plan": "Plus",
             "login_at": None, "providers": 1, "current": cur, "ok": ok,
-            "five": five, "seven": seven, "resets5": resets5, "resets7": None,
+            "five": five, "seven": seven, "resets5": resets5, "resets7": resets7,
             "error": error, "queried_at": now0 - 60}
 
 
@@ -110,8 +110,10 @@ def write_snapshot(results, candidates):
     cas.QUOTA_CACHE_FILE.write_text(json.dumps(snap, ensure_ascii=False), encoding="utf-8")
 
 
+_mix_r5 = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now0 + 2 * 3600))
+_mix_r7 = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now0 + 3 * 86400))
 MIXED = [
-    mk_row("a1", True, True, 88.0, 40.0),
+    mk_row("a1", True, True, 88.0, 40.0, resets5=_mix_r5, resets7=_mix_r7),
     mk_row("a2", False, True, 20.0, 30.0),
     mk_row("a3", False, False, None, None, "Refresh Token 失效或已过期"),
     mk_row("a4", False, True, 10.0, 10.0),
@@ -258,6 +260,9 @@ assert "总览" in title_row, title_row
 for piece in ("可用 3/6", "废号数 1/2（本周/总；失效 1·降智停用 1）",
               "加号数 0/6（本周/总）", "静置 1"):
     assert piece in status_row, (piece, status_row)
+usage_row = rows[4]
+assert "使用/恢复比" in usage_row and "5h" in usage_row and "周" in usage_row, usage_row
+assert "█" in usage_row and "░" in usage_row, usage_row
 assert "建议切换到 two@example.com" in adv_row, adv_row
 assert "当前 5h 剩 12%" in adv_row and "对方 80%" in adv_row, adv_row
 assert "1 个账号登录失效" in adv_row and "G 全部" in adv_row, adv_row
@@ -312,6 +317,7 @@ assert "系统与服务" in "\n".join(rows) or "切号与续跑" in "\n".join(ro
 # ---- 4. Narrow + English dashboard rendering ------------------------------
 write_snapshot(MIXED, ["a2", "a6"])
 rows = run_session(80, 24, [("WAIT", 0.35), (ord("q"), 0.0)])
+assert "使用/恢复比" in rows[4] and "█" in rows[4], rows[4]
 adv_row = rows[5]
 assert "建议切换到 two@example.com" in adv_row, adv_row
 assert "…" not in adv_row, adv_row  # width-aware packing, no clipped half-phrase

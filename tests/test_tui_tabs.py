@@ -54,7 +54,9 @@ snapshot = {
         {"id": "slot-01", "name": "slot-01", "email": "a@example.test",
          "plan": "Plus", "login_at": "2026-12-19T10:00:00Z", "providers": 1,
          "current": True, "ok": True, "five": 10.0, "seven": 20.0,
-         "resets5": None, "resets7": None, "queried_at": now - 60,
+         "resets5": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now + 2 * 3600)),
+         "resets7": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now + 3 * 86400)),
+         "queried_at": now - 60,
          "snap_state": "st_current"}],
 }
 cas.QUOTA_CACHE_FILE.write_text(json.dumps(snapshot, ensure_ascii=False), encoding="utf-8")
@@ -235,7 +237,11 @@ assert rc == 0, rc
 txts = frames_text()
 assert any("账号体检报表" in t and "可用" in t and "废号" in t
            and "切号" in t and "池余量" in t and "建议" in t
-           and "长期统计" in t for t in txts), "report KPI dashboard missing"
+           and "使用/恢复比" in t and "加号数" in t and "操作" in t
+           and "环境" in t and "长期统计" in t for t in txts), \
+    "report KPI dashboard / overview missing"
+assert any("使用/恢复比" in t and "×" in t and "█" in t and "░" in t
+           for t in txts), "report use/recovery ratio bars missing"
 assert any("a@example.test" in t and "逐账号" in t for t in txts), \
     "report per-account table missing after End"
 print("TUI report tab OK")
