@@ -316,6 +316,14 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   (`install.lock`, `auto-update-version`, `selection-history`) stay
   per-slot writable. `slot dedupe` offline-replaces identical rollout/
   release files across homes with reflink clones of one canonical copy.
+  `slot list --all` shows the cross-slot resumable catalog from the same
+  live union scan (no extra index DB; non-sharing sources filtered out),
+  and `slot sync --days <N>` / `--thread <id>` materialize on demand (a
+  sub-agent id also pulls its root parent; ids found only in non-sharing
+  slots are refused). Migration backups are per-switch-batch
+  (`backup_dir` shared through `slot_migrate_session`) and rolled off by
+  `_prune_backups` (age + size caps with a newest-batch floor, called on
+  activate/sync and via `slot prune-backups`).
   New slots likewise default `proxy_mode` from
   `slot_proxy_mode_default` (`shared`): direct egress times out on Codex
   workspace-routing discovery (`account/read` -32603) in this network, so

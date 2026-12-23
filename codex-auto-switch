@@ -4247,6 +4247,32 @@ def _slot_thread_rows(home):
         con.close()
     return {str(r[0]): r for r in rows}
 
+def _slot_thread_rows_full(home):
+    """{thread_id: dict} with display fields for cross-slot session listing."""
+    db = Path(home) / "state_5.sqlite"
+    if not db.exists():
+        return {}
+    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    try:
+        cols = {r[1] for r in con.execute("PRAGMA table_info(threads)")}
+        upd = ("updated_at_ms" if "updated_at_ms" in cols
+               else "CAST(updated_at AS INTEGER) * 1000")
+        arch = "archived" if "archived" in cols else "0"
+        want = [c for c in ("id", "title", "first_user_message", "cwd",
+                            "rollout_path", "thread_source", "source")
+                if c in cols]
+        rows = con.execute(
+            f"SELECT {', '.join(want)}, {upd}, {arch} FROM threads").fetchall()
+    finally:
+        con.close()
+    out = {}
+    for r in rows:
+        d = dict(zip(want, r[:len(want)]))
+        d["updated_at_ms"] = int(r[len(want)] or 0)
+        d["archived"] = r[len(want) + 1]
+        out[str(d.get("id"))] = d
+    return out
+
 def _slot_orphan_rollouts(home, rows=None):
     """{thread_id: (path, mtime_ms)} for rollout files in a home's live
     sessions/ that have no state_5 threads row (new TUI thread flushed on
@@ -4717,7 +4743,8 @@ def cmd_slot(args):
             continue
         if a.startswith("--"):
             if a in ("--email", "--account-id", "--label", "--hostname", "--tz", "--lang",
-                     "--proxy-mode", "--gateway-port", "--auth-file", "--slot"):
+                     "--proxy-mode", "--gateway-port", "--auth-file", "--slot",
+                     "--days", "--thread"):
                 skip_next = True
             continue
         pos.append(a)
@@ -4858,6 +4885,81 @@ def cmd_slot(args):
         print(json.dumps(meta, indent=1, ensure_ascii=False))
         return 0
     if cmd == "list":
+        if "--all" in rest:
+            # Cross-slot session catalog: union over host + slots allowed to
+            # migrate into the active slot (newest copy per thread). Purely a
+            # listing — nothing is copied; use `slot sync --thread <id>` to
+            # materialize a session into the active slot before resuming it.
+            _active_all = _slot_active()
+            _best_all = {}
+            for _src in ["host"] + list(_slot_ids()):
+                if _active_all:
+                    if not _slot_migration_allowed(_src, _active_all, cfg):
+                        continue
+                elif _src != "host" and not _slot_share_sessions(_src, cfg):
+                    continue
+                _home = (Path.home() / ".codex") if _src == "host" else _slot_home(_src)
+                try:
+                    _full = _slot_thread_rows_full(_home)
+                except Exception:
+                    continue
+                for _tid, _d in _full.items():
+                    if _d.get("archived"):
+                        continue
+                    _upd = int(_d.get("updated_at_ms") or 0)
+                    _cur = _best_all.get(_tid)
+                    if _cur is None or _upd >= int(_cur.get("updated_at_ms") or 0):
+                        _e = dict(_d)
+                        _e["source_slot"] = _src
+                        _best_all[_tid] = _e
+                try:
+                    _orph = _slot_orphan_rollouts(_home, rows=_slot_thread_rows(_home))
+                except Exception:
+                    _orph = {}
+                for _tid, (_p, _mt) in _orph.items():
+                    if _tid in _full:
+                        continue
+                    _cur = _best_all.get(_tid)
+                    if _cur is not None and int(_cur.get("updated_at_ms") or 0) >= int(_mt):
+                        continue
+                    _meta = {}
+                    try:
+                        _meta = _first_session_meta_payload(_p)
+                    except Exception:
+                        pass
+                    _best_all[_tid] = {"id": _tid, "title": "", "first_user_message": "",
+                                       "cwd": _meta.get("cwd") or "", "rollout_path": str(_p),
+                                       "thread_source": "", "source": "",
+                                       "updated_at_ms": int(_mt), "archived": 0,
+                                       "source_slot": _src}
+            _items = sorted(_best_all.values(),
+                            key=lambda d: int(d.get("updated_at_ms") or 0), reverse=True)
+            for _d in _items:
+                _title = str(_d.get("title") or _d.get("first_user_message") or "") \
+                    .replace("\n", " ").strip()
+                _d["display_title"] = _title[:80]
+                _par = ""
+                _srcj = _d.get("source") or ""
+                if isinstance(_srcj, str) and _srcj.startswith("{"):
+                    try:
+                        _sp = ((json.loads(_srcj).get("subagent") or {})
+                               .get("thread_spawn") or {})
+                        _par = str(_sp.get("parent_thread_id") or "")
+                    except Exception:
+                        _par = ""
+                _d["parent_id"] = _par
+                _d["resumable_id"] = _par or _d.get("id")
+            if "--json" in rest:
+                print(json.dumps(_items, ensure_ascii=False, indent=1, default=str))
+            else:
+                for _d in _items:
+                    _when = (time.strftime("%m-%d %H:%M",
+                                           time.localtime(int(_d.get("updated_at_ms") or 0) / 1000))
+                             if _d.get("updated_at_ms") else "-")
+                    _note = f" [subagent->{_d['parent_id'][:8]}]" if _d.get("parent_id") else ""
+                    print(f"{str(_d.get('id'))[:8]} {str(_d.get('source_slot')):8} {_when} "
+                          f"{_d.get('cwd') or '-':52} {_d.get('display_title')}{_note}")
+            return 0
         rows = []
         active = _slot_active()
         for sid in _slot_ids():
@@ -4943,14 +5045,56 @@ def cmd_slot(args):
         # stopped for the duration (single-writer) and restarted after.
         _dst = _opt("--slot") or (pos[0] if pos else None) or _slot_active()
         if not _dst or not SLOT_ID_RE.match(str(_dst)):
-            print("用法: slot sync [<slot-id>|--slot <slot-id>] [--all] [--dry-run]", file=sys.stderr)
+            print("用法: slot sync [<slot-id>|--slot <slot-id>] [--all] [--days N] [--thread <id>] [--dry-run]", file=sys.stderr)
             return 2
         if _load_slot_meta(_dst) is None:
             print(f"槽位不存在: {_dst}", file=sys.stderr)
             return 1
-        _ids = _slot_syncable_closed_sessions(
-            _dst, cfg, window_days=0 if _flag("--all") else None)
-        _ids = list(dict.fromkeys(_ids + _slot_collect_open_sessions()))
+        _win = None
+        _days_opt = _opt("--days")
+        if _days_opt is not None:
+            try:
+                _win = int(_days_opt)
+            except Exception:
+                print("用法: slot sync [--days <非负整数天数>]", file=sys.stderr)
+                return 2
+            if _win < 0:
+                print("用法: slot sync [--days <非负整数天数>]", file=sys.stderr)
+                return 2
+        if _flag("--all"):
+            _win = 0
+        _thread_opt = _opt("--thread")
+        if _thread_opt:
+            _tid_req = str(_thread_opt).strip()
+            _found_any = False
+            _found_allowed = False
+            for _src in ["host"] + list(_slot_ids()):
+                _home_s = (Path.home() / ".codex") if _src == "host" else _slot_home(_src)
+                try:
+                    _rows_s = _slot_thread_rows(_home_s)
+                except Exception:
+                    _rows_s = {}
+                _has = _tid_req in _rows_s
+                if not _has:
+                    try:
+                        _has = _tid_req in _slot_orphan_rollouts(_home_s, rows=_rows_s)
+                    except Exception:
+                        _has = False
+                if _has:
+                    _found_any = True
+                    if _src == _dst or _slot_migration_allowed(_src, _dst, cfg):
+                        _found_allowed = True
+            if not _found_any:
+                print(f"slot sync: 线程不存在: {_tid_req}", file=sys.stderr)
+                return 1
+            if not _found_allowed:
+                print(f"slot sync: 线程 {_tid_req[:8]} 仅存在于不共享的槽位，拒绝拉取", file=sys.stderr)
+                return 2
+            _tgt_req = _slot_resumable_target(_tid_req) or _tid_req
+            _ids = list(dict.fromkeys([_t for _t in (_tgt_req, _tid_req) if _t]))
+        else:
+            _ids = _slot_syncable_closed_sessions(_dst, cfg, window_days=_win)
+            _ids = list(dict.fromkeys(_ids + _slot_collect_open_sessions()))
         if _flag("--dry-run"):
             print(json.dumps({"slot": _dst, "dry_run": True,
                               "count": len(_ids), "sessions": _ids},
