@@ -308,6 +308,14 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   edges), because Codex refuses to resume an unloaded multi-agent v2
   sub-agent standalone. Herdr restores pane layout/shells after reboot but
   not dead TUI processes; sessions themselves survive in the slot DBs.
+  App-server runtime releases are shared via a local immutable repo
+  (`STATE_DIR/runtime/releases/<version>/`): `slot_start`/`slot_init`
+  register slot-local versions into it and clone missing versions into the
+  slot with `smart_copy` (reflink where supported); only
+  `packages/app-server-daemon/releases/` is shared — the daemon root files
+  (`install.lock`, `auto-update-version`, `selection-history`) stay
+  per-slot writable. `slot dedupe` offline-replaces identical rollout/
+  release files across homes with reflink clones of one canonical copy.
   New slots likewise default `proxy_mode` from
   `slot_proxy_mode_default` (`shared`): direct egress times out on Codex
   workspace-routing discovery (`account/read` -32603) in this network, so

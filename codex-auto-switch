@@ -1726,6 +1726,11 @@ def slot_init(slot_id, email="", account_id="", label="", hostname="", tz="UTC",
         idx["slots"].append(slot_id)
         idx["slots"].sort()
         _save_slots_index(idx)
+    try:
+        _seed_runtime_repo_from_host()
+        _provision_runtime_releases(_slot_home(slot_id))
+    except Exception as e:
+        log(f"WARN slot init runtime provision {slot_id}: {type(e).__name__}: {e}")
     return meta
 
 def _slot_allocate_for_email(email):
@@ -2481,6 +2486,12 @@ def slot_start(slot_id, cfg=None, timeout=60):
     for other in _slot_ids():
         if other != slot_id and slot_daemon_running(other, cfg):
             raise RuntimeError(f"another slot daemon is running: {other} (stop it first)")
+    try:
+        _seed_runtime_repo_from_host()
+        _register_runtime_releases(_slot_home(slot_id))
+        _provision_runtime_releases(_slot_home(slot_id))
+    except Exception as e:
+        log(f"WARN slot runtime releases prep {slot_id}: {type(e).__name__}: {e}")
     log(f"ACTION slot start {slot_id}")
     _rc = 0
     try:
@@ -3118,6 +3129,89 @@ def smart_copy(src, dst):
         except OSError:
             pass
         raise
+
+def _runtime_releases_dir():
+    return STATE_DIR / "runtime" / "releases"
+
+def _slot_releases_root(home):
+    return Path(home) / "packages" / "app-server-daemon" / "releases"
+
+def _smart_copy_tree(src_dir, dst_dir):
+    """Copy a directory tree via smart_copy into a staging dir, then rename.
+
+    dst_dir must not already exist with content; on failure the staging dir
+    is removed and the exception propagates (no partial version visible).
+    """
+    src_dir, dst_dir = Path(src_dir), Path(dst_dir)
+    if dst_dir.exists():
+        raise FileExistsError(f"destination exists: {dst_dir}")
+    stage = dst_dir.with_name(f".{dst_dir.name}.{os.getpid()}.tmp")
+    if stage.exists():
+        shutil.rmtree(stage)
+    try:
+        for f in src_dir.rglob("*"):
+            if f.is_file():
+                smart_copy(f, stage / f.relative_to(src_dir))
+        stage.mkdir(parents=True, exist_ok=True)
+        os.replace(stage, dst_dir)
+        return True
+    except Exception:
+        shutil.rmtree(stage, ignore_errors=True)
+        raise
+
+def _register_runtime_releases(home):
+    """Clone any slot-local release versions into the shared runtime repo.
+
+    Only immutable releases/<version>/ trees are shared; the
+    app-server-daemon root files (install.lock, auto-update-version,
+    selection-history) stay per-slot writable. Returns registered versions.
+    """
+    src_root = _slot_releases_root(home)
+    repo = _runtime_releases_dir()
+    if not src_root.exists():
+        return []
+    registered = []
+    for ver_dir in sorted(p for p in src_root.iterdir() if p.is_dir()):
+        dst_ver = repo / ver_dir.name
+        if dst_ver.exists():
+            continue
+        try:
+            _smart_copy_tree(ver_dir, dst_ver)
+            registered.append(ver_dir.name)
+        except Exception as e:
+            log(f"WARN runtime register {ver_dir.name}: {type(e).__name__}: {e}")
+    return registered
+
+def _seed_runtime_repo_from_host():
+    repo = _runtime_releases_dir()
+    try:
+        if repo.exists() and any(repo.iterdir()):
+            return []
+    except OSError:
+        pass
+    try:
+        return _register_runtime_releases(Path.home() / ".codex")
+    except Exception as e:
+        log(f"WARN runtime seed from host: {type(e).__name__}: {e}")
+        return []
+
+def _provision_runtime_releases(home):
+    """Clone any runtime-repo release versions missing in this home."""
+    repo = _runtime_releases_dir()
+    dst_root = _slot_releases_root(home)
+    if not repo.exists():
+        return []
+    provisioned = []
+    for ver_dir in sorted(p for p in repo.iterdir() if p.is_dir()):
+        dst_ver = dst_root / ver_dir.name
+        if dst_ver.exists():
+            continue
+        try:
+            _smart_copy_tree(ver_dir, dst_ver)
+            provisioned.append(ver_dir.name)
+        except Exception as e:
+            log(f"WARN runtime provision {ver_dir.name}: {type(e).__name__}: {e}")
+    return provisioned
 
 def _slot_sqlite_backup(src_path, dst_path):
     try:
