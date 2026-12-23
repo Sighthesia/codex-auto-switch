@@ -7041,6 +7041,92 @@ def _rollout_completion_since(path, offset):
         return None
     return err.get("codex_error_info") or ""
 
+def _pending_continue_add(st, pane, sid):
+    """Persist a pane continue that could not be dispatched (pane stuck
+    'working' after the switch, or the prompt send failed) so a later
+    watcher cycle retries it instead of silently dropping the session.
+    `created` is preserved across retries (4h expiry); `last_try` is
+    refreshed so cycles do not hammer a wedged pane."""
+    if st is None or not pane:
+        return
+    pend = st.setdefault("pending_continue", {})
+    prev = pend.get(pane) if isinstance(pend.get(pane), dict) else {}
+    now = time.time()
+    ent = {"sid": sid or prev.get("sid") or "", "created": prev.get("created") or now,
+           "last_try": now, "rollout_path": prev.get("rollout_path") or "",
+           "rollout_size": prev.get("rollout_size") or 0}
+    if ent["sid"]:
+        try:
+            ti = thread_info(ent["sid"])
+        except Exception:
+            ti = None
+        if ti:
+            ent["rollout_path"] = ti[0]
+            try:
+                ent["rollout_size"] = os.path.getsize(ti[0])
+            except OSError:
+                pass
+    pend[pane] = ent
+
+def _pending_continue_drop(st, pane):
+    if st:
+        (st.get("pending_continue") or {}).pop(pane, None)
+
+def retry_pending_continues(st, cfg):
+    """Re-dispatch continues that failed to send during a switch (pane
+    wedged 'working' / prompt rc!=0). Drops entries the user already
+    superseded (a later turn completed ok) and expires entries after 4h."""
+    pend = st.get("pending_continue") or {}
+    if not pend:
+        return
+    if (not cfg.get("auto_continue", True)
+            or not str(cfg.get("continue_prompt", "continue")).strip()
+            or cfg.get("resume_backend", "auto") == "none"):
+        return
+    now = time.time()
+    cur_id = current_provider_id()
+    cur_name = cur_id or ""
+    for pid, name in official_providers():
+        if pid == cur_id:
+            cur_name = name
+            break
+    candidate = {"id": cur_id or "", "name": cur_name}
+    for pane, ent in list(pend.items()):
+        if not isinstance(ent, dict):
+            del pend[pane]
+            continue
+        sid = ent.get("sid") or ""
+        if now - ent.get("created", now) > 4 * 3600:
+            _notify_resume_failed(st,
+                                  f"会话 {_session_label(sid, 14)} 长时未能续跑\n请检查 pane {pane} 后手动继续")
+            del pend[pane]
+            continue
+        if now - ent.get("last_try", 0) < 45:
+            continue
+        ent["last_try"] = now
+        try:
+            ti = thread_info(sid) if sid else None
+        except Exception:
+            ti = None
+        if ti:
+            path = ti[0]
+            if _last_completion_code(path) == "" and not _rollout_turn_active(path):
+                log(f"pending continue dropped (turn already completed ok) pane={pane} session={sid[:8]}")
+                del pend[pane]
+                continue
+            try:
+                size = os.path.getsize(path)
+            except OSError:
+                size = 0
+            if _rollout_turn_active(path) and size > ent.get("rollout_size", 0):
+                # Genuinely generating again (user restarted it): wait for
+                # this turn to end instead of queueing a duplicate continue.
+                ent["rollout_size"] = size
+                ent["rollout_path"] = path
+                continue
+        _resume_herdr_panes([pane], candidate, "", cfg, st=st,
+                            pane_sessions={pane: sid}, allow_interrupted={sid} if sid else None)
+
 def _add_resume_watch(st, kind, pane, sid, email, seen_busy=False,
                       rollout_path="", rollout_offset=0, prompt="", fresh=False):
     key = f"{kind}:{sid or pane}"
@@ -8411,6 +8497,17 @@ def _resume_herdr_panes(pane_ids, candidate, previous_email, cfg, st=None,
     for pane in pane_ids:
         # Pane may transiently report "working" right after daemon restart;
         # wait for it to settle (the usage-limit dialog also needs dismissing).
+        _pre_path = ""
+        _pre_size = None
+        _pre_sid = (pane_sessions or {}).get(pane, "")
+        if _pre_sid:
+            try:
+                _pre_ti = thread_info(_pre_sid)
+                if _pre_ti:
+                    _pre_path = _pre_ti[0]
+                    _pre_size = os.path.getsize(_pre_ti[0])
+            except Exception:
+                pass
         status = None
         for _ in range(18):
             _st = pane_status(pane)
@@ -8441,7 +8538,34 @@ def _resume_herdr_panes(pane_ids, candidate, previous_email, cfg, st=None,
         except Exception as e:
             log(f"WARN dialog dismiss pane={pane}: {e}")
         if status not in ("idle", "done", None):
+            # A busy turn we interrupted by switching away cannot still be
+            # generating server-side (the old daemon is gone), but the TUI
+            # may wedge on its spinner forever reporting "working" when the
+            # turn's terminal event never reached it. Escape settles the
+            # client so the continue can be sent; only for allow-listed
+            # sids whose rollout proves the turn is over (terminal
+            # interrupted/resumable, or a dangling task_started with no
+            # rollout growth during the wait above).
+            _allow_sid = (pane_sessions or {}).get(pane, "")
+            if (_allow_sid and _allow_sid in (allow_interrupted or set())
+                    and _pre_path):
+                _turn_over = (_last_completion_code(_pre_path) == "interrupted"
+                              or _last_completion_resumable(_pre_path))
+                if not _turn_over and _rollout_turn_active(_pre_path):
+                    try:
+                        _turn_over = os.path.getsize(_pre_path) == _pre_size
+                    except OSError:
+                        _turn_over = False
+                if _turn_over:
+                    log(f"ACTION settle wedged pane={pane} status={status} (escape; rollout turn over)")
+                    _rk = run(["herdr", "agent", "send-keys", pane, "escape"], timeout=20)
+                    if _rk.returncode != 0 and _pane_tui_info(pane):
+                        _rk = run(["herdr", "pane", "send-keys", pane, "escape"], timeout=20)
+                    time.sleep(3)
+                    status = pane_status(pane).get("agent_status")
+        if status not in ("idle", "done", None):
             log(f"SKIP continue pane={pane} status={status}")
+            _pending_continue_add(st, pane, (pane_sessions or {}).get(pane, ""))
             _notify_resume_failed(st,
                                   f"会话 {_session_label((pane_sessions or {}).get(pane, ''), 14)} 等待后 pane 仍非空闲\n提示未发送，将重试；请检查 pane {pane}")
             continue
@@ -8479,9 +8603,15 @@ def _resume_herdr_panes(pane_ids, candidate, previous_email, cfg, st=None,
                 # allow_interrupted only excuses an *interrupted* ending
                 # (our own abort before a degrade switch, or the daemon stop
                 # interrupting a busy turn during any switch); a clean or
-                # otherwise-finished last turn must never be continued.
+                # otherwise-finished last turn must never be continued. A
+                # dangling turn (task_started with no terminal event — the
+                # daemon was killed before flushing turn_aborted, so the
+                # last terminal seen is the *previous* turn's) also counts
+                # as interrupted for allow-listed sids: post-switch no
+                # daemon can still be generating it.
                 if _resumable is False and not (sid_for_watch in (allow_interrupted or set())
-                                                and _last == "interrupted"):
+                                                and (_last == "interrupted"
+                                                     or _rollout_turn_active(rollout_path_watch))):
                     log(f"SKIP continue pane={pane} session={sid_for_watch[:8]} last completion code={_last or 'ok'} not resumable")
                     continue
         log(f"ACTION {'new session + handoff' if fresh_watch else 'continue'} -> pane={pane} prompt={text!r}")
@@ -8506,6 +8636,7 @@ def _resume_herdr_panes(pane_ids, candidate, previous_email, cfg, st=None,
                 r = run(["herdr", "pane", "run", pane, text], timeout=60)
             if r.returncode != 0:
                 log(f"WARN continue pane={pane} rc={r.returncode}")
+                _pending_continue_add(st, pane, sid_for_watch)
                 _notify_resume_failed(st,
                                       f"会话 {_session_label(sid_for_watch, 14)} 续跑提示发送失败 rc={r.returncode}\n请检查 pane {pane} 后手动继续")
                 continue
@@ -8548,6 +8679,7 @@ def _resume_herdr_panes(pane_ids, candidate, previous_email, cfg, st=None,
             elif st is not None:
                 log(f"WARN continue pane={pane} status={st_now} after resend")
             if st is not None:
+                _pending_continue_drop(st, pane)
                 _add_resume_watch(st, "herdr", pane, sid_for_watch, email_for_watch,
                                   seen_busy=busy, rollout_path=rollout_path_watch,
                                   rollout_offset=rollout_off_watch, prompt=text,
@@ -8582,7 +8714,8 @@ def handle_resume_only(st, affected, cfg):
                               f"会话 {labels or '?'} 因提示词为空跳过续跑\n请配置 continue_prompt 或手动继续")
         return False
     pane_sessions = {pane: sid for pane, sid in affected.items() if not pane.startswith("sess:")}
-    _resume_herdr_panes(pane_ids, candidate, "", cfg, st=st, pane_sessions=pane_sessions)
+    _resume_herdr_panes(pane_ids, candidate, "", cfg, st=st, pane_sessions=pane_sessions,
+                        allow_interrupted=_degrade_carry_sids(st) or None)
     for sid in exec_sids:
         exec_resume_session(sid, candidate, "", st, cfg)
     return True
@@ -9201,8 +9334,28 @@ def handle_flagged(st, affected, cfg, reason="capacity"):
                 f"exec={[v[:8] for k, v in _carry.items() if k.startswith('sess:')]}")
     pane_sessions = {pane: sid for pane, sid in affected.items()
                      if not pane.startswith("sess:")}
+    # Other open TUIs mid-turn lose their in-flight turn when the daemon
+    # stops for this switch, exactly as on the usage-limit path: carry
+    # them into the post-switch continue set (mirrors handle_exhausted).
+    _busy = {}
+    if _will_resume:
+        try:
+            _already = set(pane_sessions.values())
+            _busy = {p: s for p, s in _busy_tui_pane_sessions().items()
+                     if s and s not in _already}
+        except Exception:
+            _busy = {}
+    for _pane, _sid in _busy.items():
+        pane_sessions.setdefault(_pane, _sid)
+        if _pane not in pane_ids:
+            pane_ids.append(_pane)
+        if _sid in exec_sessions:
+            exec_sessions = [s for s in exec_sessions if s != _sid]
+    if _busy:
+        log(f"busy TUI carry for flagged switch: {_busy}")
     ok = switch_and_resume(cands[0], pane_ids, st, cfg, previous_email,
-                           exec_sessions=exec_sessions, pane_sessions=pane_sessions)
+                           exec_sessions=exec_sessions, pane_sessions=pane_sessions,
+                           allow_interrupted_sids=set(_busy.values()))
     if ok:
         st.pop("degrade_carry", None)
     save_state(st)
@@ -17626,6 +17779,7 @@ def cycle(st, cfg, from_start=False):
     cleanup_exec_running(st)
     process_exec_pending(st, cfg)
     check_resume_watch(st, cfg)
+    retry_pending_continues(st, cfg)
     panes = codex_panes()
     registered = [p for p in panes if p["session"]]
     by_session = {p["session"]: p for p in registered}

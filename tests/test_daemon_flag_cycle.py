@@ -113,7 +113,7 @@ assert acct["enabled"] is False and acct["disabled_reason"] == "capacity"
 switched = []
 def fake_smart(st_, cfg_, on_full_scan=None, exclude=None):
     return [], [{"id": "next", "name": "Next", "five": 10, "seven": 10}]
-def fake_switch(cand, pane_ids, st_, cfg_, prev_email="", exec_sessions=(), pane_sessions=None):
+def fake_switch(cand, pane_ids, st_, cfg_, prev_email="", exec_sessions=(), pane_sessions=None, **_k):
     switched.append(cand["id"])
     st_["_last_current_account"] = cand["id"]
     return True

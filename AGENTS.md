@@ -293,7 +293,14 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   exec; `exec_resume_session` never terminates a live interactive TUI holder
   (it skips and lets the TUI reconnect to the new slot daemon); busy TUIs
   with an in-flight turn (`_rollout_turn_active`, `_busy_tui_pane_sessions`)
-  join the post-switch continue set with `allow_interrupted_sids`; and
+  join the post-switch continue set with `allow_interrupted_sids` (on every
+  auto-switch path incl. `handle_flagged`); a dangling turn (`task_started`
+  with no terminal event — daemon killed before flushing `turn_aborted`)
+  counts as interrupted for allow-listed sids, a pane wedged on "working"
+  is settled with Escape when the rollout proves the turn is over, and a
+  continue that still cannot be sent is persisted in `pending_continue`
+  and retried by `retry_pending_continues` each cycle (45 s throttle, 4 h
+  expiry, dropped when a later turn completes ok); and
   `_resume_herdr_panes` falls back to `herdr pane run` / `pane send-keys`
   when a pane has no Herdr agent registration. Sub-agent threads
   (`thread_source=subagent`) are never resume targets: collect/dispatch
