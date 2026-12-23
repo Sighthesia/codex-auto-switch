@@ -157,4 +157,64 @@ try:
 finally:
     cas._slot_quota_cli = orig_cli
 
+# ---- 7. inactive accounts are skipped without network requests ----
+def _slot_mode_set(sid, **patch):
+    meta = cas._load_slot_meta(sid)
+    meta.update(patch)
+    cas._save_slot_meta(sid, meta)
+
+# slot-03 archived, slot-04 incomplete; make slot-02 shelved
+_slot_mode_set("slot-02", shelved=True, shelved_at=time.time())
+cas.official_providers = lambda: [
+    ("slot-01", "slot-01"), ("slot-02", "slot-02"),
+    ("slot-03", "slot-03"), ("slot-04", "slot-04")]
+net_calls = []
+def fake_cli2(pid, cfg=None):
+    net_calls.append(pid)
+    return dict(row(pid, five=33.0))
+cas._QUOTA_RECENT.clear()
+orig_cli2 = cas._slot_quota_cli
+cas._slot_quota_cli = fake_cli2
+try:
+    raw = cas._live_quota_raw(cfg)
+    assert net_calls == ["slot-01"], net_calls
+    by_raw = {q["id"]: q for q in raw}
+    assert by_raw["slot-01"]["ok"] is True
+    assert by_raw["slot-02"]["skipped_inactive"] == "shelved"
+    assert by_raw["slot-03"]["skipped_inactive"] == "archived"
+    assert by_raw["slot-04"]["skipped_inactive"] == "incomplete"
+finally:
+    cas._slot_quota_cli = orig_cli2
+    _slot_mode_set("slot-02", shelved=None, shelved_at=None)
+
+# ---- 8. switching patches snapshot marker instead of deleting/full rescan ----
+cas._QUOTA_RECENT.clear()
+cas._slot_quota_cli = lambda pid, cfg=None: dict(row(pid, five=7.0))
+try:
+    snap_rows = [row("slot-01", five=10.0, queried_at=now + 1000),
+                 row("slot-02", five=20.0, queried_at=now + 1000),
+                 dict(arch_fail), dict(inc_fail)]
+    cas._save_quota_snapshot(snap_rows, [dict(snap_rows[1])],
+                             fallback_ttl=120, cfg=cfg)
+    cand2 = row("slot-02", five=25.0, queried_at=now + 1100)
+    assert cas._patch_quota_snapshot_current("slot-02", cand2, cfg)
+    snap = cas._load_quota_snapshot(fallback_ttl=120, cfg=cfg)
+    by = {q["id"]: q for q in snap[1]}
+    assert by["slot-02"]["current"] is True and by["slot-01"]["current"] is False
+    assert by["slot-02"]["five"] == 25.0
+    assert set(by) == {"slot-01", "slot-02", "slot-03", "slot-04"}
+    assert by["slot-01"]["five"] == 10.0  # other rows kept
+
+    # ---- 9. config-only changes re-freeze snapshot without network ----
+    _slot_mode_set("slot-02", enabled=False, disabled_reason="degraded")
+    before_calls = len(net_calls)
+    assert cas._revalidate_quota_snapshot(cfg)
+    snap = cas._load_quota_snapshot(fallback_ttl=120, cfg=cfg)
+    by = {q["id"]: q for q in snap[1]}
+    assert by["slot-02"]["snap_state"] == "st_disabled_mark", by["slot-02"].get("snap_state")
+    assert len(net_calls) == before_calls
+finally:
+    _slot_mode_set("slot-02", enabled=True, disabled_reason=None)
+    cas._slot_quota_cli = orig_cli2
+
 print("QUOTA CACHE RETRY TESTS PASSED")

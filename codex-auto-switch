@@ -6123,6 +6123,45 @@ def _quota_recent_key(provider_id, slot_mode=None):
         slot_mode = _is_slot_backend()
     return f"slot:{provider_id}" if slot_mode else provider_id
 
+def _quota_skip_reason(provider_id, name, cfg=None):
+    """Why an account should not be queried over the network (None=query)."""
+    cfg = cfg if cfg is not None else (CFG or {})
+    q = {"id": provider_id, "name": name or provider_id}
+    try:
+        acfg = account_cfg_for(q, cfg)
+    except Exception:
+        acfg = {}
+    if acfg.get("archived"):
+        return "archived"
+    if acfg.get("shelved"):
+        return "shelved"
+    if not acfg.get("enabled", True):
+        return "disabled"
+    if _is_slot_backend(cfg):
+        sid = str(provider_id)
+        if SLOT_ID_RE.match(sid):
+            try:
+                ap = _slot_auth_path(sid)
+                if not ap.exists():
+                    return "incomplete"
+                doc = json.loads(ap.read_text(encoding="utf-8"))
+                toks = doc.get("tokens") if isinstance(doc, dict) else None
+                if not isinstance(toks, dict) or not toks.get("access_token"):
+                    return "incomplete"
+            except Exception:
+                return "incomplete"
+    return None
+
+def _quota_skipped_row(provider_id, name, reason, slot_id=False):
+    row = _quota_error_row(provider_id, f"skipped: {reason}",
+                           name=name, slot_id=slot_id)
+    row["skipped_inactive"] = reason
+    row["snap_state"] = {
+        "archived": "st_archived", "shelved": "st_shelved",
+        "disabled": "st_disabled", "incomplete": "st_incomplete",
+    }.get(reason, "st_unavail_nodata")
+    return row
+
 def _cc_quota_cli(provider_id):
     """Quota query straight from `cc-switch provider quota --json`.
 
@@ -6468,13 +6507,19 @@ def merge_live_quota_row(results, raw, auto=False):
     return row, True
 
 
-def _live_quota_raw():
+def _live_quota_raw(cfg=None):
     raw = []
-    slot_mode = _is_slot_backend()
+    cfg = cfg if cfg is not None else (CFG or {})
+    slot_mode = _is_slot_backend(cfg)
     lock_cm = contextlib.nullcontext() if slot_mode else _quota_scan_lock()
+    providers = official_providers()
     try:
         with lock_cm:
-            for pid, name in official_providers():
+            for pid, name in providers:
+                _skip = _quota_skip_reason(pid, name, cfg)
+                if _skip:
+                    raw.append(_quota_skipped_row(pid, name, _skip, slot_id=slot_mode))
+                    continue
                 key = _quota_recent_key(pid, slot_mode)
                 hit = _QUOTA_RECENT.get(key)
                 if (hit and hit[1].get("ok")
@@ -6487,8 +6532,14 @@ def _live_quota_raw():
                     _QUOTA_RECENT[key] = (time.time(), dict(q))
     except (_QuotaLockTimeout, _QuotaLockUnavailable) as e:
         log(f"WARN quota full scan: {e}")
-        return [_quota_error_row(pid, str(e), name, slot_id=slot_mode)
-                for pid, name in official_providers()]
+        out = []
+        for pid, name in providers:
+            _skip = _quota_skip_reason(pid, name, cfg)
+            if _skip:
+                out.append(_quota_skipped_row(pid, name, _skip, slot_id=slot_mode))
+            else:
+                out.append(_quota_error_row(pid, str(e), name, slot_id=slot_mode))
+        return out
     return raw
 
 def _quota_view(raw, cfg):
@@ -6533,7 +6584,7 @@ def scan_candidates(cfg, fresh=True):
             and now - _SCAN_CACHE["ts"] < min_age):
         raw = _SCAN_CACHE["raw"]
     else:
-        raw = _live_quota_raw()
+        raw = _live_quota_raw(cfg)
         _SCAN_CACHE["ts"] = time.time()
         _SCAN_CACHE["raw"] = raw
     return _quota_view(raw, cfg)
@@ -6780,6 +6831,16 @@ def _save_quota_snapshot(results, cands, fallback_ttl=120, cfg=None):
                 if not isinstance(q, dict):
                     continue
                 old = old_by.get(q.get("id"))
+                if q.get("skipped_inactive"):
+                    # No network query was made for this inactive account:
+                    # keep its last known row (if any) for display, without
+                    # letting the skip itself shorten the snapshot TTL.
+                    if old is not None and _snapshot_old_row_usable(old, saved_at):
+                        merged_results.append(_snapshot_preserve_row(
+                            old, {"error": q.get("error") or "skipped: inactive"}, saved_at))
+                    else:
+                        merged_results.append(q)
+                    continue
                 if (old is not None and _snapshot_row_retryable(q, cfg)
                         and _snapshot_old_row_usable(old, saved_at)):
                     merged_results.append(_snapshot_preserve_row(old, q, saved_at))
@@ -6841,6 +6902,138 @@ def _save_quota_snapshot(results, cands, fallback_ttl=120, cfg=None):
     except Exception:
         pass
 
+
+def _revalidate_quota_snapshot(cfg=None):
+    """Re-freeze cached rows against the current config without querying.
+
+    Config-only changes (enable/disable/shelve/archive/auto-disable) used to
+    delete the display snapshot, forcing the next TUI open to re-query every
+    account. Quota data did not change, only the candidate/state labels."""
+    try:
+        cfg_e = cfg if cfg is not None else load_config()
+    except Exception:
+        cfg_e = CFG or {}
+    try:
+        with _quota_cache_lock():
+            try:
+                d = json.loads(QUOTA_CACHE_FILE.read_text(encoding="utf-8"))
+            except Exception:
+                return False
+            results = d.get("results") or []
+            if not isinstance(results, list) or not results:
+                return False
+            cur = current_provider_id()
+            for q in results:
+                if isinstance(q, dict):
+                    q["current"] = (q.get("id") == cur)
+            try:
+                cands_out = [q for q in results
+                             if isinstance(q, dict) and usable(q, cfg_e)
+                             and not q.get("current")]
+                sort_candidates(cands_out, cfg_e)
+            except Exception:
+                cands_out = []
+            cand_ids = {c.get("id") for c in cands_out}
+            for q in results:
+                if isinstance(q, dict):
+                    try:
+                        q["snap_state"] = _snap_state_key(q, cfg_e, cand_ids)
+                    except Exception:
+                        pass
+            saved_at = float(d.get("saved_at") or 0)
+            ttl = cfg_e.get("quota_cache_ttl_sec", 120) or 120
+            d["valid_until"] = _snapshot_valid_until(
+                results, saved_at, ttl, cfg=cfg_e)
+            d["candidates"] = [c.get("id") for c in cands_out]
+            _write_quota_snapshot_payload(d)
+            return True
+    except Exception:
+        return False
+
+def _patch_quota_snapshot_current(provider_id, row=None, cfg=None):
+    """Update the cached snapshot's current marker after a switch instead of
+    deleting all other accounts' fresh rows and forcing a full re-scan."""
+    if not provider_id:
+        return False
+    try:
+        cfg_e = cfg if cfg is not None else (CFG or {})
+        with _quota_cache_lock():
+            try:
+                d = json.loads(QUOTA_CACHE_FILE.read_text(encoding="utf-8"))
+            except Exception:
+                return False
+            results = d.get("results") or []
+            if not isinstance(results, list) or not results:
+                return False
+            matched = False
+            now = time.time()
+            row_ok = bool(isinstance(row, dict) and row.get("ok"))
+            new_q_at = 0.0
+            for q in results:
+                if not isinstance(q, dict):
+                    continue
+                q["current"] = (q.get("id") == provider_id)
+                if q.get("id") != provider_id:
+                    continue
+                matched = True
+                if row_ok:
+                    for k in ("name", "ok", "five", "seven", "resets5", "resets7",
+                              "queried_at", "source", "quota_window"):
+                        if k in row:
+                            q[k] = row.get(k)
+                    if row.get("error"):
+                        q["error"] = row.get("error")
+                    else:
+                        q.pop("error", None)
+                    for k in ("fetch_error", "fetch_error_at", "expired_at",
+                              "skipped_inactive"):
+                        q.pop(k, None)
+                    try:
+                        new_q_at = float(row.get("queried_at") or 0)
+                    except (TypeError, ValueError):
+                        new_q_at = 0.0
+            if not matched:
+                return False
+            try:
+                prof = account_profile(provider_id, next(
+                    (q.get("name", "") for q in results
+                     if isinstance(q, dict) and q.get("id") == provider_id), ""))
+                for q in results:
+                    if isinstance(q, dict) and q.get("id") == provider_id:
+                        for k in ("email", "plan", "login_at", "providers"):
+                            if not q.get(k):
+                                q.setdefault(k, prof.get(k))
+                        break
+            except Exception:
+                pass
+            saved_at = max(float(d.get("saved_at") or 0), new_q_at)
+            saved_at = max(saved_at, now if row_ok else saved_at)
+            d["saved_at"] = saved_at
+            if new_q_at:
+                d["queried_at_max"] = max(
+                    float(d.get("queried_at_max") or 0), new_q_at)
+            try:
+                cands_out = [q for q in results
+                             if isinstance(q, dict) and usable(q, cfg_e)
+                             and not q.get("current")]
+                sort_candidates(cands_out, cfg_e)
+            except Exception:
+                cands_out = []
+            cand_ids = {c.get("id") for c in cands_out}
+            for q in results:
+                if isinstance(q, dict):
+                    try:
+                        q["snap_state"] = _snap_state_key(q, cfg_e, cand_ids)
+                    except Exception:
+                        pass
+            ttl = cfg_e.get("quota_cache_ttl_sec", 120) or 120
+            d["valid_until"] = _snapshot_valid_until(
+                results, saved_at, ttl, cfg=cfg_e)
+            d["candidates"] = [c.get("id") for c in cands_out]
+            _write_quota_snapshot_payload(d)
+            return True
+    except Exception:
+        return False
 
 def _invalidate_quota_snapshot():
     """Drop the display snapshot after an account switch.
@@ -6959,7 +7152,7 @@ def _ledger_upsert_rows(st, updates):
 
 def _full_live_scan_for_decision(st, cfg, reason):
     log(f"ACTION quota full scan ({reason})")
-    raw = _live_quota_raw()
+    raw = _live_quota_raw(cfg)
     _SCAN_CACHE["ts"] = time.time()
     _SCAN_CACHE["raw"] = raw
     _ledger_store_full(st, raw, cfg)
@@ -7161,7 +7354,7 @@ def _auto_disable_account(provider_id, reason, cfg=None):
     changed, _keys = _patch_account_config(
         provider_id, {"enabled": False, "disabled_reason": canon,
                       "disabled_at": time.time()}, cfg=cfg, save=True)
-    _invalidate_quota_snapshot()
+    _revalidate_quota_snapshot(cfg)
     if changed:
         log(f"EVENT account auto-disabled account=…{str(provider_id)[-8:]} reason={canon}")
         try:
@@ -10247,7 +10440,7 @@ def switch_and_resume(candidate, pane_ids, st, cfg, previous_email="", exec_sess
     _record_switch_history(st, "auto", now, pid=candidate.get("id"))
     st["_last_current_account"] = candidate["id"]
     _bump_account_event(st, candidate["id"], "switches_to", "last_switch_at")
-    _invalidate_quota_snapshot()
+    _patch_quota_snapshot_current(candidate.get("id"), candidate, cfg)
     _schedule_degrade_check(cfg)  # degrade check on the new account (watcher applies flag in cycle)
     prompt_template = cfg.get("continue_prompt", "continue")
     backend = cfg.get("resume_backend", "auto")
@@ -10979,12 +11172,14 @@ def _snap_state_key(q, cfg, cand_ids):
     _acfg = account_cfg_for(q, cfg)
     if _acfg.get("shelved"):
         return "st_shelved"
+    if _acfg.get("archived"):
+        return "st_archived"
     if _slot_no_auth(q, cfg):
         return "st_incomplete"
-    if not q.get("ok"):
-        return _unavail_key(q)
     if not _acfg.get("enabled", True):
         return "st_disabled_mark" if _disabled_mark_kind(_acfg) else "st_disabled"
+    if not q.get("ok"):
+        return _unavail_key(q)
     if q.get("current") and usable(q, cfg):
         return "st_current"
     if q["id"] in cand_ids:
@@ -11326,7 +11521,7 @@ def save_account_cfg(provider_id, patch):
                 _slot_update_meta(provider_id, sp)
             except Exception as e:
                 log(f"WARN slot meta update {provider_id}: {e}")
-    _invalidate_quota_snapshot()
+    _revalidate_quota_snapshot()
 
 def _archive_account(pid, reason="manual"):
     """Soft-delete: mark archived, keep all data (token/dir/cards/Moltskin)."""
@@ -11671,9 +11866,9 @@ def cmd_switch(args):
         if not ok:
             print(f"切换失败: {detail}", file=sys.stderr)
             return 1
-        _invalidate_quota_snapshot()
         _record_switch_event(pid)
         quota_now = cc_quota(pid)
+        _patch_quota_snapshot_current(pid, quota_now, cfg)
         notify_switch(quota_now if quota_now and quota_now.get("ok") else candidate, cfg)
         if pin:
             raw = load_raw_config()
@@ -11692,9 +11887,9 @@ def cmd_switch(args):
         detail = _switch_error_detail(r, cfg)
         print(f"切换失败 rc={detail}", file=sys.stderr)
         return 1
-    _invalidate_quota_snapshot()
     _record_switch_event(pid)
     quota_now = cc_quota(pid)
+    _patch_quota_snapshot_current(pid, quota_now, cfg)
     notify_switch(quota_now if quota_now and quota_now.get("ok") else candidate, cfg)
     if pin:
         raw = load_raw_config()
@@ -16303,7 +16498,7 @@ def _tui_switch_worker(holder, provider_id, email):
                 return
             holder["error"] = None
             _record_switch_event(str(provider_id))
-            _invalidate_quota_snapshot()
+            _patch_quota_snapshot_current(str(provider_id), None, cfg)
             _schedule_degrade_check(cfg, apply_direct=True)
             holder["result"] = ("ok", email or provider_id)
             return
@@ -16829,12 +17024,17 @@ def run_tui():
                 for pid, name in official_providers():
                     if want is not None and pid not in want:
                         continue
-                    try:
-                        q = query_one_live(pid)
-                    except Exception as e:  # noqa: BLE001 - one bad account must not stall the rest
-                        q = {"id": pid, "name": name, "ok": False, "five": None,
-                             "seven": None, "resets5": None, "resets7": None,
-                             "error": str(e)[:160]}
+                    _skip = _quota_skip_reason(pid, name, cfg)
+                    if _skip:
+                        q = _quota_skipped_row(
+                            pid, name, _skip, slot_id=_is_slot_backend(cfg))
+                    else:
+                        try:
+                            q = query_one_live(pid)
+                        except Exception as e:  # noqa: BLE001 - one bad account must not stall the rest
+                            q = {"id": pid, "name": name, "ok": False, "five": None,
+                                 "seven": None, "resets5": None, "resets7": None,
+                                 "error": str(e)[:160]}
                     if q:
                         raw.append(q)
                         worker["partial"].append(q)
@@ -16964,25 +17164,38 @@ def run_tui():
 
         _sync_local_view()
         cur_seen = {"pid": current_provider_id()}
-        active_reload = {"pending": False}
+        active_reload = {"pending": False, "pid": None}
 
         def _sync_active_from_backend():
             """Follow watcher/CLI auto switches without reopening the TUI.
 
             Recomputes current flags/snap_state/candidates in memory right
             away, drops the stale on-disk display snapshot, and schedules one
-            background live refresh so quota values follow the new account.
+            background live refresh of the NEW active account only (a full
+            rescan of every card is wasted -- the watcher just verified one).
             """
             pid_now = current_provider_id()
             if pid_now == cur_seen["pid"]:
                 return False
             cur_seen["pid"] = pid_now
             _sync_local_view()
-            _invalidate_quota_snapshot()
+            if not pid_now:
+                _invalidate_quota_snapshot()
+                return True
+            known = {q.get("id") for q in results if isinstance(q, dict)}
+            try:
+                all_ids = {pid for pid, _name in official_providers()}
+            except Exception:
+                all_ids = set()
+            need_full = bool(all_ids - known)
             if worker["thread"] is None and not single_jobs:
-                start_load(initial=False, force=True)
+                if need_full:
+                    start_load(initial=False, force=True)
+                else:
+                    start_load(initial=False, only_ids=[pid_now], silent=True)
             else:
                 active_reload["pending"] = True
+                active_reload["pid"] = None if need_full else pid_now
             return True
 
         def _start_queued_reload():
@@ -16990,9 +17203,12 @@ def run_tui():
             if worker["thread"] is not None or single_jobs:
                 return False
             if active_reload["pending"]:
-                active_reload["pending"] = False
-                _invalidate_quota_snapshot()
-                start_load(initial=False, force=True)
+                _ar_pid = active_reload.get("pid")
+                active_reload.update({"pending": False, "pid": None})
+                if _ar_pid:
+                    start_load(initial=False, only_ids=[_ar_pid], silent=True)
+                else:
+                    start_load(initial=False, force=True)
                 return True
             if reload_queue["pending"]:
                 _rq_force = reload_queue["force"]
@@ -21664,21 +21880,13 @@ def cycle(st, cfg, from_start=False):
         for pane in affected:
             cooldowns[pane] = now
         cur = current_provider_id()
-        q = cc_quota(cur) if cur else None
+        # One fresh live request per trigger cycle: previously cc_quota()
+        # plus an immediate query_one_live() retry doubled network requests
+        # on every failed check during a proxy outage.
+        q = query_one_live(cur) if cur else None
         log(f"trigger affected={affected} current={cur} quota={q}")
         confirmed = bool(q and q.get("ok") and ((q.get("five") or 0) >= 100 or (q.get("seven") or 0) >= 100))
         query_failed = q is None or not q.get("ok")
-        if query_failed and cur:
-            # A failed quota lookup is not a false marker: the rollout/marker
-            # evidence stands. Retry once bypassing the short-lived cache;
-            # if it still fails, alert (throttled) and retry next cycle
-            # instead of consuming the trigger cooldown.
-            q2 = query_one_live(cur)
-            if q2 and q2.get("ok"):
-                q = q2
-                confirmed = (q.get("five") or 0) >= 100 or (q.get("seven") or 0) >= 100
-                query_failed = False
-                log(f"trigger quota retry ok: five={q.get('five')} seven={q.get('seven')}")
         if query_failed:
             err = (q or {}).get("error") or "unknown error"
             log(f"WARN trigger quota query failed ({err}); will retry next cycle")

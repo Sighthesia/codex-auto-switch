@@ -407,6 +407,16 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   `quota-cache.lock` + unique temp files and merge newer on-disk rows so
   TUI/watcher/status triggers cannot roll each other back; quota scan/auth
   locks fail closed on timeout instead of querying/refreshing unlocked.
+  Full quota scans skip archived/shelved/disabled/incomplete accounts (they
+  return `skipped_inactive` placeholder rows with no network call and keep
+  their last known display row; active-only queries remain the same). On a
+  successful switch the cached snapshot's current marker/row is patched
+  (`_patch_quota_snapshot_current`) and config-only changes re-freeze it
+  (`_revalidate_quota_snapshot`) instead of deleting the cache and forcing
+  the next TUI open to re-query every card; an open TUI follows an external
+  switch by live-refreshing only the new active account. Trigger handling
+  issues one fresh live query per cycle instead of a cached query followed
+  by an immediate unlocked retry on failure.
   When every other account's quota query fails (`ok=false`, e.g. transient
   proxy/network error), the watcher must NOT report "所有账号额度已用完":
   it notifies a quota-query failure and retries; scan logs include each
