@@ -445,25 +445,26 @@ def _apply_switch_failure_to_row(results, provider_id, msg):
 def _mark_quota_snapshot_expired(provider_id, msg):
     """Patch one expired-login row in the display snapshot without refreshing it."""
     try:
-        d = json.loads(QUOTA_CACHE_FILE.read_text(encoding="utf-8"))
-        matched = False
-        for q in d.get("results") or []:
-            if isinstance(q, dict) and q.get("id") == provider_id:
-                q.update({"ok": False, "five": None, "seven": None,
-                          "resets5": None, "resets7": None,
-                          "error": msg or "login expired",
-                          "snap_state": "st_unavail_expired"})
-                q.pop("_loading", None)
-                q.pop("resets5_rel_sec", None)
-                q.pop("resets7_rel_sec", None)
-                matched = True
-        if not matched:
-            return False
-        d["candidates"] = [c for c in (d.get("candidates") or []) if c != provider_id]
-        tmp = QUOTA_CACHE_FILE.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, QUOTA_CACHE_FILE)
-        return True
+        with _quota_cache_lock():
+            d = json.loads(QUOTA_CACHE_FILE.read_text(encoding="utf-8"))
+            matched = False
+            expired_at = time.time()
+            for q in d.get("results") or []:
+                if isinstance(q, dict) and q.get("id") == provider_id:
+                    q.update({"ok": False, "five": None, "seven": None,
+                              "resets5": None, "resets7": None,
+                              "error": msg or "login expired",
+                              "snap_state": "st_unavail_expired",
+                              "expired_at": expired_at})
+                    q.pop("_loading", None)
+                    q.pop("resets5_rel_sec", None)
+                    q.pop("resets7_rel_sec", None)
+                    matched = True
+            if not matched:
+                return False
+            d["candidates"] = [c for c in (d.get("candidates") or []) if c != provider_id]
+            _write_quota_snapshot_payload(d)
+            return True
     except Exception:
         return False
 
@@ -3077,7 +3078,7 @@ def _slot_auth_lock(slot_id, timeout=120):
     """Serialize this slot's OAuth refresh-token rotation across processes."""
     _slot_ensure_dir(_slot_dir(slot_id), 0o700)
     lf = open(_slot_dir(slot_id) / "auth.lock", "a+")
-    locked = False
+    locked = fcntl is None
     if fcntl is not None:
         deadline = time.time() + timeout
         while True:
@@ -3242,7 +3243,9 @@ def _slot_quota_cli(slot_id, cfg=None):
     except Exception as e:
         return _fail(e)
     try:
-        with _slot_auth_lock(slot_id, timeout=180):
+        with _slot_auth_lock(slot_id, timeout=180) as _locked:
+            if not _locked:
+                return _fail("slot auth lock busy; another quota check is running")
             doc = _slot_read_auth(slot_id)
             toks = doc.get("tokens") if isinstance(doc.get("tokens"), dict) else {}
             if not toks.get("access_token") or not (toks.get("account_id") or meta.get("account_id")):
@@ -6058,6 +6061,12 @@ QUOTA_LOCK_FILE = STATE_DIR / "quota.lock"
 _QUOTA_RECENT = {}   # provider_id -> (timestamp, quota dict); collapses bursty repeat queries
 _SCAN_CACHE = {"ts": 0.0, "raw": None}
 
+class _QuotaLockTimeout(RuntimeError):
+    """Could not acquire the cross-process quota lock in time."""
+
+class _QuotaLockUnavailable(RuntimeError):
+    """The cross-process quota lock file cannot be opened."""
+
 @contextmanager
 def _quota_scan_lock(timeout=180):
     """Cross-process lock around live CC Switch CLI quota queries.
@@ -6066,7 +6075,8 @@ def _quota_scan_lock(timeout=180):
     account's refresh token. Overlapping live scans (watcher + TUI/status,
     or concurrent trigger handling) would redeem the same generation twice
     and trip OpenAI's refresh-token reuse detection, invalidating the login
-    for every copy. Serialize all live quota queries through one lock.
+    for every copy. Serialize all live quota queries through one lock, and
+    fail closed on timeout instead of querying without the lock.
     """
     if fcntl is None:
         yield
@@ -6074,30 +6084,44 @@ def _quota_scan_lock(timeout=180):
     try:
         STATE_DIR.mkdir(parents=True, exist_ok=True)
         lock_f = open(QUOTA_LOCK_FILE, "w")
-    except OSError:
-        yield
-        return
+    except OSError as e:
+        raise _QuotaLockUnavailable(f"quota lock unavailable: {e}") from e
     deadline = time.time() + timeout
+    acquired = False
     try:
         while True:
             try:
                 fcntl.flock(lock_f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
                 break
             except OSError:
                 if time.time() >= deadline:
-                    log("WARN quota lock timeout; querying without cross-process lock")
-                    break
+                    raise _QuotaLockTimeout("quota lock timeout; another scan is running")
                 time.sleep(0.2)
         yield
     finally:
-        try:
-            fcntl.flock(lock_f, fcntl.LOCK_UN)
-        except OSError:
-            pass
+        if acquired:
+            try:
+                fcntl.flock(lock_f, fcntl.LOCK_UN)
+            except OSError:
+                pass
         try:
             lock_f.close()
         except OSError:
             pass
+
+def _quota_error_row(provider_id, msg, name=None, slot_id=False):
+    row = {"id": provider_id, "name": name or provider_id, "ok": False,
+           "five": None, "seven": None, "resets5": None, "resets7": None,
+           "error": str(msg)[:200]}
+    if slot_id:
+        row["slot_id"] = provider_id
+    return row
+
+def _quota_recent_key(provider_id, slot_mode=None):
+    if slot_mode is None:
+        slot_mode = _is_slot_backend()
+    return f"slot:{provider_id}" if slot_mode else provider_id
 
 def _cc_quota_cli(provider_id):
     """Quota query straight from `cc-switch provider quota --json`.
@@ -6172,19 +6196,28 @@ def cc_quota(provider_id, max_age=10, cfg=None):
         hit = _QUOTA_RECENT.get(provider_id)
         if hit and now - hit[0] < max_age:
             return dict(hit[1])
-    with _quota_scan_lock():
-        q = _cc_quota_cli(provider_id)
+    try:
+        with _quota_scan_lock():
+            q = _cc_quota_cli(provider_id)
+    except (_QuotaLockTimeout, _QuotaLockUnavailable) as e:
+        log(f"WARN quota {provider_id[:8]}…: {e}")
+        return _quota_error_row(provider_id, str(e))
     _QUOTA_RECENT[provider_id] = (time.time(), dict(q))
     return q
 
 def query_one_live(provider_id):
     """One live quota query (serialized by quota.lock in cc-switch mode)."""
-    if _is_slot_backend():
+    slot_mode = _is_slot_backend()
+    if slot_mode:
         q = _slot_quota_cli(provider_id)
-        _QUOTA_RECENT[provider_id] = (time.time(), dict(q))
+        _QUOTA_RECENT[_quota_recent_key(provider_id, True)] = (time.time(), dict(q))
         return q
-    with _quota_scan_lock():
-        q = _cc_quota_cli(provider_id)
+    try:
+        with _quota_scan_lock():
+            q = _cc_quota_cli(provider_id)
+    except (_QuotaLockTimeout, _QuotaLockUnavailable) as e:
+        log(f"WARN quota {provider_id[:8]}…: {e}")
+        return _quota_error_row(provider_id, str(e))
     _QUOTA_RECENT[provider_id] = (time.time(), dict(q))
     return q
 
@@ -6439,12 +6472,23 @@ def _live_quota_raw():
     raw = []
     slot_mode = _is_slot_backend()
     lock_cm = contextlib.nullcontext() if slot_mode else _quota_scan_lock()
-    with lock_cm:
-        for pid, _name in official_providers():
-            q = _slot_quota_cli(pid) if slot_mode else _cc_quota_cli(pid)
-            if q:
-                raw.append(q)
-                _QUOTA_RECENT[pid] = (time.time(), dict(q))
+    try:
+        with lock_cm:
+            for pid, name in official_providers():
+                key = _quota_recent_key(pid, slot_mode)
+                hit = _QUOTA_RECENT.get(key)
+                if (hit and hit[1].get("ok")
+                        and time.time() - hit[0] < 5):
+                    raw.append(dict(hit[1]))
+                    continue
+                q = _slot_quota_cli(pid) if slot_mode else _cc_quota_cli(pid)
+                if q:
+                    raw.append(q)
+                    _QUOTA_RECENT[key] = (time.time(), dict(q))
+    except (_QuotaLockTimeout, _QuotaLockUnavailable) as e:
+        log(f"WARN quota full scan: {e}")
+        return [_quota_error_row(pid, str(e), name, slot_id=slot_mode)
+                for pid, name in official_providers()]
     return raw
 
 def _quota_view(raw, cfg):
@@ -6495,26 +6539,178 @@ def scan_candidates(cfg, fresh=True):
     return _quota_view(raw, cfg)
 
 _SNAP_META = {"saved_at": 0, "valid_until": 0, "from_cache": False}
+QUOTA_CACHE_LOCK_FILE = STATE_DIR / "quota-cache.lock"
 
-def _snapshot_valid_until(results, saved_at, fallback_ttl=120):
-    """Earliest future quota reset across results (epoch). Until then the
-    snapshot's numbers can only drift with usage; at the reset they change
-    wholesale, which is exactly when a re-query is worthwhile. Falls back
-    to saved_at + fallback_ttl when no future reset is known."""
+@contextmanager
+def _quota_cache_lock(timeout=10):
+    """Serialize read-modify-write of the display snapshot across processes."""
+    if fcntl is None:
+        yield True
+        return
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        lock_f = open(QUOTA_CACHE_LOCK_FILE, "w")
+    except OSError:
+        yield False
+        return
+    locked = False
+    deadline = time.time() + timeout
+    try:
+        while True:
+            try:
+                fcntl.flock(lock_f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except OSError:
+                if time.time() >= deadline:
+                    break
+                time.sleep(0.05)
+        yield locked
+    finally:
+        if locked:
+            try:
+                fcntl.flock(lock_f, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        try:
+            lock_f.close()
+        except OSError:
+            pass
+
+def _write_quota_snapshot_payload(payload):
+    """Atomically replace quota-cache.json with a process-unique temp file."""
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = QUOTA_CACHE_FILE.with_name(
+        f"{QUOTA_CACHE_FILE.name}.{os.getpid()}.{threading.get_ident()}.{time.time_ns()}.tmp")
+    try:
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, QUOTA_CACHE_FILE)
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
+def _snapshot_row_retryable(q, cfg=None):
+    """True when a row is a transient/retryable failure for an active account.
+
+    Archived, shelved, disabled, incomplete (no auth) and expired-login rows
+    are terminal display states: caching them until the next reset boundary
+    is fine. An enabled account that merely failed over the network must NOT
+    poison the snapshot's long reset-anchored TTL.
+    """
+    if not isinstance(q, dict):
+        return False
+    if q.get("ok") and not q.get("fetch_error"):
+        return False
+    cfg = cfg if cfg is not None else (CFG or {})
+    try:
+        acfg = account_cfg_for(q, cfg)
+    except Exception:
+        acfg = {}
+    if acfg.get("archived") or acfg.get("shelved"):
+        return False
+    if not acfg.get("enabled", True):
+        return False
+    sid = str(q.get("id") or "")
+    if SLOT_ID_RE.match(sid):
+        try:
+            meta = _load_slot_meta(sid)
+        except Exception:
+            meta = None
+        if isinstance(meta, dict):
+            if meta.get("archived") or meta.get("shelved"):
+                return False
+            if not meta.get("enabled", True):
+                return False
+        try:
+            ap = _slot_auth_path(sid)
+            if not ap.exists():
+                return False
+            doc = json.loads(ap.read_text(encoding="utf-8"))
+            toks = doc.get("tokens") if isinstance(doc, dict) else None
+            if not isinstance(toks, dict) or not toks.get("access_token"):
+                return False
+        except Exception:
+            return False
+    if not q.get("ok") and q.get("snap_state") in (
+            "st_archived", "st_shelved", "st_disabled", "st_disabled_mark",
+            "st_incomplete", "st_unavail_expired"):
+        return False
+    if q.get("snap_state") in ("st_incomplete", "st_unavail_expired"):
+        return False
+    if not q.get("ok") and _unavail_key(q) == "st_unavail_expired":
+        return False
+    return True
+
+def _snapshot_retryable_ids(results, cfg=None):
+    out = []
+    for q in results or []:
+        if _snapshot_row_retryable(q, cfg) and q.get("id") and q.get("id") not in out:
+            out.append(q.get("id"))
+    return out
+
+def _snapshot_old_row_usable(old, now):
+    if not isinstance(old, dict) or not old.get("ok") or old.get("five") is None:
+        return False
+    resets = []
+    for key in ("resets5", "resets7"):
+        dt = parse_iso(old.get(key) or "")
+        if dt is not None:
+            resets.append(dt.timestamp())
+    return (not resets) or any(ts > now for ts in resets)
+
+def _snapshot_preserve_row(old, fail_row, now):
+    """Carry the last good row forward after a transient fetch failure.
+
+    Rolled-over windows are zeroed (their usage is void at the reset) and
+    the failure is recorded so the snapshot TTL stays short and the next
+    open retries instead of trusting stale numbers for hours.
+    """
+    row = dict(old)
+    for key_us, key_rs, rel in (("five", "resets5", "resets5_rel_sec"),
+                                ("seven", "resets7", "resets7_rel_sec")):
+        dt = parse_iso(row.get(key_rs) or "")
+        if dt is not None and dt.timestamp() <= now:
+            row[key_us] = 0.0
+            row[key_rs] = None
+            row.pop(rel, None)
+    row["fetch_error"] = str(fail_row.get("error") or "quota query failed")[:200]
+    row["fetch_error_at"] = now
+    return row
+
+def _snapshot_valid_until(results, saved_at, fallback_ttl=120, cfg=None):
+    """Earliest future quota reset across results (epoch), capped by the
+    short fallback TTL whenever any active row failed transiently or a
+    cached window has already rolled over. A failed refresh must never
+    inherit another row's hours-away reset and freeze the snapshot."""
     best = None
+    retry = False
     for q in results:
         if not isinstance(q, dict):
             continue
+        if _snapshot_row_retryable(q, cfg):
+            retry = True
+        if not q.get("ok") or q.get("fetch_error"):
+            continue
+        stale_window = False
         for key in ("resets5", "resets7"):
             dt = parse_iso(q.get(key) or "")
             if dt is None:
                 continue
             ts = dt.timestamp()
-            if ts > saved_at and (best is None or ts < best):
+            if ts <= saved_at:
+                stale_window = True
+            elif best is None or ts < best:
                 best = ts
+        if stale_window:
+            retry = True
+    cap = saved_at + max(0, fallback_ttl or 0)
+    if retry:
+        return min(best, cap) if best is not None else cap
     if best is not None:
         return best
-    return saved_at + max(0, fallback_ttl or 0)
+    return cap
 
 def _load_quota_snapshot(fallback_ttl=120, cfg=None):
     """(saved_at, results, cands, valid_until, meta) from disk, or None.
@@ -6534,8 +6730,8 @@ def _load_quota_snapshot(fallback_ttl=120, cfg=None):
         # against the CURRENT backend's ids: slot rows use slot-NN ids,
         # which never match the CC Switch provider table (comparing those
         # rejected every snapshot in slot mode, so each TUI open re-queried).
+        cfg_e = cfg if cfg is not None else CFG
         try:
-            cfg_e = cfg if cfg is not None else CFG
             if _is_slot_backend(cfg_e):
                 cur_ids = {pid for pid, _ in _slot_providers(cfg_e)}
             else:
@@ -6550,9 +6746,12 @@ def _load_quota_snapshot(fallback_ttl=120, cfg=None):
         if cur_ids and set(by_id) != cur_ids:
             return None
         cands = [by_id[cid] for cid in cand_ids if cid in by_id]
-        valid_until = d.get("valid_until")
-        if not isinstance(valid_until, (int, float)):
-            valid_until = _snapshot_valid_until(results, saved_at, fallback_ttl)
+        stored_until = d.get("valid_until")
+        derived_until = _snapshot_valid_until(results, saved_at, fallback_ttl, cfg=cfg_e)
+        if isinstance(stored_until, (int, float)):
+            valid_until = min(float(stored_until), derived_until)
+        else:
+            valid_until = derived_until
         meta = {"queried_at_max": d.get("queried_at_max"),
                 "cfg_snapshot": d.get("cfg_snapshot")}
         if not isinstance(meta["queried_at_max"], (int, float)):
@@ -6565,38 +6764,83 @@ def _load_quota_snapshot(fallback_ttl=120, cfg=None):
 def _save_quota_snapshot(results, cands, fallback_ttl=120, cfg=None):
     try:
         STATE_DIR.mkdir(parents=True, exist_ok=True)
-        saved_at = time.time()
         cfg = cfg or {}
-        # Re-freeze snap_state against the accounts config currently on
-        # disk: the caller's cfg may predate an auto-disable that landed
-        # while the scan was running, and the frozen row would otherwise
-        # keep claiming e.g. st_current for a just-flagged account.
-        try:
-            _raw_accts = load_raw_config().get("accounts")
-            if isinstance(_raw_accts, dict) and _raw_accts:
-                cfg = {**cfg, "accounts": _raw_accts}
-            _cand_ids = {c.get("id") for c in (cands or [])}
+        with _quota_cache_lock() as locked:
+            saved_at = time.time()
+            old_by = {}
+            if locked:
+                try:
+                    old_d = json.loads(QUOTA_CACHE_FILE.read_text(encoding="utf-8"))
+                    old_by = {q.get("id"): q for q in (old_d.get("results") or [])
+                              if isinstance(q, dict) and q.get("id")}
+                except Exception:
+                    old_by = {}
+            merged_results = []
             for q in results:
-                q["snap_state"] = _snap_state_key(q, cfg, _cand_ids)
-        except Exception:
-            pass
-        payload = {"saved_at": saved_at,
-                   "valid_until": _snapshot_valid_until(results, saved_at, fallback_ttl),
-                   "queried_at_max": max([q.get("queried_at") or 0 for q in results] or [0]),
-                   "cfg_snapshot": {
-                       "selection": cfg.get("selection"),
-                       "min_five_hour_remaining": cfg.get("min_five_hour_remaining"),
-                       "min_weekly_remaining": cfg.get("min_weekly_remaining"),
-                       "pinned_account": cfg.get("pinned_account"),
-                       "continue_prompt": cfg.get("continue_prompt"),
-                   },
-                   "results": results,
-                   "candidates": [c.get("id") for c in cands]}
-        tmp = QUOTA_CACHE_FILE.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, QUOTA_CACHE_FILE)
+                if not isinstance(q, dict):
+                    continue
+                old = old_by.get(q.get("id"))
+                if (old is not None and _snapshot_row_retryable(q, cfg)
+                        and _snapshot_old_row_usable(old, saved_at)):
+                    merged_results.append(_snapshot_preserve_row(old, q, saved_at))
+                    continue
+                if old is not None:
+                    try:
+                        _old_eff = float(old.get("queried_at") or 0)
+                        if old.get("fetch_error"):
+                            _old_eff = max(_old_eff, float(old.get("fetch_error_at") or 0))
+                        if old.get("snap_state") == "st_unavail_expired":
+                            _old_eff = max(_old_eff, float(old.get("expired_at") or 0))
+                        _new_eff = float(q.get("queried_at") or 0)
+                        if (old.get("ok") or old.get("snap_state") == "st_unavail_expired") \
+                                and _old_eff > _new_eff:
+                            # Another process refreshed this row more recently
+                            # than the caller's in-memory list: do not roll
+                            # back newer on-disk data (or an expired mark).
+                            merged_results.append(dict(old))
+                            continue
+                    except (TypeError, ValueError):
+                        pass
+                merged_results.append(q)
+            try:
+                _raw_accts = load_raw_config().get("accounts")
+                if isinstance(_raw_accts, dict) and _raw_accts:
+                    cfg = {**cfg, "accounts": _raw_accts}
+            except Exception:
+                pass
+            try:
+                cands_out = [q for q in merged_results
+                             if usable(q, cfg) and not q.get("current")]
+                sort_candidates(cands_out, cfg)
+            except Exception:
+                cands_out = list(cands or [])
+            # Re-freeze snap_state against the accounts config currently on
+            # disk: the caller's cfg may predate an auto-disable that landed
+            # while the scan was running, and the frozen row would otherwise
+            # keep claiming e.g. st_current for a just-flagged account.
+            try:
+                _cand_ids = {c.get("id") for c in cands_out}
+                for q in merged_results:
+                    q["snap_state"] = _snap_state_key(q, cfg, _cand_ids)
+            except Exception:
+                pass
+            payload = {"saved_at": saved_at,
+                       "valid_until": _snapshot_valid_until(
+                           merged_results, saved_at, fallback_ttl, cfg=cfg),
+                       "queried_at_max": max([q.get("queried_at") or 0 for q in merged_results] or [0]),
+                       "cfg_snapshot": {
+                           "selection": cfg.get("selection"),
+                           "min_five_hour_remaining": cfg.get("min_five_hour_remaining"),
+                           "min_weekly_remaining": cfg.get("min_weekly_remaining"),
+                           "pinned_account": cfg.get("pinned_account"),
+                           "continue_prompt": cfg.get("continue_prompt"),
+                       },
+                       "results": merged_results,
+                       "candidates": [c.get("id") for c in cands_out]}
+            _write_quota_snapshot_payload(payload)
     except Exception:
         pass
+
 
 def _invalidate_quota_snapshot():
     """Drop the display snapshot after an account switch.
@@ -6606,8 +6850,12 @@ def _invalidate_quota_snapshot():
     keeps showing the previous account until the reset-anchored TTL expires.
     """
     try:
-        QUOTA_CACHE_FILE.unlink()
-    except OSError:
+        with _quota_cache_lock():
+            try:
+                QUOTA_CACHE_FILE.unlink()
+            except OSError:
+                pass
+    except Exception:
         pass
     _SNAP_META.update({"saved_at": 0, "valid_until": 0, "from_cache": False,
                        "queried_at_max": 0, "cfg_snapshot": None})
@@ -6712,7 +6960,16 @@ def _ledger_upsert_rows(st, updates):
 def _full_live_scan_for_decision(st, cfg, reason):
     log(f"ACTION quota full scan ({reason})")
     raw = _live_quota_raw()
+    _SCAN_CACHE["ts"] = time.time()
+    _SCAN_CACHE["raw"] = raw
     _ledger_store_full(st, raw, cfg)
+    try:
+        ttl = cfg.get("quota_cache_ttl_sec", 120) or 0
+        if ttl > 0:
+            results, cands = _quota_view(raw, cfg)
+            _save_quota_snapshot(results, cands, fallback_ttl=ttl, cfg=cfg)
+    except Exception:
+        pass
     return raw
 
 def _flagged_active(st, now=None):
@@ -16520,6 +16777,13 @@ def run_tui():
             _SNAP_META.update({"saved_at": _snap[0], "valid_until": _snap[3], "from_cache": True,
                                "queried_at_max": _snap[4].get("queried_at_max", 0),
                                "cfg_snapshot": _snap[4].get("cfg_snapshot")})
+        elif _snap:
+            # Expired snapshot: keep its rows visible while the background
+            # scan refreshes them instead of blanking every card first.
+            results, cands = _snap[1], _snap[2]
+            _SNAP_META.update({"saved_at": _snap[0], "valid_until": 0, "from_cache": False,
+                               "queried_at_max": _snap[4].get("queried_at_max", 0),
+                               "cfg_snapshot": _snap[4].get("cfg_snapshot")})
         else:
             results = [{"id": pid, "name": name, "ok": False, "five": None, "seven": None,
                         "resets5": None, "resets7": None, "current": pid == cur0, "_loading": True}
@@ -16534,11 +16798,16 @@ def run_tui():
                 q.setdefault("login_at", prof["login_at"])
                 q.setdefault("providers", prof["providers"])
         worker = {"thread": None, "results": None, "cands": None, "error": None,
-                  "initial": True, "full": False, "partial": [], "partial_seen": 0}
+                  "initial": True, "full": False, "only_ids": None,
+                  "partial_only": False, "silent": False,
+                  "partial": [], "partial_seen": 0}
         loading_ids = set()
         single_jobs = {}
+        pending_single_ids = set()
+        reload_queue = {"pending": False, "initial": False, "force": False,
+                        "only_ids": set(), "silent": False}
 
-        def _load_worker(force=False):
+        def _load_worker(force=False, only_ids=None):
             # Progressive load: query accounts one by one and publish each
             # row into worker["partial"] as soon as it lands, so the main
             # loop can merge+show it immediately instead of waiting for the
@@ -16546,7 +16815,7 @@ def run_tui():
             try:
                 cfg = load_config()
                 ttl = cfg.get("quota_cache_ttl_sec", 120) or 0
-                if not force and ttl > 0:
+                if only_ids is None and not force and ttl > 0:
                     snap = _load_quota_snapshot(fallback_ttl=ttl, cfg=cfg)
                     if snap and time.time() < snap[3]:
                         _SNAP_META.update({"saved_at": snap[0], "valid_until": snap[3],
@@ -16555,8 +16824,11 @@ def run_tui():
                                            "cfg_snapshot": snap[4].get("cfg_snapshot")})
                         worker["results"], worker["cands"] = snap[1], snap[2]
                         return
+                want = set(only_ids) if only_ids is not None else None
                 raw = []
                 for pid, name in official_providers():
+                    if want is not None and pid not in want:
+                        continue
                     try:
                         q = query_one_live(pid)
                     except Exception as e:  # noqa: BLE001 - one bad account must not stall the rest
@@ -16566,6 +16838,8 @@ def run_tui():
                     if q:
                         raw.append(q)
                         worker["partial"].append(q)
+                if want is not None:
+                    return
                 _SCAN_CACHE["ts"] = time.time()
                 _SCAN_CACHE["raw"] = raw
                 r, c = _quota_view(raw, cfg)
@@ -16575,6 +16849,7 @@ def run_tui():
                     _save_quota_snapshot(r, c, fallback_ttl=ttl, cfg=cfg)
                     snap = _load_quota_snapshot(fallback_ttl=ttl, cfg=cfg)
                     if snap:
+                        r, c = snap[1], snap[2]
                         _SNAP_META.update({"saved_at": snap[0], "valid_until": snap[3],
                                            "from_cache": False,
                                            "queried_at_max": snap[4].get("queried_at_max", 0),
@@ -16583,21 +16858,48 @@ def run_tui():
             except Exception as e:  # noqa: BLE001 - surfaced in UI message
                 worker["error"] = str(e)
 
-        def start_load(initial=False, force=False):
+        def start_load(initial=False, force=False, only_ids=None, silent=False):
+            if worker["thread"] is not None and worker["thread"].is_alive():
+                reload_queue["pending"] = True
+                if initial:
+                    reload_queue["initial"] = True
+                if force:
+                    reload_queue["force"] = True
+                    reload_queue["only_ids"].clear()
+                elif only_ids is not None and not reload_queue["force"]:
+                    reload_queue["only_ids"].update(only_ids)
+                reload_queue["silent"] = bool(reload_queue["silent"] or silent)
+                return
             worker["initial"] = initial
-            worker["full"] = bool(force)
+            worker["full"] = bool(force and only_ids is None)
+            worker["only_ids"] = list(only_ids) if only_ids is not None else None
+            worker["partial_only"] = only_ids is not None
+            worker["silent"] = bool(silent)
             worker["error"] = None
             worker["partial"] = []
             worker["partial_seen"] = 0
-            loading_ids.update(q["id"] for q in results)
-            for pid, _name in official_providers():
-                loading_ids.add(pid)
-            t = threading.Thread(target=_load_worker, args=(force,), daemon=True)
+            if only_ids is not None:
+                loading_ids.update(only_ids)
+            else:
+                loading_ids.update(q["id"] for q in results)
+                for pid, _name in official_providers():
+                    loading_ids.add(pid)
+            t = threading.Thread(
+                target=_load_worker,
+                args=(force, worker["only_ids"]), daemon=True)
             worker["thread"] = t
             t.start()
 
+        snap_retry_started = False
         if _snap_fresh:
             last_load_at = _snap[0]
+            _rids0 = _snapshot_retryable_ids(results, cfg)
+            if _rids0:
+                # Snapshot is fresh enough for the good rows, but some active
+                # accounts failed transiently: retry only those in the
+                # background instead of trusting the failure for hours.
+                start_load(initial=False, only_ids=_rids0, silent=True)
+                snap_retry_started = True
         else:
             start_load(initial=True)
             last_load_at = time.time()
@@ -16677,13 +16979,39 @@ def run_tui():
             cur_seen["pid"] = pid_now
             _sync_local_view()
             _invalidate_quota_snapshot()
-            if worker["thread"] is None:
+            if worker["thread"] is None and not single_jobs:
                 start_load(initial=False, force=True)
             else:
                 active_reload["pending"] = True
             return True
 
-        message = s("loaded" if _snap_fresh else "loading_hint", cfg)
+        def _start_queued_reload():
+            """Start queued/forced loads only once no quota worker is active."""
+            if worker["thread"] is not None or single_jobs:
+                return False
+            if active_reload["pending"]:
+                active_reload["pending"] = False
+                _invalidate_quota_snapshot()
+                start_load(initial=False, force=True)
+                return True
+            if reload_queue["pending"]:
+                _rq_force = reload_queue["force"]
+                _rq_initial = reload_queue["initial"]
+                _rq_silent = reload_queue["silent"]
+                _rq_ids = None if _rq_force else (sorted(reload_queue["only_ids"]) or None)
+                reload_queue.update({"pending": False, "initial": False, "force": False,
+                                     "only_ids": set(), "silent": False})
+                start_load(initial=_rq_initial, force=_rq_force,
+                           only_ids=_rq_ids, silent=_rq_silent)
+                return True
+            if pending_single_ids:
+                _ids = sorted(pending_single_ids)
+                pending_single_ids.clear()
+                start_load(initial=False, force=False, only_ids=_ids)
+                return True
+            return False
+
+        message = s("loaded" if (_snap_fresh and not snap_retry_started) else "loading_hint", cfg)
         pending = None  # account dict awaiting switch confirmation
         pending_del = None  # account dict awaiting delete confirmation
         pending_check = None  # (pid, email) awaiting switch+check confirmation
@@ -19763,6 +20091,16 @@ def run_tui():
             if _sync_active_from_backend():
                 last_auto_quota_at = time.time()
                 dirty = True
+            _start_queued_reload()
+            # Retry transiently failed rows once the short snapshot TTL has
+            # elapsed, so an open TUI heals after a network outage without
+            # re-querying the accounts that already have good data.
+            if (not _live_refresh_busy()
+                    and _SNAP_META.get("saved_at")
+                    and time.time() >= float(_SNAP_META.get("valid_until") or 0)):
+                _rids_retry = _snapshot_retryable_ids(results, _cfg_now())
+                if _rids_retry:
+                    start_load(initial=False, only_ids=_rids_retry, silent=True)
             # Refresh the locally active account's quota in the background
             # (no spinner/message; keep last good values on a failed probe).
             # Default source = local: read the rate_limits Codex wrote into
@@ -19838,7 +20176,7 @@ def run_tui():
                         _enable_account(_rl_row["id"])
                         message += " · " + s("unshelved_note", cfg_now)
                         _sync_local_view()
-                    if _rl_row and _rl_row["id"] not in single_jobs:
+                    if _rl_row and worker["thread"] is None and _rl_row["id"] not in single_jobs:
                         _rl_qpid = _rl_row["id"]
                         loading_ids.add(_rl_qpid)
                         _rl_holder = {"result": None, "error": None}
@@ -19847,6 +20185,8 @@ def run_tui():
                         _rl_holder["thread"] = _rl_t
                         single_jobs[_rl_qpid] = _rl_holder
                         _rl_t.start()
+                    elif _rl_row:
+                        pending_single_ids.add(_rl_row["id"])
                 elif status == "none":
                     message = s("relogin_none", cfg_now)
                 else:
@@ -19891,7 +20231,7 @@ def run_tui():
                     message = s("shelve_done", cfg_now).format(summary=detail)
                     _sh_row = next((qq for qq in results
                                     if _sh_pid and qq.get("id") == _sh_pid), None)
-                    if _sh_row and _sh_pid not in single_jobs:
+                    if _sh_row and worker["thread"] is None and _sh_pid not in single_jobs:
                         loading_ids.add(_sh_pid)
                         _sh_holder = {"result": None, "error": None}
                         _sh_t = threading.Thread(target=_single_quota_worker,
@@ -19899,6 +20239,8 @@ def run_tui():
                         _sh_holder["thread"] = _sh_t
                         single_jobs[_sh_pid] = _sh_holder
                         _sh_t.start()
+                    elif _sh_row:
+                        pending_single_ids.add(_sh_pid)
                     _sync_local_view()
                 else:
                     if _sh_pid:
@@ -19992,7 +20334,7 @@ def run_tui():
                 if _new_rows:
                     worker["partial_seen"] = len(worker["partial"])
                     for _raw in _new_rows:
-                        _row, _changed = merge_live_quota_row(results, _raw)
+                        _row, _changed = merge_live_quota_row(results, _raw, auto=True)
                         if _row is not None:
                             _row.pop("_loading", None)
                         loading_ids.discard(_raw.get("id"))
@@ -20006,6 +20348,27 @@ def run_tui():
                     message = s("load_failed", load_config()).format(err=worker['error'])
                     for q in results:
                         q.pop("_loading", None)
+                elif worker.get("partial_only"):
+                    _rem_rows = worker["partial"][worker["partial_seen"]:]
+                    worker["partial_seen"] = len(worker["partial"])
+                    for _raw in _rem_rows:
+                        _row, _changed = merge_live_quota_row(results, _raw, auto=True)
+                        if _row is not None:
+                            _row.pop("_loading", None)
+                    cfg_now = load_config()
+                    cands = rebuild_quota_view(results, cfg_now)
+                    _ttl_po = cfg_now.get("quota_cache_ttl_sec", 120) or 0
+                    if _ttl_po > 0:
+                        _save_quota_snapshot(results, cands, fallback_ttl=_ttl_po, cfg=cfg_now)
+                        _snap_po = _load_quota_snapshot(fallback_ttl=_ttl_po, cfg=cfg_now)
+                        if _snap_po:
+                            results, cands = _snap_po[1], _snap_po[2]
+                            _SNAP_META.update({"saved_at": _snap_po[0], "valid_until": _snap_po[3],
+                                               "from_cache": False,
+                                               "queried_at_max": _snap_po[4].get("queried_at_max", 0),
+                                               "cfg_snapshot": _snap_po[4].get("cfg_snapshot")})
+                    if not worker.get("silent"):
+                        message = s("refreshed", load_config())
                 elif worker["results"] is not None:
                     results, cands = worker["results"], worker["cands"]
                     if after_load_msg:
@@ -20015,14 +20378,11 @@ def run_tui():
                         message = s("loaded", load_config())
                     elif worker["full"]:
                         message = s("refreshed_all", load_config())
-                    else:
+                    elif not worker.get("silent"):
                         message = s("refreshed", load_config())
                 worker["results"] = worker["cands"] = None
                 last_load_at = time.time()
-                if active_reload["pending"]:
-                    active_reload["pending"] = False
-                    _invalidate_quota_snapshot()
-                    start_load(initial=False, force=True)
+                _start_queued_reload()
             if inactive_overlay:
                 try:
                     stdscr.timeout(-1)

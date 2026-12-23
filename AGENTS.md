@@ -396,7 +396,17 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   (slot ids via `_slot_providers`, cc-switch provider table otherwise;
   `cfg` passed through from every caller): comparing slot ids to the CC
   Switch provider table rejected every snapshot in slot mode, so reopening
-  the TUI re-queried live every time.
+  the TUI re-queried live every time. Snapshot validity is capped by the
+  short `quota_cache_ttl_sec` fallback whenever any enabled non-archived/
+  non-shelved row failed transiently or a cached window rolled over
+  (terminal archived/shelved/disabled/incomplete/expired rows do not); a
+  failed refresh preserves the last-good row with `fetch_error` until a
+  newer success arrives, and the TUI retries only failed rows in the
+  background after the short TTL instead of freezing a partially failed
+  snapshot until the next quota reset. Snapshot writes/invalidation use
+  `quota-cache.lock` + unique temp files and merge newer on-disk rows so
+  TUI/watcher/status triggers cannot roll each other back; quota scan/auth
+  locks fail closed on timeout instead of querying/refreshing unlocked.
   When every other account's quota query fails (`ok=false`, e.g. transient
   proxy/network error), the watcher must NOT report "所有账号额度已用完":
   it notifies a quota-query failure and retries; scan logs include each
