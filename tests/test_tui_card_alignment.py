@@ -225,10 +225,10 @@ for y in range(H):
 assert len(card_y) == 3, card_y
 ys = [card_y[em] for em in ("one@example.com", "two@example.com", "three@example.com")]
 y1 = ys[0]
-assert ys[1] == y1 + 3 and ys[2] == y1 + 6, ys
+assert ys[1] == y1 + 2 and ys[2] == y1 + 4, ys
 
 # ---- 1. selected first account: all three lines are reverse-highlighted ----
-for yy in (y1, y1 + 1, y1 + 2):
+for yy in (y1, y1 + 1):
     for x, (ch, attr) in enumerate(frame[yy]):
         if ch.strip():
             assert attr & fake.A_REVERSE, (yy, x, ch, attr)
@@ -236,19 +236,20 @@ for yy in (y1, y1 + 1, y1 + 2):
             # full-width highlight also covers blank cells (spaces are written reversed)
             assert attr & fake.A_REVERSE, (yy, x, attr)
 # non-selected account cards are not reverse-highlighted
-for yy in (y1 + 3, y1 + 4, y1 + 5):
+for yy in (y1 + 2, y1 + 3):
     for ch, attr in frame[yy]:
         assert not (attr & fake.A_REVERSE), (yy, ch, attr)
 
 # ---- 2. line-3 columns align across all three account cards ---------------
 # states: 当前·可用 / 已停用·降智 / 可用 (depending on candidate rebuild)
-line3 = [y + 2 for y in ys]
-state_word = {y1 + 2: "当前·可用", y1 + 5: "已停用·降智", y1 + 8: "可用"}
+line3 = [y + 1 for y in ys]
+state_word = {y1 + 1: "当前·可用", y1 + 3: "已停用·降智", y1 + 5: "可用"}
 state_x = [col_of(y, w) for y, w in state_word.items()]
 assert len(set(state_x)) == 1, (state_word, state_x)
-# priority p0 aligned
-p_x = [col_of(y, "p0") for y in line3]
-assert len(set(p_x)) == 1, p_x
+# default priority (p0) is hidden; no isolation/provider noise on cards
+for y in line3:
+    assert "p0" not in row_text(y) and "bwrap" not in row_text(y), row_text(y)
+p_x = [state_x[0] + 1]
 # check mark columns align (正常 on card 1, 降智 on card 3)
 m1 = col_of(line3[0], "正常")
 m3 = col_of(line3[2], "降智")

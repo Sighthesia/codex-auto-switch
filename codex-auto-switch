@@ -17726,7 +17726,7 @@ def run_tui():
                     _dv = _deps.get(_dk)
                     _required = _dk in ("cc-switch", "codex", "bwrap")
                     if _dv and _dv != "missing":
-                        _env_cells.append((f"{_nm} {_dv}", theme.ok))
+                        _env_cells.append((f"{_nm} {_dv}", theme.muted))
                     elif _required:
                         _env_cells.append((s("dash_dep_missing", cfg_l).format(
                             name=_nm), theme.warn))
@@ -18733,7 +18733,7 @@ def run_tui():
                     _dv = _deps.get(_dk)
                     _required = _dk in ("cc-switch", "codex", "bwrap")
                     if _dv:
-                        env_cells.append((f"{_nm} {_dv}", theme.ok))
+                        env_cells.append((f"{_nm} {_dv}", theme.muted))
                     elif _required:
                         env_cells.append((s("dash_dep_missing", cfg_now).format(name=_nm), theme.warn))
                 _ms_inst = bool(_deps.get("moltskin")) or (isinstance(_ms, dict) and _ms.get("ok"))
@@ -18830,7 +18830,7 @@ def run_tui():
                     ly += 1
                     continue
                 if r["kind"] == "account":
-                    hgt = 3
+                    hgt = 2
                 elif r["kind"] in ("addslot", "archiveslot"):
                     hgt = 2
                 else:
@@ -18858,6 +18858,23 @@ def run_tui():
             _acct_cols = None
             if t_key == "accounts":
                 _cw = {"m": 0, "s": 0, "p": 0, "k": 0, "c": 0}
+                _right_w0 = 50 if wide else 37
+                _right_start0 = max(28, w - rpad - _right_w0)
+                # Isolation is shown per card only when it deviates from the
+                # pool's majority (the overview carries the common value).
+                _iso_tags = {}
+                for _r in rows_list:
+                    if _r.get("kind") != "account" or _r["q"].get("_pending"):
+                        continue
+                    _ii = _account_isolation(_r["q"], cfg)
+                    _iso_tags[id(_r)] = (str(_ii.get("method_short") or ""),
+                                         bool(_ii.get("exists")))
+                _iso_major = ""
+                if _iso_tags:
+                    _cnt = {}
+                    for _m, _e in _iso_tags.values():
+                        _cnt[_m] = _cnt.get(_m, 0) + 1
+                    _iso_major = max(_cnt, key=_cnt.get)
                 for _r in rows_list:
                     if _r.get("kind") != "account":
                         continue
@@ -18866,10 +18883,16 @@ def run_tui():
                     _pr = _acfg.get("priority", 0)
                     _sk, _st, _sa = account_state(_q, cfg, cand_ids, cur)
                     _np = _q.get("providers")
-                    _p3 = _providers_text(_np, cfg) if _np is not None else ""
+                    _p3 = (_providers_text(_np, cfg)
+                           if (_np is not None and int(_np or 0) != 1) else "")
+                    _im, _iex = _iso_tags.get(id(_r), ("", True))
+                    _p4 = ""
+                    if _im and (_im != _iso_major or not _iex):
+                        _p4 = "⚠ " + _im + ("" if _iex else
+                                             ("（缺失）" if ui_lang(cfg) != "en" else " (missing)"))
                     _sub2 = " · ".join(x for x in (
                         (_q.get("plan") or ""), _fmt_login_date(_q.get("login_at"), cfg),
-                        _p3) if x)
+                        _p3, _p4) if x)
                     _cmx = _latest_check_mark_for(_q, _chk_marks) if _chk_marks else None
                     _cb, _cattr = "", theme.muted
                     if _cmx:
@@ -18895,29 +18918,39 @@ def run_tui():
                     if not _q.get("_pending"):
                         _cw["m"] = max(_cw["m"], _disp_width(_sub2))
                         _cw["s"] = max(_cw["s"], _disp_width(_st))
-                        _cw["p"] = max(_cw["p"], _disp_width(f"p{_pr}"))
+                        _cw["p"] = max(_cw["p"], _disp_width(f"p{_pr}") if _pr else 0)
                         _cw["k"] = max(_cw["k"], _disp_width(_cb))
                         _cw["c"] = max(_cw["c"], _disp_width(_chk_lbl))
-                _avail = max(20, w - rpad)
+                _avail = max(20, _right_start0 - 2)
                 _x0, _gap = 4, 2
-                _need = (_cw["m"] + _cw["s"] + _cw["p"] + 2 * _gap
-                         + (_gap + _cw["k"] if _cw["k"] else 0)
-                         + (_gap + _cw["c"] if _cw["c"] else 0))
-                _cut = max(0, _need - (_avail - _x0))
+
+                def _need_w():
+                    return (_cw["m"] + _cw["s"]
+                            + (_gap + _cw["p"] if _cw["p"] else 0)
+                            + (_gap + _cw["k"] if _cw["k"] else 0)
+                            + (_gap + _cw["c"] if _cw["c"] else 0) + _gap)
+
+                _cut = max(0, _need_w() - (_avail - _x0))
                 for _key, _floor in (("m", 8), ("s", 6), ("k", 8), ("c", 6)):
                     if _cut <= 0:
                         break
                     _d = min(_cut, max(0, _cw[_key] - _floor))
                     _cw[_key] -= _d
                     _cut -= _d
+                # Still too wide: drop optional columns (check, mark, prio).
+                for _key in ("c", "k", "p"):
+                    if _need_w() <= _avail - _x0:
+                        break
+                    _cw[_key] = 0
                 _x_meta = _x0
                 _x_state = _x_meta + _cw["m"] + _gap
                 _x_prio = _x_state + _cw["s"] + _gap
-                _x_mark = (_x_prio + _cw["p"] + _gap) if _cw["k"] else 0
+                _pw = (_cw["p"] + _gap) if _cw["p"] else 0
+                _x_mark = (_x_prio + _pw) if _cw["k"] else 0
                 _x_chk = 0
                 if _cw["c"]:
                     _x_chk = ((_x_mark + _cw["k"] + _gap) if _cw["k"]
-                              else (_x_prio + _cw["p"] + _gap))
+                              else (_x_prio + _pw))
                 _acct_cols = {
                     "meta": _cw["m"], "state": _cw["s"], "prio": _cw["p"],
                     "mark": _cw["k"], "chk": _cw["c"],
@@ -18950,7 +18983,7 @@ def run_tui():
                 rail = ("▌ ", theme.sel_rail) if is_sel else ("  ", theme.text)
                 if row["kind"] == "account":
                     if y + 2 >= list_top and y < body_limit:
-                        row_hitboxes.append((max(list_top, y), min(body_limit - 1, y + 2), si))
+                        row_hitboxes.append((max(list_top, y), min(body_limit - 1, y + 1), si))
                     q = row["q"]
                     acfg = account_cfg_for(q, cfg)
                     prio = acfg.get("priority", 0)
@@ -18963,9 +18996,9 @@ def run_tui():
                         "prio": prio, "state": state, "sattr": sattr,
                         "sub2": "", "mark": "", "mark_attr": theme.muted,
                         "check": ""}
-                    iso_line = ("" if q.get("_pending")
-                                else _isolation_card_line(_account_isolation(q, cfg), cfg))
-                    age = _fmt_rel_age(q.get("queried_at"), cfg)
+                    _qa = q.get("queried_at") or 0
+                    age = (_fmt_rel_age(_qa, cfg)
+                           if _qa and time.time() - _qa >= 900 else "")
                     five_min, seven_min = effective_thresholds(q, cfg)
 
                     right_w = 50 if wide else 37
@@ -18976,7 +19009,7 @@ def run_tui():
                                   else (theme.primary if state_key == "st_current"
                                         else (theme.muted if state_key in ("st_disabled", "st_disabled_mark") else theme.text)))
                     left1 = [rail, (glyph, gattr), (" ", theme.text), (email_disp, email_attr)]
-                    left2 = [rail, ("  " + trunc_disp(iso_line, max(10, left_w - 4)), theme.muted)]
+                    left2 = [rail]
 
                     if q.get("_pending"):
                         if q.get("_running"):
@@ -19013,8 +19046,7 @@ def run_tui():
                         right1 = [(lbl5 + " ", theme.muted)] + _bar_pair(rem5, bar5_attr) + [
                             ("  " + pct5_txt, pct5_attr),
                             ("  " + pad_disp(rst5, 6), theme.muted),
-                            (("  " if wide else " ") + age, theme.muted),
-                        ]
+                        ] + ([(("  " if wide else " ") + age, theme.warn)] if age else [])
                         if q.get("seven") is not None:
                             rem7 = max(0, 100 - q["seven"])
                             bar7_attr = theme.quota_attr(rem7, floor=seven_min, window="7d")
@@ -19039,37 +19071,36 @@ def run_tui():
 
                     if is_sel:
                         _fill = " " * max(0, w - rpad)
-                        for _ry in (y, y + 1, y + 2):
+                        for _ry in (y, y + 1):
                             cv.safe(_ry, 0, _fill, theme.sel_row)
                     cv.segs(y, 0, _sx(left1), right_pad=max(rpad, w - right_start + 1))
                     cv.segs(y, right_start, _sx(right1), right_pad=rpad)
                     cv.segs(y + 1, 0, _sx(left2), right_pad=max(rpad, w - right_start + 1))
                     cv.segs(y + 1, right_start, _sx(right2), right_pad=rpad)
-                    cv.segs(y + 2, 0, _sx([rail]), right_pad=rpad)
                     if _acct_cols and not q.get("_pending"):
                         _c = _acct_cols
                         if _pre["sub2"] and _c["meta"] > 0:
-                            cv.segs(y + 2, _c["x_meta"],
+                            cv.segs(y + 1, _c["x_meta"],
                                     _sx([(trunc_disp(_pre["sub2"], _c["meta"]),
                                           theme.muted)]), right_pad=rpad)
                         if _pre["state"] and _c["state"] > 0:
-                            cv.segs(y + 2, _c["x_state"],
+                            cv.segs(y + 1, _c["x_state"],
                                     _sx([(trunc_disp(_pre["state"], _c["state"]),
                                           _pre["sattr"])]), right_pad=rpad)
-                        if _c["prio"] > 0:
+                        if _c["prio"] > 0 and _pre["prio"]:
                             _ptxt = trunc_disp(f"p{_pre['prio']}", _c["prio"])
-                            cv.segs(y + 2, _c["x_prio"],
+                            cv.segs(y + 1, _c["x_prio"],
                                     _sx([(_ptxt, theme.accent if _pre["prio"] > 0
                                           else theme.muted)]), right_pad=rpad)
                         if _c["mark"] > 0 and _pre["mark"]:
-                            cv.segs(y + 2, _c["x_mark"],
+                            cv.segs(y + 1, _c["x_mark"],
                                     _sx([(trunc_disp(_pre["mark"], _c["mark"]),
                                           _pre["mark_attr"])]), right_pad=rpad)
                         if _c["chk"] > 0 and _pre["check"]:
-                            cv.segs(y + 2, _c["x_chk"],
+                            cv.segs(y + 1, _c["x_chk"],
                                     _sx([(trunc_disp(_pre["check"], _c["chk"]),
                                           theme.warn)]), right_pad=rpad)
-                    y += 3
+                    y += 2
                     continue
 
                 if row["kind"] == "addslot":

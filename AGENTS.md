@@ -622,3 +622,5 @@ install -m 0644 codex-auto-switch.service ~/.config/systemd/user/codex-auto-swit
 systemctl --user daemon-reload
 systemctl --user restart codex-auto-switch.service
 ```
+
+- TUI account cards are two lines: line 1 email + 5h quota, line 2 plan/login date/state/check mark + 7d quota. Isolation (`⚠ <method>`) is shown only when it deviates from the pool majority, `p0`/single-provider/fresh query age are hidden, and healthy dependency versions are muted.
