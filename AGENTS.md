@@ -295,7 +295,12 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   with an in-flight turn (`_rollout_turn_active`, `_busy_tui_pane_sessions`)
   join the post-switch continue set with `allow_interrupted_sids`; and
   `_resume_herdr_panes` falls back to `herdr pane run` / `pane send-keys`
-  when a pane has no Herdr agent registration.
+  when a pane has no Herdr agent registration. Sub-agent threads
+  (`thread_source=subagent`) are never resume targets: collect/dispatch
+  remaps them to their root parent (`_slot_resumable_target` via spawn
+  edges), because Codex refuses to resume an unloaded multi-agent v2
+  sub-agent standalone. Herdr restores pane layout/shells after reboot but
+  not dead TUI processes; sessions themselves survive in the slot DBs.
   New slots likewise default `proxy_mode` from
   `slot_proxy_mode_default` (`shared`): direct egress times out on Codex
   workspace-routing discovery (`account/read` -32603) in this network, so

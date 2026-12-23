@@ -4163,10 +4163,25 @@ def _slot_collect_open_sessions(st=None):
         except Exception:
             st = {}
     out = []
+    _resolved_cache = {}
 
     def _add(sid):
         sid = str(sid or "")
-        if sid and sid not in out:
+        if not sid or sid in out:
+            return
+        # A live TUI may be showing a sub-agent thread (Herdr binding, or a
+        # pane the user opened on the sub-agent's id). Codex cannot resume
+        # an unloaded v2 sub-agent standalone, so always also collect its
+        # resumable parent (resolved first) into the migration set.
+        if sid not in _resolved_cache:
+            try:
+                _resolved_cache[sid] = _slot_resumable_target(sid) or sid
+            except Exception:
+                _resolved_cache[sid] = sid
+        _tgt = _resolved_cache[sid]
+        if _tgt and _tgt != sid and _tgt not in out:
+            out.append(_tgt)
+        if sid not in out:
             out.append(sid)
 
     waiting = st.get("waiting") or {}
@@ -6256,7 +6271,11 @@ def resolve_unregistered_session(cwd, exclude):
         return None
     for (tid,) in rows:
         if tid not in exclude:
-            return tid
+            # Newest in cwd may be a sub-agent thread; resume its parent.
+            try:
+                return _slot_resumable_target(tid) or tid
+            except Exception:
+                return tid
     return None
 
 def report_agent_session(pane, session_id):
@@ -7364,6 +7383,98 @@ def _is_subagent_thread(sid):
     except Exception:
         return False
 
+def _slot_resumable_target(sid, home=None):
+    """Top-level thread id to actually resume for `sid`.
+
+    Multi-agent v2 sub-agent threads cannot be resumed standalone ("cannot
+    resume an unloaded multi-agent v2 sub-agent through its parent"): Codex
+    requires resuming the parent first, after which the sub-agent is loaded
+    through it. Walk thread_spawn parent links (threads.source JSON /
+    attached_thread_parent_id / thread_spawn_edges) up to the root thread.
+    Non-subagent and unknown ids are returned unchanged.
+    """
+    cur = str(sid or "")
+    if not cur:
+        return cur
+    homes = []
+    if home:
+        homes.append(Path(home))
+    try:
+        homes.append(_state_db_path().parent)
+    except Exception:
+        pass
+    for cand in ["host"] + list(_slot_ids()):
+        homes.append((Path.home() / ".codex") if cand == "host" else _slot_home(cand))
+    seen_homes = set()
+    uniq_homes = []
+    for h in homes:
+        k = str(h)
+        if k not in seen_homes:
+            seen_homes.add(k)
+            uniq_homes.append(h)
+    seen = set()
+    for _depth in range(8):
+        if cur in seen:
+            break
+        seen.add(cur)
+        parent = None
+        found_row = False
+        for h in uniq_homes:
+            db = h / "state_5.sqlite"
+            if not db.exists():
+                continue
+            try:
+                con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+                try:
+                    cols = {r[1] for r in con.execute("PRAGMA table_info(threads)")}
+                    sel = ["thread_source"]
+                    if "source" in cols:
+                        sel.append("source")
+                    if "attached_thread_parent_id" in cols:
+                        sel.append("attached_thread_parent_id")
+                    row = con.execute(
+                        f"SELECT {', '.join(sel)} FROM threads WHERE id=?",
+                        (cur,)).fetchone()
+                    edge = None
+                    try:
+                        er = con.execute(
+                            "SELECT parent_thread_id FROM thread_spawn_edges "
+                            "WHERE child_thread_id=?", (cur,)).fetchone()
+                        edge = er[0] if er else None
+                    except Exception:
+                        edge = None
+                finally:
+                    con.close()
+            except Exception:
+                continue
+            if row is None and edge is None:
+                continue
+            found_row = True
+            vals = dict(zip(sel, row)) if row else {}
+            attached = vals.get("attached_thread_parent_id")
+            if attached:
+                parent = str(attached)
+                break
+            src = vals.get("source")
+            if isinstance(src, str) and src.startswith("{"):
+                try:
+                    spawn = ((json.loads(src).get("subagent") or {})
+                             .get("thread_spawn") or {})
+                    if spawn.get("parent_thread_id"):
+                        parent = str(spawn["parent_thread_id"])
+                        break
+                except Exception:
+                    pass
+            if edge:
+                parent = str(edge)
+                break
+            # Row found, no parent link anywhere: top-level thread.
+            return cur
+        if not found_row or not parent or parent == cur:
+            return cur
+        cur = parent
+    return cur
+
 def _scan_recent_rollout_sessions(exclude_sessions, window_sec, match):
     now = time.time()
     since = now - max(60, int(window_sec))
@@ -8205,6 +8316,14 @@ def exec_resume_session(sid, candidate, previous_email, st, cfg, handoff=None, f
     spawn a fresh `codex exec` in the same cwd seeded with the plain-text
     handoff summary, and leave the old slot's session/state untouched."""
     fresh = bool(handoff)
+    if not fresh:
+        try:
+            _tgt = _slot_resumable_target(sid)
+        except Exception:
+            _tgt = sid
+        if _tgt and _tgt != sid:
+            log(f"exec resume remap sub-agent session={str(sid)[:8]} -> parent {_tgt[:8]}")
+            sid = _tgt
     running = st.setdefault("exec_running", {})
     cur = running.get(sid)
     if cur and _pid_alive(cur.get("pid")):
@@ -8330,6 +8449,14 @@ def _resume_herdr_panes(pane_ids, candidate, previous_email, cfg, st=None,
         sid_for_watch = (pane_sessions or {}).get(pane, "")
         handoff = (handoffs or {}).get(sid_for_watch) if sid_for_watch else None
         fresh_watch = bool(handoff)
+        if sid_for_watch and not fresh_watch:
+            try:
+                _tgt_w = _slot_resumable_target(sid_for_watch)
+            except Exception:
+                _tgt_w = sid_for_watch
+            if _tgt_w and _tgt_w != sid_for_watch:
+                log(f"continue pane={pane} remap sub-agent session={sid_for_watch[:8]} -> parent {_tgt_w[:8]}")
+                sid_for_watch = _tgt_w
         text = _safe_handoff_prompt(base_text, handoff) if fresh_watch else base_text
         email_for_watch = account_email(candidate["id"], candidate.get("name", "")) if candidate.get("id") else ""
         rollout_path_watch, rollout_off_watch = "", 0
@@ -8506,6 +8633,18 @@ def switch_and_resume(candidate, pane_ids, st, cfg, previous_email="", exec_sess
             f"{sorted(s[:8] for s in _interrupted_sids)}")
         pane_ids = [p for p in pane_ids if (pane_sessions or {}).get(p) not in _interrupted_sids]
         exec_sessions = tuple(s for s in exec_sessions if s not in _interrupted_sids)
+    # Sub-agent threads cannot be resumed standalone (Codex: "cannot resume
+    # an unloaded multi-agent v2 sub-agent through its parent"): remap every
+    # resume target to its root parent before migration/resume dispatch.
+    def _remap_target(_s):
+        try:
+            return _slot_resumable_target(_s) or _s
+        except Exception:
+            return _s
+    if pane_sessions:
+        pane_sessions = {p: _remap_target(s) for p, s in pane_sessions.items()}
+    if exec_sessions:
+        exec_sessions = tuple(_remap_target(s) for s in exec_sessions)
     recent = st.get("switch_times", [])
     log(f"ACTION switch -> {candidate['name']} ({candidate['id']}) five={candidate['five']} seven={candidate['seven']}")
     if DRY_RUN:
