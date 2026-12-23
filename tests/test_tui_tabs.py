@@ -299,7 +299,8 @@ assert any("未激活账号" in t and "c@example.test" in t
            and "添加" in t and "已静置" in t
            and "状态分类" not in t for t in txts), "shelved page missing fields"
 assert any("未激活账号" in t and "b@example.test" in t
-           and "归档 1" in t and "原因" in t
+           and "归档 1" in t and "原因" in t and "手动归档" in t
+           and "已归档" in t and "已静置" not in t
            and "状态分类" not in t for t in txts), "archived page missing fields"
 print("TUI inactive pages OK")
 print("TUI TAB TESTS PASSED")

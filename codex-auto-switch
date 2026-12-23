@@ -739,15 +739,15 @@ _STR = {
         "archive_col_account": "账号", "archive_col_kind": "状态分类",
         "archive_col_marks": "标记", "archive_col_added": "添加",
         "archive_col_quiet": "静置/归档", "archive_col_shelved": "静置",
-        "archive_col_idle": "已静置",
+        "archive_col_idle": "已静置", "archive_col_archived_age": "已归档",
         "archive_col_archived": "归档", "archive_col_reason": "原因",
         "archive_kind_degraded": "降智", "archive_kind_marked": "标记",
         "archive_kind_capacity": "容量标记",
         "archive_kind_flagged": "被标记", "archive_kind_plain": "普通",
         "archive_mark_degraded": "降智 {n}", "archive_mark_capacity": "容量 {n}",
         "archive_mark_flagged": "标记 {n}",
-        "archive_reason_legacy": "导入", "archive_reason_manual": "手动",
-        "archive_reason_tui": "TUI",
+        "archive_reason_legacy": "旧版导入", "archive_reason_manual": "手动归档",
+        "archive_reason_tui": "手动归档",
         "archive_note": "静置/归档优先显示静置时间，否则归档/导入时间；已静置为距今时长",
         "keys_overlay_archive": [("Tab/←→", "切页"), ("↑↓/jk", "滚动"),
                                  ("PgUp/PgDn", "翻页"), ("Home/End", "首尾"),
@@ -1152,15 +1152,15 @@ _STR = {
         "archive_col_account": "account", "archive_col_kind": "status",
         "archive_col_marks": "marks", "archive_col_added": "added",
         "archive_col_quiet": "shelved/arch", "archive_col_shelved": "shelved",
-        "archive_col_idle": "idle",
+        "archive_col_idle": "idle", "archive_col_archived_age": "archived age",
         "archive_col_archived": "archived", "archive_col_reason": "reason",
         "archive_kind_degraded": "degraded", "archive_kind_marked": "marked",
         "archive_kind_capacity": "capacity",
         "archive_kind_flagged": "marked", "archive_kind_plain": "normal",
         "archive_mark_degraded": "degr {n}", "archive_mark_capacity": "cap {n}",
         "archive_mark_flagged": "mark {n}",
-        "archive_reason_legacy": "import", "archive_reason_manual": "manual",
-        "archive_reason_tui": "TUI",
+        "archive_reason_legacy": "legacy", "archive_reason_manual": "manual",
+        "archive_reason_tui": "manual",
         "archive_note": "shelved/archived uses shelve time when set, else archive/import time; idle = age",
         "keys_overlay_archive": [("Tab/←→", "page"), ("↑↓/jk", "scroll"),
                                  ("PgUp/PgDn", "page"), ("Home/End", "top/bottom"),
@@ -12657,7 +12657,9 @@ def _archived_accounts_data(cfg, results=None, st=None, now=None):
             kind = "flagged"
         else:
             kind = "plain"
-        quiet_at = shelved_at if shelved_at is not None else archived_disp
+        # Archived page is strictly archive-oriented: age since archive (or
+        # legacy-import fallback), never since an earlier shelve timestamp.
+        quiet_at = archived_disp
         out.append({
             "id": pid, "email": email, "name": name,
             "kind": kind, "mark_reason": reason_id or None,
@@ -19257,19 +19259,18 @@ def run_tui():
 
             if tab == 0:
                 specs = [
-                    ["email", s("archive_col_account", cfg_l), 26, "left", 10],
+                    ["email", s("archive_col_account", cfg_l), 24, "left", 10],
                     ["added", s("archive_col_added", cfg_l), 10, "left", 7],
-                    ["quiet", s("archive_col_shelved", cfg_l), 12, "left", 10],
+                    ["shelved", s("archive_col_shelved", cfg_l), 10, "left", 10],
                     ["idle", s("archive_col_idle", cfg_l), 8, "right", 9],
                 ]
             else:
                 specs = [
-                    ["email", s("archive_col_account", cfg_l), 26, "left", 10],
+                    ["email", s("archive_col_account", cfg_l), 24, "left", 10],
                     ["added", s("archive_col_added", cfg_l), 10, "left", 7],
-                    ["quiet", s("archive_col_quiet", cfg_l), 12, "left", 10],
-                    ["idle", s("archive_col_idle", cfg_l), 8, "right", 9],
-                    ["archived", s("archive_col_archived", cfg_l), 10, "left", 3],
-                    ["reason", s("archive_col_reason", cfg_l), 8, "left", 1],
+                    ["archived", s("archive_col_archived", cfg_l), 10, "left", 10],
+                    ["archived_age", s("archive_col_archived_age", cfg_l), 8, "right", 9],
+                    ["reason", s("archive_col_reason", cfg_l), 10, "left", 5],
                 ]
             avail = max(20, w - 2 - rpad)
 
@@ -19277,12 +19278,12 @@ def run_tui():
                 return 2 + sum(specs[i][2] for i in ix) + max(0, len(ix) - 1)
 
             idxs = list(range(len(specs)))
-            while len(idxs) > 1 and _total(idxs) > avail:
-                drop = min(idxs, key=lambda i: (specs[i][4], -i))
-                idxs.remove(drop)
             if _total(idxs) > avail and 0 in idxs:
                 over = _total(idxs) - avail
                 specs[0][2] = max(12, specs[0][2] - over)
+            while len(idxs) > 1 and _total(idxs) > avail:
+                drop = min(idxs, key=lambda i: (specs[i][4], -i))
+                idxs.remove(drop)
             if 0 in idxs:
                 spare = avail - _total(idxs)
                 if spare > 0:
@@ -19319,12 +19320,12 @@ def run_tui():
             def _reason(r):
                 rr = str(r.get("archive_reason") or "")
                 if rr == "legacy-import":
-                    return s("archive_reason_legacy", cfg_l)
+                    return s("archive_reason_legacy", cfg_l), theme.warn
                 if rr == "manual":
-                    return s("archive_reason_manual", cfg_l)
+                    return s("archive_reason_manual", cfg_l), theme.accent
                 if rr == "tui-x":
-                    return s("archive_reason_tui", cfg_l)
-                return rr or "—"
+                    return s("archive_reason_tui", cfg_l), theme.accent
+                return (rr or "—"), (theme.text if rr else theme.muted)
 
             cv.clip_bounds = (4, h - 1)
             for i, r in enumerate(rows[inactive_scroll:inactive_scroll + view_h]):
@@ -19343,12 +19344,11 @@ def run_tui():
                     cells = [
                         (str(r.get("email") or "-"), theme.text),
                         (_date(r.get("created_at")), theme.muted),
-                        (_date(r.get("quiet_at")), theme.text
-                         if r.get("quiet_at") is not None else theme.muted),
+                        (_date(r.get("archive_display_at")), theme.text
+                         if r.get("archive_display_at") is not None else theme.muted),
                         (idle_txt, theme.text if r.get("idle_sec") is not None
                          else theme.muted),
-                        (_date(r.get("archive_display_at")), theme.muted),
-                        (_reason(r), theme.muted),
+                        _reason(r),
                     ]
                 cv.segs(4 + i, 0, _table_segs(cells), right_pad=rpad)
             cv.clip_bounds = None

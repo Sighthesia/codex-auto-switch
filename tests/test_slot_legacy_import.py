@@ -134,6 +134,7 @@ arc_rows = cas._archived_accounts_data(
 arc_alice = next(r for r in arc_rows if r["id"] == alice_sid)
 assert arc_alice["kind"] == "degraded", arc_alice
 assert arc_alice["shelved_at"] is not None and arc_alice["created_at"] is not None
+assert arc_alice["quiet_at"] == arc_alice["archive_display_at"], arc_alice
 assert arc_alice["idle_sec"] is not None and arc_alice["idle_sec"] > 0
 arc_carol = next(r for r in arc_rows if r["id"] == carol_sid)
 assert arc_carol["kind"] == "plain", arc_carol

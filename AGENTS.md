@@ -238,7 +238,8 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   click opens the “未激活账号” overlay (`_inactive_accounts_data`,
   `draw_inactive_overlay`) with two pages: 静置 (shelved, non-archived:
   account/added/shelved date/idle duration) and 归档 (archived:
-  account/added/shelved or archived date/idle/archived date/reason);
+  account/added/archived date/archived age/colored reason only — archived
+  rows never fall back to shelved_at or show 静置/已静置);
   Tab/←→/1/2 switch pages, scroll keys + Esc/q close. Degraded and archive
   are kept separate there (no status-class column); the archived-at-archive
   classification 降智/标记/普通 (`_archive_class_counts`: degraded marks or
