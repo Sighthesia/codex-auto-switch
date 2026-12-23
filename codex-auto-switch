@@ -729,14 +729,17 @@ _STR = {
         "target_add_account": "新增账号",
         "add_slot_label": "新增账号", "add_slot_hint": "Enter 输入 邮箱---密码---2FA密钥",
         "keys_addslot": [("Enter", "新增"), ("Tab/1-4", "切页"), ("q", "退出")],
-        "archive_slot_label": "已归档 {n} 个账号",
-        "archive_slot_hint": "Enter/点击查看归档原因、标记/降智、添加与静置时间",
+        "archive_slot_label": "未激活账号 {n}（静置 {s} · 归档 {a}）",
+        "archive_slot_hint": "Enter/点击查看静置与归档账号",
         "keys_archiveslot": [("Enter", "查看"), ("Tab/1-4", "切页"), ("a", "新增"), ("q", "退出")],
-        "archive_overlay_title": "已归档账号",
-        "archive_overlay_empty": "暂无归档账号",
+        "archive_overlay_title": "未激活账号",
+        "inactive_tab_shelved": "静置 {n}", "inactive_tab_archived": "归档 {n}",
+        "inactive_page_shelved_empty": "暂无静置账号",
+        "inactive_page_archived_empty": "暂无归档账号",
         "archive_col_account": "账号", "archive_col_kind": "状态分类",
         "archive_col_marks": "标记", "archive_col_added": "添加",
-        "archive_col_quiet": "静置/归档", "archive_col_idle": "已静置",
+        "archive_col_quiet": "静置/归档", "archive_col_shelved": "静置",
+        "archive_col_idle": "已静置",
         "archive_col_archived": "归档", "archive_col_reason": "原因",
         "archive_kind_degraded": "降智", "archive_kind_marked": "标记",
         "archive_kind_capacity": "容量标记",
@@ -746,8 +749,9 @@ _STR = {
         "archive_reason_legacy": "导入", "archive_reason_manual": "手动",
         "archive_reason_tui": "TUI",
         "archive_note": "静置/归档优先显示静置时间，否则归档/导入时间；已静置为距今时长",
-        "keys_overlay_archive": [("↑↓/jk", "滚动"), ("PgUp/PgDn", "翻页"),
-                                 ("Home/End", "首尾"), ("Esc/q", "返回")],
+        "keys_overlay_archive": [("Tab/←→", "切页"), ("↑↓/jk", "滚动"),
+                                 ("PgUp/PgDn", "翻页"), ("Home/End", "首尾"),
+                                 ("Esc/q", "返回")],
         "add_hint": "按 Enter 粘贴凭据",
         "add_prompt": "新增账号（邮箱---密码---2FA密钥）: ",
         "add_running": "正在新增账号…（如遇人工验证请在浏览器窗口完成）",
@@ -862,6 +866,7 @@ _STR = {
         "dash_dead_expired": "失效 {n}",
         "dash_dead_marked": "降智停用 {n}",
         "dash_dead_archived": "归档 {n}",
+        "dash_arch_class": "归档状态 降智 {d}·标记 {m}·普通 {p}",
         "dash_week_adds": "加号数 {n}/{total}（本周/总）",
         "dash_nodata": "无数据 {n}",
         "dash_capacity": "总余量 ≈{five:.1f}×(5h) / {seven:.1f}×(周)",
@@ -986,6 +991,8 @@ _STR = {
         "report_row_switches": "切号次数",
         "report_row_adds": "加号数",
         "report_row_dead": "废号数",
+        "report_row_archived_status": "归档状态",
+        "report_arch_class_note": "降智 {d} · 标记 {m} · 普通 {p}",
         "report_sw_note": "自动 {a} · 手动 {m}",
         "report_dead_note": "失效 {e} · 降智停用 {m} · 归档 {a}",
         "report_history_since": "标记历史起始 {when}（更早的标记只有累计计数）",
@@ -1135,14 +1142,17 @@ _STR = {
         "target_add_account": "Add account",
         "add_slot_label": "Add account", "add_slot_hint": "Enter for email---password---2FA",
         "keys_addslot": [("Enter", "add"), ("Tab/1-4", "tabs"), ("q", "quit")],
-        "archive_slot_label": "{n} archived account(s)",
-        "archive_slot_hint": "Enter/click for archive reason, marks/degraded, added & shelve times",
+        "archive_slot_label": "inactive {n} (shelved {s} · archived {a})",
+        "archive_slot_hint": "Enter/click for shelved and archived accounts",
         "keys_archiveslot": [("Enter", "view"), ("Tab/1-4", "tabs"), ("a", "add"), ("q", "quit")],
-        "archive_overlay_title": "Archived accounts",
-        "archive_overlay_empty": "No archived accounts",
+        "archive_overlay_title": "Inactive accounts",
+        "inactive_tab_shelved": "shelved {n}", "inactive_tab_archived": "archived {n}",
+        "inactive_page_shelved_empty": "No shelved accounts",
+        "inactive_page_archived_empty": "No archived accounts",
         "archive_col_account": "account", "archive_col_kind": "status",
         "archive_col_marks": "marks", "archive_col_added": "added",
-        "archive_col_quiet": "shelved/arch", "archive_col_idle": "idle",
+        "archive_col_quiet": "shelved/arch", "archive_col_shelved": "shelved",
+        "archive_col_idle": "idle",
         "archive_col_archived": "archived", "archive_col_reason": "reason",
         "archive_kind_degraded": "degraded", "archive_kind_marked": "marked",
         "archive_kind_capacity": "capacity",
@@ -1152,8 +1162,9 @@ _STR = {
         "archive_reason_legacy": "import", "archive_reason_manual": "manual",
         "archive_reason_tui": "TUI",
         "archive_note": "shelved/archived uses shelve time when set, else archive/import time; idle = age",
-        "keys_overlay_archive": [("↑↓/jk", "scroll"), ("PgUp/PgDn", "page"),
-                                 ("Home/End", "top/bottom"), ("Esc/q", "back")],
+        "keys_overlay_archive": [("Tab/←→", "page"), ("↑↓/jk", "scroll"),
+                                 ("PgUp/PgDn", "page"), ("Home/End", "top/bottom"),
+                                 ("Esc/q", "back")],
         "add_hint": "Enter credential",
         "add_prompt": "Add account (email---password---2FA): ",
         "add_running": "Adding account… (finish any verification in the browser)",
@@ -1268,6 +1279,7 @@ _STR = {
         "dash_dead_expired": "expired {n}",
         "dash_dead_marked": "auto-off {n}",
         "dash_dead_archived": "archived {n}",
+        "dash_arch_class": "archived degr {d}·marked {m}·normal {p}",
         "dash_week_adds": "added {n}/{total} (week/total)",
         "dash_nodata": "no-data {n}",
         "dash_capacity": "pool ≈{five:.1f}×(5h) / {seven:.1f}×(7d)",
@@ -1392,6 +1404,8 @@ _STR = {
         "report_row_switches": "switches",
         "report_row_adds": "added",
         "report_row_dead": "dead",
+        "report_row_archived_status": "archived status",
+        "report_arch_class_note": "degraded {d} · marked {m} · normal {p}",
         "report_sw_note": "auto {a} · manual {m}",
         "report_dead_note": "expired {e} · auto-off {m} · archived {a}",
         "report_history_since": "mark history since {when} (older marks only exist as counters)",
@@ -11731,6 +11745,14 @@ def _overview_dead_stats(cfg, results, now=None):
                     out["week"] += 1
         except (TypeError, ValueError):
             pass
+    try:
+        _ac = _archive_class_counts(
+            _archived_accounts_data(cfg, results=results, now=now))
+    except Exception:
+        _ac = {"degraded": 0, "marked": 0, "plain": 0}
+    out["arch_degraded"] = _ac.get("degraded", 0)
+    out["arch_marked"] = _ac.get("marked", 0)
+    out["arch_plain"] = _ac.get("plain", 0)
     return out
 
 
@@ -12663,6 +12685,74 @@ def _archived_accounts_data(cfg, results=None, st=None, now=None):
     return out
 
 
+def _shelved_accounts_data(cfg, results=None, st=None, now=None):
+    """Structured shelved (not archived) accounts for the inactive overlay."""
+    now = time.time() if now is None else now
+    if results is None:
+        try:
+            results, _cands, _fc = scan_candidates_cached(cfg)
+        except Exception:
+            results = []
+    out = []
+    seen = set()
+    for q in results:
+        pid = str(q.get("id") or "")
+        if not pid or pid in seen:
+            continue
+        acfg = account_cfg_for(q, cfg)
+        if not acfg.get("shelved") or acfg.get("archived"):
+            continue
+        seen.add(pid)
+        name = q.get("name") or ""
+        email = q.get("email") or account_email(pid, name)
+        iso = _account_isolation(q, cfg)
+        meta = (_load_slot_meta(iso.get("slot_id")) or {}) if iso.get("slot_id") else {}
+        created = _report_epoch(meta.get("created_at")) if meta else None
+        if created is None:
+            created = _report_epoch(q.get("login_at"))
+        shelved_at = _report_epoch(acfg.get("shelved_at"))
+        out.append({
+            "id": pid, "email": email, "name": name,
+            "created_at": created,
+            "shelved_at": shelved_at,
+            "quiet_at": shelved_at,
+            "idle_sec": (now - shelved_at) if shelved_at is not None else None,
+            "iso_method": iso.get("method_short") or iso.get("method") or "",
+        })
+    out.sort(key=lambda r: (r.get("shelved_at") is None,
+                            -(r.get("shelved_at") or 0), r["email"].lower()))
+    return out
+
+
+def _archive_class_counts(rows):
+    """Aggregate archived-status classes: degraded/marked/plain."""
+    out = {"degraded": 0, "marked": 0, "plain": 0}
+    for r in rows or []:
+        k = str(r.get("kind") or "plain")
+        if k == "degraded":
+            out["degraded"] += 1
+        elif k in ("capacity", "flagged"):
+            out["marked"] += 1
+        else:
+            out["plain"] += 1
+    return out
+
+
+def _inactive_accounts_data(cfg, results=None, st=None, now=None):
+    """Both inactive pages: shelved (non-archived) and archived accounts."""
+    now = time.time() if now is None else now
+    st = load_state() if st is None else st
+    if results is None:
+        try:
+            results, _cands, _fc = scan_candidates_cached(cfg)
+        except Exception:
+            results = []
+    return {
+        "shelved": _shelved_accounts_data(cfg, results=results, st=st, now=now),
+        "archived": _archived_accounts_data(cfg, results=results, st=st, now=now),
+    }
+
+
 def _account_detail_data(q, cfg, st=None):
     """Structured per-account detail for `pool detail` and the TUI `i` view."""
     pid = q.get("id") or ""
@@ -13192,6 +13282,12 @@ def _pool_report_data(cfg, st=None, days=30, now=None):
         }
     except Exception:
         _long_stats = {}
+    try:
+        _arch_class = _archive_class_counts(
+            _archived_accounts_data(cfg, results=results, st=st, now=now))
+    except Exception:
+        _arch_class = {"degraded": 0, "marked": 0, "plain": 0}
+    _long_stats["archived_status"] = _arch_class
     _recent_checks = []
     try:
         for _ev, _path in list_check_evidence(limit=12):
@@ -13306,6 +13402,7 @@ def _pool_report_data(cfg, st=None, days=30, now=None):
         "degrade_concurrency": _conc_now,
         "use_ratio": _use_ratio,
         "advice": _advice,
+        "archived_status": _arch_class,
     }
     return {
         "generated_at": now, "days": days,
@@ -13398,6 +13495,14 @@ def _pool_report_lines(cfg, days=30, st=None):
     if _conc:
         _status_bits.append(f"并发 {_conc.get('current', 0)}/{_conc.get('peak', 0)}"
                             if zh else f"conc {_conc.get('current', 0)}/{_conc.get('peak', 0)}")
+    _acls = _ov.get("archived_status") or {}
+    _ac_d = int(_acls.get("degraded") or 0)
+    _ac_m = int(_acls.get("marked") or 0)
+    _ac_p = int(_acls.get("plain") or 0)
+    if _ac_d + _ac_m + _ac_p:
+        _status_bits.append(
+            (f"归档状态 降智 {_ac_d}·标记 {_ac_m}·普通 {_ac_p}" if zh else
+             f"archived degr {_ac_d}·marked {_ac_m}·normal {_ac_p}"))
     add(f"  {pad_disp('状态' if zh else 'status', 8)}" + " · ".join(_status_bits), "text")
     _cap = _ov.get("capacity") or {}
     _usage_bits = [
@@ -17095,6 +17200,12 @@ def run_tui():
                     e=int(lde.get("expired") or 0),
                     m=int(lde.get("marked") or 0),
                     a=int(lde.get("archived") or 0))
+                _acls = ((d.get("overview") or {}).get("archived_status")
+                         or ls.get("archived_status") or {})
+                _ac_d = int(_acls.get("degraded") or 0)
+                _ac_m = int(_acls.get("marked") or 0)
+                _ac_p = int(_acls.get("plain") or 0)
+                _ac_tot = _ac_d + _ac_m + _ac_p
                 note_w = max(10, avail - (2 + 12 + 6 * 4 + 5))
                 specs = [
                     (s("report_col_metric", cfg_l), 12, "left", 5),
@@ -17127,6 +17238,15 @@ def run_tui():
                      (str(int(lde.get("total") or 0)), d_tone),
                      (dead_note, theme.muted)],
                 ]
+                if _ac_tot:
+                    data_rows.append([
+                        (s("report_row_archived_status", cfg_l), theme.text),
+                        ("-", theme.muted), ("-", theme.muted),
+                        ("-", theme.muted),
+                        (str(_ac_tot), theme.text),
+                        (s("report_arch_class_note", cfg_l).format(
+                            d=_ac_d, m=_ac_m, p=_ac_p), theme.muted),
+                    ])
                 _render_table(specs, header, data_rows)
                 if d.get("history_since"):
                     _txt = s("report_history_since", cfg_l).format(
@@ -17489,9 +17609,11 @@ def run_tui():
         detail_rows = []
         detail_head = {}
         detail_scroll = 0
-        archived_overlay = False
-        archived_rows = []
-        archived_scroll = 0
+        inactive_overlay = False
+        inactive_shelved = []
+        inactive_archived = []
+        inactive_tab = 0
+        inactive_scroll = 0
         sys_state = {"autostart": autostart_state(), "active": service_active(), "check": None}
         update_worker = {"thread": None, "result": None}
         model_catalog = {"thread": None, "models": None, "ts": 0.0}
@@ -17571,9 +17693,19 @@ def run_tui():
                 # Permanent "add account" affordance + archived-accounts entry
                 # at the very bottom of the list: Enter/click opens the prompt
                 # or the dedicated archived-accounts page.
-                _arch_n = sum(1 for q in results if is_archived(q, cfg))
-                if _arch_n > 0:
-                    rows.append({"kind": "archiveslot", "n": _arch_n})
+                _arch_n = 0
+                _shelv_n = 0
+                for _q in results:
+                    _ac = account_cfg_for(_q, cfg)
+                    if _ac.get("archived"):
+                        _arch_n += 1
+                    elif _ac.get("shelved"):
+                        _shelv_n += 1
+                if _arch_n + _shelv_n > 0:
+                    rows.append({"kind": "archiveslot",
+                                 "n": _arch_n + _shelv_n,
+                                 "shelved": _shelv_n,
+                                 "archived": _arch_n})
                 rows.append({"kind": "addslot"})
                 return rows
             # settings tab: grouped into logical subsections
@@ -17830,6 +17962,12 @@ def run_tui():
             if pend_n:
                 status_cells.append((s("dash_pending", cfg_now).format(n=pend_n),
                                      theme.warn if pend_paused else theme.accent))
+            _ad = int(_dstat.get("arch_degraded") or 0)
+            _am = int(_dstat.get("arch_marked") or 0)
+            _ap = int(_dstat.get("arch_plain") or 0)
+            if _ad + _am + _ap:
+                status_cells.append((s("dash_arch_class", cfg_now).format(
+                    d=_ad, m=_am, p=_ap), theme.muted))
 
             # Usage row: switch counts (today/this week) + today's quota
             # consumption multiple, pool capacity in "one full account window"
@@ -18407,7 +18545,9 @@ def run_tui():
                     if list_top <= y < body_limit:
                         row_hitboxes.append((y, y + 1, si))
                     _arc_lbl = s("archive_slot_label", cfg).format(
-                        n=int(row.get("n") or 0))
+                        n=int(row.get("n") or 0),
+                        s=int(row.get("shelved") or 0),
+                        a=int(row.get("archived") or 0))
                     _arc_hint = s("archive_slot_hint", cfg)
                     _arc_attr = theme.sel_pill if is_sel else theme.muted
                     if is_sel:
@@ -19056,89 +19196,81 @@ def run_tui():
             cv.keybar(h - 1, s("keys_overlay_report", cfg_l))
             stdscr.refresh()
 
-        def _open_archived_overlay():
-            nonlocal archived_overlay, archived_rows, archived_scroll
+        def _open_inactive_overlay():
+            nonlocal inactive_overlay, inactive_shelved, inactive_archived
+            nonlocal inactive_tab, inactive_scroll
             cfg_l = _cfg_now()
             try:
-                archived_rows = _archived_accounts_data(
+                _data = _inactive_accounts_data(
                     cfg_l, results=results, st=load_state())
-            except Exception as e:  # noqa: BLE001
-                archived_rows = []
-                message = f"{type(e).__name__}: {e}"[:160]
-            archived_scroll = 0
-            archived_overlay = True
+                inactive_shelved = _data.get("shelved") or []
+                inactive_archived = _data.get("archived") or []
+            except Exception:
+                inactive_shelved = []
+                inactive_archived = []
+            inactive_tab = 0 if inactive_shelved else 1
+            inactive_scroll = 0
+            inactive_overlay = True
             _request_clear()
 
-        def draw_archived_overlay():
-            nonlocal archived_scroll
+        def draw_inactive_overlay():
+            nonlocal inactive_scroll
             h, w = stdscr.getmaxyx()
             _apply_clear()
             stdscr.erase()
             cfg_l = _cfg_now()
-            rows = archived_rows
+            tab = 0 if inactive_tab == 0 else 1
+            rows = inactive_shelved if tab == 0 else inactive_archived
             total = len(rows)
             rpad = 2 if total > max(1, h - 5) else 0
-            view_h = max(1, h - 5)  # header(0) hline(1) summary(2) cols(3); keybar h-1
-            archived_scroll = max(0, min(archived_scroll, max(0, total - view_h)))
+            view_h = max(1, h - 5)  # header(0) hline(1) tabs(2) cols(3); keybar h-1
+            inactive_scroll = max(0, min(inactive_scroll, max(0, total - view_h)))
             if total <= view_h:
                 pos = str(total)
             else:
-                pos = f"{archived_scroll + 1}-{min(total, archived_scroll + view_h)}/{total}"
+                pos = f"{inactive_scroll + 1}-{min(total, inactive_scroll + view_h)}/{total}"
             title = s("archive_overlay_title", cfg_l)
             pos_w = _disp_width(pos) if pos else 0
             x_pos = max(0, w - 1 - pos_w)
             avail_hdr = max(1, x_pos - 2)
             hdr = [(title, theme.accent_bold)]
-            _cnt = f"  {total}"
+            _cnt = f"  {len(inactive_shelved) + len(inactive_archived)}"
             if _disp_width(title) + _disp_width(_cnt) <= avail_hdr:
                 hdr.append((_cnt, theme.muted))
             cv.segs(0, 0, hdr, right_pad=w - x_pos if x_pos < w else 0)
             if pos and x_pos < w:
                 cv.safe(0, x_pos, pos, theme.muted)
             cv.hline(1, 0)
-
-            def _kind_info(kind):
-                if kind == "degraded":
-                    return s("archive_kind_degraded", cfg_l), theme.err
-                if kind in ("capacity", "flagged"):
-                    return s("archive_kind_marked", cfg_l), theme.warn
-                return s("archive_kind_plain", cfg_l), theme.muted
-
-            counts = {"degraded": 0, "marked": 0, "plain": 0}
-            for r in rows:
-                k = str(r.get("kind") or "plain")
-                if k == "degraded":
-                    counts["degraded"] += 1
-                elif k in ("capacity", "flagged"):
-                    counts["marked"] += 1
-                else:
-                    counts["plain"] += 1
-            sum_segs = [("  ", theme.text)]
-            for gi, gk in enumerate(("degraded", "marked", "plain")):
-                if gi:
-                    sum_segs.append((" · ", theme.muted))
-                if gk == "degraded":
-                    lbl = s("archive_kind_degraded", cfg_l)
-                    attr = theme.err if counts[gk] else theme.muted
-                elif gk == "marked":
-                    lbl = s("archive_kind_marked", cfg_l)
-                    attr = theme.warn if counts[gk] else theme.muted
-                else:
-                    lbl = s("archive_kind_plain", cfg_l)
-                    attr = theme.muted
-                sum_segs.append((f"{lbl} {counts[gk]}", attr))
-            cv.segs(2, 0, sum_segs, right_pad=rpad)
-
-            specs = [
-                ["email", s("archive_col_account", cfg_l), 26, "left", 10],
-                ["kind", s("archive_col_kind", cfg_l), 10, "left", 8],
-                ["marks", s("archive_col_marks", cfg_l), 12, "left", 2],
-                ["added", s("archive_col_added", cfg_l), 10, "left", 7],
-                ["quiet", s("archive_col_quiet", cfg_l), 12, "left", 10],
-                ["idle", s("archive_col_idle", cfg_l), 7, "right", 9],
-                ["archived", s("archive_col_archived", cfg_l), 10, "left", 3],
-                ["reason", s("archive_col_reason", cfg_l), 8, "left", 1],
+            t_lbls = [
+                (s("inactive_tab_shelved", cfg_l).format(n=len(inactive_shelved)), 0),
+                (s("inactive_tab_archived", cfg_l).format(n=len(inactive_archived)), 1),
             ]
+            tab_segs = [("  ", theme.text)]
+            for i, (lbl, ti) in enumerate(t_lbls):
+                if i:
+                    tab_segs.append(("  ", theme.text))
+                if ti == tab:
+                    tab_segs.append(("▌ " + lbl, theme.accent_bold))
+                else:
+                    tab_segs.append(("  " + lbl, theme.muted))
+            cv.segs(2, 0, tab_segs, right_pad=rpad)
+
+            if tab == 0:
+                specs = [
+                    ["email", s("archive_col_account", cfg_l), 26, "left", 10],
+                    ["added", s("archive_col_added", cfg_l), 10, "left", 7],
+                    ["quiet", s("archive_col_shelved", cfg_l), 12, "left", 10],
+                    ["idle", s("archive_col_idle", cfg_l), 8, "right", 9],
+                ]
+            else:
+                specs = [
+                    ["email", s("archive_col_account", cfg_l), 26, "left", 10],
+                    ["added", s("archive_col_added", cfg_l), 10, "left", 7],
+                    ["quiet", s("archive_col_quiet", cfg_l), 12, "left", 10],
+                    ["idle", s("archive_col_idle", cfg_l), 8, "right", 9],
+                    ["archived", s("archive_col_archived", cfg_l), 10, "left", 3],
+                    ["reason", s("archive_col_reason", cfg_l), 8, "left", 1],
+                ]
             avail = max(20, w - 2 - rpad)
 
             def _total(ix):
@@ -19194,45 +19326,37 @@ def run_tui():
                     return s("archive_reason_tui", cfg_l)
                 return rr or "—"
 
-            def _marks(r):
-                bits = []
-                if r.get("degraded_marks"):
-                    bits.append(s("archive_mark_degraded", cfg_l).format(
-                        n=int(r["degraded_marks"])))
-                if r.get("capacity_marks"):
-                    bits.append(s("archive_mark_capacity", cfg_l).format(
-                        n=int(r["capacity_marks"])))
-                if r.get("flagged_marks"):
-                    bits.append(s("archive_mark_flagged", cfg_l).format(
-                        n=int(r["flagged_marks"])))
-                if not bits and r.get("last_check_verdict") == "degraded":
-                    bits.append(s("archive_kind_degraded", cfg_l))
-                return " ".join(bits) if bits else "—"
-
             cv.clip_bounds = (4, h - 1)
-            for i, r in enumerate(rows[archived_scroll:archived_scroll + view_h]):
-                k_lbl, k_attr = _kind_info(str(r.get("kind") or "plain"))
+            for i, r in enumerate(rows[inactive_scroll:inactive_scroll + view_h]):
                 idle_txt = ("—" if r.get("idle_sec") is None
                             else _report_fmt_life(r.get("idle_sec")))
-                cells = [
-                    (str(r.get("email") or "-"), theme.text),
-                    (k_lbl, k_attr),
-                    (_marks(r), theme.warn if r.get("degraded_marks")
-                     or r.get("capacity_marks") or r.get("flagged_marks")
-                     else theme.muted),
-                    (_date(r.get("created_at")), theme.muted),
-                    (_date(r.get("quiet_at")), theme.text
-                     if r.get("quiet_at") is not None else theme.muted),
-                    (idle_txt, theme.text if r.get("idle_sec") is not None
-                     else theme.muted),
-                    (_date(r.get("archive_display_at")), theme.muted),
-                    (_reason(r), theme.muted),
-                ]
+                if tab == 0:
+                    cells = [
+                        (str(r.get("email") or "-"), theme.text),
+                        (_date(r.get("created_at")), theme.muted),
+                        (_date(r.get("shelved_at")), theme.text
+                         if r.get("shelved_at") is not None else theme.muted),
+                        (idle_txt, theme.text if r.get("idle_sec") is not None
+                         else theme.muted),
+                    ]
+                else:
+                    cells = [
+                        (str(r.get("email") or "-"), theme.text),
+                        (_date(r.get("created_at")), theme.muted),
+                        (_date(r.get("quiet_at")), theme.text
+                         if r.get("quiet_at") is not None else theme.muted),
+                        (idle_txt, theme.text if r.get("idle_sec") is not None
+                         else theme.muted),
+                        (_date(r.get("archive_display_at")), theme.muted),
+                        (_reason(r), theme.muted),
+                    ]
                 cv.segs(4 + i, 0, _table_segs(cells), right_pad=rpad)
             cv.clip_bounds = None
             if total == 0:
-                cv.safe(4, 0, "  " + s("archive_overlay_empty", cfg_l), theme.muted)
-            cv.scrollbar(4, h - 1, archived_scroll, view_h, total)
+                _empty = ("inactive_page_shelved_empty" if tab == 0
+                          else "inactive_page_archived_empty")
+                cv.safe(4, 0, "  " + s(_empty, cfg_l), theme.muted)
+            cv.scrollbar(4, h - 1, inactive_scroll, view_h, total)
             cv.keybar(h - 1, s("keys_overlay_archive", cfg_l))
             stdscr.refresh()
 
@@ -19899,12 +20023,12 @@ def run_tui():
                     active_reload["pending"] = False
                     _invalidate_quota_snapshot()
                     start_load(initial=False, force=True)
-            if archived_overlay:
+            if inactive_overlay:
                 try:
                     stdscr.timeout(-1)
                 except Exception:
                     pass
-                draw_archived_overlay()
+                draw_inactive_overlay()
                 ch = stdscr.getch()
                 if ch == -1:
                     continue
@@ -19913,33 +20037,45 @@ def run_tui():
                     continue
                 _hh, _ww = stdscr.getmaxyx()
                 _view = max(1, _hh - 5)
-                _maxs = max(0, len(archived_rows) - _view)
+                _rows = inactive_shelved if inactive_tab == 0 else inactive_archived
+                _maxs = max(0, len(_rows) - _view)
                 if ch in (27, ord("q")):
-                    archived_overlay = False
+                    inactive_overlay = False
                     _request_clear()
                     dirty = True
                     continue
-                if ch in (curses.KEY_DOWN, ord("j")):
-                    archived_scroll = min(_maxs, archived_scroll + 1)
+                if ch in (9, getattr(curses, "KEY_BTAB", -999),
+                          curses.KEY_RIGHT, ord("l"),
+                          curses.KEY_LEFT, ord("h")):
+                    inactive_tab = 1 - inactive_tab
+                    inactive_scroll = 0
+                elif ch == ord("1"):
+                    inactive_tab = 0
+                    inactive_scroll = 0
+                elif ch == ord("2"):
+                    inactive_tab = 1
+                    inactive_scroll = 0
+                elif ch in (curses.KEY_DOWN, ord("j")):
+                    inactive_scroll = min(_maxs, inactive_scroll + 1)
                 elif ch in (curses.KEY_UP, ord("k")):
-                    archived_scroll = max(0, archived_scroll - 1)
+                    inactive_scroll = max(0, inactive_scroll - 1)
                 elif ch == curses.KEY_NPAGE:
-                    archived_scroll = min(_maxs, archived_scroll + max(1, _hh - 6))
+                    inactive_scroll = min(_maxs, inactive_scroll + max(1, _hh - 6))
                 elif ch == curses.KEY_PPAGE:
-                    archived_scroll = max(0, archived_scroll - max(1, _hh - 6))
+                    inactive_scroll = max(0, inactive_scroll - max(1, _hh - 6))
                 elif ch == curses.KEY_HOME:
-                    archived_scroll = 0
+                    inactive_scroll = 0
                 elif ch == curses.KEY_END:
-                    archived_scroll = _maxs
+                    inactive_scroll = _maxs
                 elif ch == curses.KEY_MOUSE:
                     try:
                         _mid, _mx, _my, _mz, _mb = curses.getmouse()
                     except Exception:
                         _mb = 0
                     if _mb & curses.BUTTON4_PRESSED:
-                        archived_scroll = max(0, archived_scroll - 3)
+                        inactive_scroll = max(0, inactive_scroll - 3)
                     elif _mb & curses.BUTTON5_PRESSED:
-                        archived_scroll = min(_maxs, archived_scroll + 3)
+                        inactive_scroll = min(_maxs, inactive_scroll + 3)
                 dirty = True
                 continue
             if report_overlay:
@@ -20348,7 +20484,7 @@ def run_tui():
                                     tab_sel[active_tab] = _si
                                     if (active_tab == 0 and 0 <= _si < len(selectable)
                                             and selectable[_si].get("kind") == "archiveslot"):
-                                        _open_archived_overlay()
+                                        _open_inactive_overlay()
                                     break
                 continue
             if pending_del is not None:
@@ -20635,7 +20771,7 @@ def run_tui():
                 continue
             if row["kind"] == "archiveslot":
                 if ch in (32, curses.KEY_ENTER, 10, 13):
-                    _open_archived_overlay()
+                    _open_inactive_overlay()
                 continue
             if row["kind"] == "account":
                 q = row["q"]

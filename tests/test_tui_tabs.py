@@ -26,10 +26,13 @@ cas.CFG = cas.load_config()
 
 cas.slot_init("slot-01", email="a@example.test")
 cas.slot_init("slot-02", email="b@example.test")
+cas.slot_init("slot-03", email="c@example.test")
 cas._slot_set_active("slot-01")
 
-EMAILS = {"slot-01": "a@example.test", "slot-02": "b@example.test"}
-cas.official_providers = lambda: [("slot-01", "slot-01"), ("slot-02", "slot-02")]
+EMAILS = {"slot-01": "a@example.test", "slot-02": "b@example.test",
+          "slot-03": "c@example.test"}
+cas.official_providers = lambda: [("slot-01", "slot-01"), ("slot-02", "slot-02"),
+                                 ("slot-03", "slot-03")]
 cas.account_email = lambda pid, name="": EMAILS.get(pid, name or pid)
 cas.account_profile = lambda pid, name="": {
     "email": EMAILS.get(pid, ""), "plan": "plus", "login_at": "2026-12-19", "providers": 1}
@@ -47,6 +50,7 @@ cfg_path.write_text(json.dumps({
         "slot-02": {"enabled": False, "archived": True,
                     "archived_at": time.time() - 3600,
                     "archive_reason": "tui-x"},
+        "slot-03": {"shelved": True, "shelved_at": time.time() - 7200},
     },
 }, ensure_ascii=False), encoding="utf-8")
 
@@ -72,7 +76,12 @@ snapshot = {
          "plan": "Plus", "login_at": "2026-12-18T00:00:00Z", "providers": 1,
          "current": False, "ok": True, "five": 50.0, "seven": 50.0,
          "resets5": None, "resets7": None, "queried_at": now - 60,
-         "snap_state": "st_archived"}],
+         "snap_state": "st_archived"},
+        {"id": "slot-03", "name": "slot-03", "email": "c@example.test",
+         "plan": "Plus", "login_at": "2026-12-19T00:00:00Z", "providers": 1,
+         "current": False, "ok": True, "five": 70.0, "seven": 70.0,
+         "resets5": None, "resets7": None, "queried_at": now - 60,
+         "snap_state": "st_shelved"}],
 }
 cas.QUOTA_CACHE_FILE.write_text(json.dumps(snapshot, ensure_ascii=False), encoding="utf-8")
 cas.latest_check_marks = lambda: {"by_slot": {}, "by_email": {}, "latest": None, "count": 0}
@@ -274,18 +283,23 @@ assert not any("账号体检报表" in t for t in txts), \
     "e shortcut still jumps from Accounts to Report"
 print("TUI e-report shortcut removed OK")
 
-# 4) bottom archived placeholder opens the dedicated archived page
+# 4) bottom inactive placeholder opens two pages: shelved and archived
 snapshots = []
 rc = run_with([("WAIT", 0.4), (KEYS["KEY_END"], 0.0),
                (KEYS["KEY_UP"], 0.0), ("WAIT", 0.3),
                (KEYS["KEY_ENTER"], 0.0), ("WAIT", 0.4),
+               (9, 0.0), ("WAIT", 0.4),
                (ord("q"), 0.0), ("WAIT", 0.2), (ord("q"), 0.0), ("WAIT", 0.2)])
 assert rc == 0, rc
 txts = frames_text()
-assert any("已归档 1 个账号" in t for t in txts), "archived placeholder missing"
-assert any("已归档账号" in t and "b@example.test" in t and "降智 1" in t
-           and "标记 0" in t and "普通 0" in t and "状态分类" in t
-           and "添加" in t and "已静置" in t and "archive reason" not in t
-           for t in txts), "archived overlay missing fields"
-print("TUI archived page OK")
+assert any("未激活账号 2（静置 1 · 归档 1）" in t for t in txts), \
+    "inactive placeholder missing"
+assert any("未激活账号" in t and "c@example.test" in t
+           and "静置 1" in t and "归档 1" in t
+           and "添加" in t and "已静置" in t
+           and "状态分类" not in t for t in txts), "shelved page missing fields"
+assert any("未激活账号" in t and "b@example.test" in t
+           and "归档 1" in t and "原因" in t
+           and "状态分类" not in t for t in txts), "archived page missing fields"
+print("TUI inactive pages OK")
 print("TUI TAB TESTS PASSED")

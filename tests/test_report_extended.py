@@ -86,6 +86,9 @@ assert cohorts["全部"]["n"] == 3 and cohorts["全部"]["dead"] >= 2, cohorts
 assert d["overview"]["capacity"]["five"] > 0
 assert d["overview"]["today_usage_multiple"] >= 1.0
 assert "use_ratio" in d["overview"]
+assert d["overview"]["archived_status"] == {
+    "degraded": 1, "marked": 0, "plain": 0}, d["overview"]["archived_status"]
+assert d["long_stats"]["archived_status"] == d["overview"]["archived_status"]
 _adv = d["overview"].get("advice") or []
 assert any(a.get("kind") == "marked" and a.get("n") == 1 for a in _adv), _adv
 assert d["recent_checks"] and d["recent_checks"][0]["email"] == "two@example.com"
@@ -99,6 +102,7 @@ assert after_state.get("env_history"), "env_history not persisted"
 lines = cas._pool_report_lines(cas.CFG, days=30)
 text = "\n".join(x["text"] for x in lines)
 for needle in ("概览", "用量", "操作记录", "降级检测记录".replace("降级", "降智"),
-               "依赖/脚本更新前后对比", "加号存活分析", "加入", "存活", "†"):
+               "归档状态", "降智 1", "依赖/脚本更新前后对比", "加号存活分析",
+               "加入", "存活", "†"):
     assert needle in text, f"missing report section/marker: {needle}\n{text[:1200]}"
 print("report extended tests OK")

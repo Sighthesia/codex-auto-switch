@@ -232,15 +232,21 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   config/state/slots index are backed up to
   `STATE_DIR/backups/legacy-import-*`, and re-running is idempotent.
   Archived accounts report `st_archived` ("已归档") + a 归档 row in
-  `pool detail`/TUI detail. When archived accounts exist, the Accounts tab
-  bottom has an archived placeholder row (`已归档 N 个账号`, above the
-  add-account row) — Enter or
-  click opens the dedicated archived-accounts overlay (`_archived_accounts_data`,
-  `draw_archived_overlay`) listing archive-time status category
-  (降智/标记/普通: degraded marks or a pre-archive degraded check; any
-  capacity/flagged mark; no mark history), mark counts, added date,
-  shelved/archived date, idle duration, archived date and reason; scroll
-  keys + Esc/q close.
+  `pool detail`/TUI detail. When shelved or archived accounts exist, the
+  Accounts tab bottom has an inactive placeholder row
+  (`未激活账号 N（静置 s · 归档 a）`, above the add-account row) — Enter or
+  click opens the “未激活账号” overlay (`_inactive_accounts_data`,
+  `draw_inactive_overlay`) with two pages: 静置 (shelved, non-archived:
+  account/added/shelved date/idle duration) and 归档 (archived:
+  account/added/shelved or archived date/idle/archived date/reason);
+  Tab/←→/1/2 switch pages, scroll keys + Esc/q close. Degraded and archive
+  are kept separate there (no status-class column); the archived-at-archive
+  classification 降智/标记/普通 (`_archive_class_counts`: degraded marks or
+  a pre-archive degraded check; any capacity/flagged mark; no mark
+  history) is aggregated into `overview.archived_status` /
+  `long_stats.archived_status` and shown in the Accounts overview status
+  row (`归档状态 …`, last optional cell) and the Report 长期统计 row
+  `归档状态` (+ CLI overview status).
 - `account_backend: "slot"` dispatches `official_providers`,
   `current_provider_id`, `cc_quota`/`_live_quota_raw`, `account_email`/
   `account_profile`, `account_cfg_for` (slot.json `enabled`/disabled marks),
