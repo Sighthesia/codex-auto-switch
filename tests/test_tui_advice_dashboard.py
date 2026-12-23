@@ -119,9 +119,10 @@ MIXED = [
     mk_row("a6", False, True, 30.0, 30.0),
 ]
 HEALTHY = [mk_row("a1", True, True, 10.0, 20.0)]
+_future_reset = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(time.time() + 3600))
 EXHAUSTED = [
-    mk_row("a1", True, True, 100.0, 50.0, resets5="2026-12-22T23:59:00+08:00"),
-    mk_row("a2", False, True, 100.0, 50.0, resets5="2026-12-22T23:59:00+08:00"),
+    mk_row("a1", True, True, 100.0, 50.0, resets5=_future_reset),
+    mk_row("a2", False, True, 100.0, 50.0, resets5=_future_reset),
 ]
 
 KEYS = {"KEY_DOWN": 258, "KEY_UP": 259, "KEY_LEFT": 260, "KEY_RIGHT": 261,
@@ -293,7 +294,7 @@ assert "已启用" not in "\n".join(rows), "\n".join(rows[-4:])
 
 # ---- 3. Settings tab hosts account-ops + system/service rows -------------
 write_cfg("zh")
-rows = run_session(110, 34, [("WAIT", 0.3), (ord("2"), 0.05), ("WAIT", 0.1),
+rows = run_session(110, 34, [("WAIT", 0.3), (ord("4"), 0.05), ("WAIT", 0.1),
                              (KEYS["KEY_END"], 0.05), ("WAIT", 0.15),
                              (ord("q"), 0.0)])
 header = rows[0]
@@ -303,9 +304,9 @@ for piece in ("账号维护", "账号脚本", "系统与服务", "服务启停",
               "检查更新", "配置路径"):
     assert piece in text, (piece, text)
 assert "fake-relogin.py" in text, text
-# `3` is no longer a tab shortcut: pressing it keeps Settings open
-rows = run_session(110, 24, [("WAIT", 0.3), (ord("2"), 0.05), ("WAIT", 0.05),
-                             (ord("3"), 0.05), ("WAIT", 0.1), (ord("q"), 0.0)])
+# an unbound digit keeps Settings open
+rows = run_session(110, 24, [("WAIT", 0.3), (ord("4"), 0.05), ("WAIT", 0.05),
+                             (ord("5"), 0.05), ("WAIT", 0.1), (ord("q"), 0.0)])
 assert "系统与服务" in "\n".join(rows) or "切号与续跑" in "\n".join(rows), rows[0]
 
 # ---- 4. Narrow + English dashboard rendering ------------------------------

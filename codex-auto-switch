@@ -869,7 +869,7 @@ _STR = {
         "dash_adv_shelved": "{n} 个账号已静置",
         "dash_adv_pending": "{n} 个新增已暂停（Enter 继续）",
         "keys_account": [("Tab/1-4", "切页"), ("Enter", "切换"), ("a", "新增"), ("g/G", "重登录"), ("Space", "启停"), ("i", "详情"), ("p", "置顶"), ("←→", "优先级"),
-                         ("r/R", "刷新"), ("z", "静置"), ("x", "归档"), ("d/v", "检测"), ("e", "报表"), ("S", "会话"), ("L", "事件"), ("q", "退出")],
+                         ("r/R", "刷新"), ("z", "静置"), ("x", "归档"), ("d/v", "检测"), ("S", "会话"), ("L", "事件"), ("q", "退出")],
         "keys_account_expired": [("Tab/1-4", "切页"), ("g/G", "重登录"), ("a", "新增"), ("z", "静置"), ("Enter", "切换"), ("Space", "启停"), ("i", "详情"),
                                  ("p", "置顶"), ("←→", "优先级"), ("r/R", "刷新"), ("x", "归档"), ("d/v", "检测"),
                                  ("S", "会话"), ("L", "事件"), ("q", "退出")],
@@ -900,8 +900,121 @@ _STR = {
         "sess_tab_cur": "当前",
         "sess_tab_pull_failed": "拉取会话失败：{err}",
         "report_title": "账号体检报表",
+        "report_subtitle": "窗口 {days} 天 · 生成 {when}",
         "report_window_days": "窗口 {days} 天",
         "report_empty": "暂无账号可统计",
+        "report_card_live": "可用",
+        "report_card_dead": "废号",
+        "report_card_switches": "切号",
+        "report_card_pool": "池余量",
+        "report_card_week_plus": "本周 +{n}",
+        "report_card_sw_today": "今日 {n}",
+        "report_card_sw_week": "本周 {n}",
+        "report_card_sw_detail": "本月 {month} · 总 {total} · 今日用量 ≈{x}×",
+        "report_card_sw_detail_short": "月 {month} · 总 {total} · ≈{x}×",
+        "report_card_cap_five": "5h {v:.1f}窗",
+        "report_card_cap_seven": "周 {v:.1f}窗",
+        "report_card_pool_rec": "最早恢复 {when}",
+        "report_card_pool_rec_ratio": "最早恢复 {when} · 用复比 {r5:.1f}/{r7:.1f}",
+        "report_card_pool_rec_ratio_short": "恢复 {when} · 比{r5:.1f}/{r7:.1f}",
+        "report_card_pool_none": "最早恢复 —",
+        "report_advice_label": "建议",
+        "report_adv_empty": "池为空，没有可统计账号",
+        "report_adv_no_usable": "无可用账号",
+        "report_adv_no_usable_until": "无可用账号，最早 {when} 恢复",
+        "report_adv_switch_down": "当前账号不可用，建议切到 {email}（5h 剩 {best}%）",
+        "report_adv_switch_low": "当前 5h 剩 {cur}%，建议切到 {email}（{best}%）",
+        "report_adv_low_no_alt": "当前 5h 剩 {cur}%，暂无更优候选",
+        "report_adv_expired": "{n} 个账号登录失效，需重登录",
+        "report_adv_marked": "{n} 个账号降智/容量停用",
+        "report_adv_exhausted": "{n} 个账号额度用尽",
+        "report_adv_nodata": "{n} 个账号无数据",
+        "report_adv_shelved": "{n} 个账号静置",
+        "report_adv_ok": "池状态健康",
+        "report_adv_more": "另 {n} 项",
+        "report_dead_parts_expired": "失效 {n}",
+        "report_dead_parts_degraded": "降智 {n}",
+        "report_dead_parts_capacity": "容量 {n}",
+        "report_dead_parts_flagged": "标记 {n}",
+        "report_dead_parts_archived": "归档 {n}",
+        "report_dead_none": "无废号",
+        "report_sec_long": "长期统计",
+        "report_sec_survival": "加号存活分析",
+        "report_sec_ops": "操作记录",
+        "report_sec_env": "依赖 / 脚本变更对比",
+        "report_sec_groups": "分组统计",
+        "report_sec_risks": "风险与提示",
+        "report_sec_accounts": "逐账号",
+        "report_ops_meta": "最近记录",
+        "report_risk_meta": "观测，非因果",
+        "report_accounts_meta": "{n} 个账号",
+        "report_col_metric": "指标",
+        "report_col_today": "今日",
+        "report_col_week": "本周",
+        "report_col_month": "本月",
+        "report_col_total": "总",
+        "report_col_note": "备注",
+        "report_row_switches": "切号次数",
+        "report_row_adds": "加号数",
+        "report_row_dead": "废号数",
+        "report_sw_note": "自动 {a} · 手动 {m}",
+        "report_dead_note": "失效 {e} · 降智停用 {m} · 归档 {a}",
+        "report_history_since": "标记历史起始 {when}（更早的标记只有累计计数）",
+        "report_col_cohort": "窗口",
+        "report_col_n": "加号",
+        "report_col_dead_n": "废号",
+        "report_col_dead_rate": "废率",
+        "report_col_avg_life": "废号存活均值",
+        "report_col_med_life": "中位",
+        "report_col_alive_age": "存活至今均值",
+        "report_col_time": "时间",
+        "report_col_account": "账号",
+        "report_col_verdict": "结论",
+        "report_col_trigger": "触发",
+        "report_col_kind": "方式",
+        "report_ops_checks": "降智检测记录",
+        "report_ops_switches": "最近切号记录",
+        "report_ops_none": "无记录",
+        "report_ops_more": "… 另有 {n} 条",
+        "report_switch_auto": "自动",
+        "report_switch_manual": "手动",
+        "report_env_none": "暂无可比变更点（检测到版本/脚本变化后自动记录并对比）",
+        "report_env_snapshot": "快照",
+        "report_env_mtime": "文件时间",
+        "report_env_before_line": "前48h 标记 {m} · 切号 {sw} · 废 {d}",
+        "report_env_after_line": "后48h{partial} 标记 {m} · 切号 {sw} · 废 {d}",
+        "report_env_partial": "（未满窗）",
+        "report_group_iso": "隔离方式",
+        "report_group_exit": "出口",
+        "report_group_plan": "套餐",
+        "report_col_group": "分组",
+        "report_col_count": "数量",
+        "report_col_dead_short": "废号",
+        "report_col_marked": "标记",
+        "report_col_degraded": "降智",
+        "report_col_capacity": "容量",
+        "report_hints_title": "相关性提示",
+        "report_hint_shared_worse": "未隔离组废号 {sd}/{sn}，隔离组 {ld}/{ln}：旧共享环境可能被连带",
+        "report_hint_exit_all_dead": "出口 {exit} 的 {n} 个账号全部失效/停用：优先怀疑出口或环境被连带",
+        "report_waves_title": "连带标记",
+        "report_waves_none": "无（窗口内没有同期连带标记）",
+        "report_wave_summary": "{when} 起 {n} 个账号 · 跨度 {span}",
+        "report_wave_same_exit": " · 同一出口",
+        "report_col_status": "状态",
+        "report_col_iso": "隔离",
+        "report_col_marks": "降/容",
+        "report_col_switches": "切号",
+        "report_col_added": "加入",
+        "report_col_life": "存活",
+        "report_col_last_mark": "最近标记",
+        "report_iso_slot": "槽位",
+        "report_iso_shared": "共享",
+        "report_iso_missing": "槽位!",
+        "report_last_archived": "归档",
+        "report_last_shelved": "静置",
+        "report_accounts_none": "暂无账号",
+        "report_scope": "口径：废=失效+降智/容量/标记停用+归档；静置与人工停用不计废；存活列 † 为已废账号寿命（加入→废），其余为存活至今；同出口或同共享环境多账号同期被标记，视为被连带嫌疑",
+        "report_more": "… 另有 {n} 条",
     },
     "en": {
         "status_title": "CC Switch official accounts quota",
@@ -1133,7 +1246,7 @@ _STR = {
         "dash_adv_shelved": "{n} shelved",
         "dash_adv_pending": "{n} add(s) paused (Enter resume)",
         "keys_account": [("Tab/1-4", "tabs"), ("Enter", "switch"), ("a", "add"), ("g/G", "re-login"), ("Space", "toggle"), ("i", "detail"), ("p", "pin"), ("←→", "priority"),
-                         ("r/R", "refresh"), ("z", "shelve"), ("x", "archive"), ("d/v", "check"), ("e", "report"), ("S", "sessions"), ("L", "events"), ("q", "quit")],
+                         ("r/R", "refresh"), ("z", "shelve"), ("x", "archive"), ("d/v", "check"), ("S", "sessions"), ("L", "events"), ("q", "quit")],
         "keys_account_expired": [("Tab/1-4", "tabs"), ("g/G", "re-login"), ("a", "add"), ("z", "shelve"), ("Enter", "switch"), ("Space", "toggle"), ("i", "detail"),
                                  ("p", "pin"), ("←→", "priority"), ("r/R", "refresh"), ("x", "archive"),
                                  ("d/v", "check"), ("S", "sessions"), ("L", "events"), ("q", "quit")],
@@ -1142,7 +1255,7 @@ _STR = {
                                  ("d/v", "check"), ("S", "sessions"), ("L", "events"), ("q", "quit")],
         "keys_account_shelved": [("Tab/1-4", "tabs"), ("z/g", "unshelve"), ("a", "add"), ("Enter", "switch"), ("Space", "toggle"), ("i", "detail"),
                                  ("p", "pin"), ("←→", "priority"), ("r/R", "refresh"), ("x", "archive"),
-                                 ("d/v", "check"), ("e", "report"), ("S", "sessions"), ("L", "events"), ("q", "quit")],
+                                 ("d/v", "check"), ("S", "sessions"), ("L", "events"), ("q", "quit")],
         "keys_pending": [("Tab/1-4", "tabs"), ("Enter", "resume"), ("x", "remove"), ("q", "quit")],
         "keys_setting": [("Tab/1-4", "tabs"), ("Space/Enter", "toggle"), ("←→", "adjust"), ("r/R", "refresh"),
                          ("d/v", "check"), ("S", "sessions"), ("L", "events"), ("q", "quit")],
@@ -1164,8 +1277,121 @@ _STR = {
         "sess_tab_cur": "current",
         "sess_tab_pull_failed": "Pull failed: {err}",
         "report_title": "Account audit",
+        "report_subtitle": "{days}d window · generated {when}",
         "report_window_days": "{days}d window",
         "report_empty": "No accounts to audit",
+        "report_card_live": "Live",
+        "report_card_dead": "Dead",
+        "report_card_switches": "Switches",
+        "report_card_pool": "Pool",
+        "report_card_week_plus": "wk +{n}",
+        "report_card_sw_today": "today {n}",
+        "report_card_sw_week": "week {n}",
+        "report_card_sw_detail": "month {month} · total {total} · today ≈{x}×",
+        "report_card_sw_detail_short": "m{month} · all{total} · ≈{x}×",
+        "report_card_cap_five": "5h {v:.1f}win",
+        "report_card_cap_seven": "wk {v:.1f}win",
+        "report_card_pool_rec": "recovery {when}",
+        "report_card_pool_rec_ratio": "recovery {when} · ratio {r5:.1f}/{r7:.1f}",
+        "report_card_pool_rec_ratio_short": "rec {when} · r{r5:.1f}/{r7:.1f}",
+        "report_card_pool_none": "recovery —",
+        "report_advice_label": "Advice",
+        "report_adv_empty": "Pool is empty",
+        "report_adv_no_usable": "No usable accounts",
+        "report_adv_no_usable_until": "No usable accounts; earliest recovery {when}",
+        "report_adv_switch_down": "Current account unavailable; switch to {email} (5h left {best}%)",
+        "report_adv_switch_low": "Current 5h left {cur}%; switch to {email} ({best}%)",
+        "report_adv_low_no_alt": "Current 5h left {cur}%; no better candidate",
+        "report_adv_expired": "{n} login expired; re-login needed",
+        "report_adv_marked": "{n} degraded/capacity disabled",
+        "report_adv_exhausted": "{n} accounts exhausted",
+        "report_adv_nodata": "{n} accounts no data",
+        "report_adv_shelved": "{n} shelved",
+        "report_adv_ok": "Pool healthy",
+        "report_adv_more": "+{n} more",
+        "report_dead_parts_expired": "expired {n}",
+        "report_dead_parts_degraded": "degraded {n}",
+        "report_dead_parts_capacity": "capacity {n}",
+        "report_dead_parts_flagged": "flagged {n}",
+        "report_dead_parts_archived": "archived {n}",
+        "report_dead_none": "no dead accounts",
+        "report_sec_long": "Long-term stats",
+        "report_sec_survival": "Added-cohort survival",
+        "report_sec_ops": "Operations",
+        "report_sec_env": "Dependency / script changes",
+        "report_sec_groups": "Groups",
+        "report_sec_risks": "Risks & hints",
+        "report_sec_accounts": "Per account",
+        "report_ops_meta": "recent",
+        "report_risk_meta": "observed, not causal",
+        "report_accounts_meta": "{n} accounts",
+        "report_col_metric": "Metric",
+        "report_col_today": "today",
+        "report_col_week": "week",
+        "report_col_month": "month",
+        "report_col_total": "total",
+        "report_col_note": "note",
+        "report_row_switches": "switches",
+        "report_row_adds": "added",
+        "report_row_dead": "dead",
+        "report_sw_note": "auto {a} · manual {m}",
+        "report_dead_note": "expired {e} · auto-off {m} · archived {a}",
+        "report_history_since": "mark history since {when} (older marks only exist as counters)",
+        "report_col_cohort": "window",
+        "report_col_n": "n",
+        "report_col_dead_n": "dead",
+        "report_col_dead_rate": "rate",
+        "report_col_avg_life": "dead life avg",
+        "report_col_med_life": "median",
+        "report_col_alive_age": "alive avg",
+        "report_col_time": "time",
+        "report_col_account": "account",
+        "report_col_verdict": "verdict",
+        "report_col_trigger": "trigger",
+        "report_col_kind": "kind",
+        "report_ops_checks": "degrade-check records",
+        "report_ops_switches": "recent switches",
+        "report_ops_none": "none",
+        "report_ops_more": "… {n} more",
+        "report_switch_auto": "auto",
+        "report_switch_manual": "manual",
+        "report_env_none": "no comparable changes yet",
+        "report_env_snapshot": "snapshot",
+        "report_env_mtime": "file-time",
+        "report_env_before_line": "before48h marks {m} · switches {sw} · dead {d}",
+        "report_env_after_line": "after48h{partial} marks {m} · switches {sw} · dead {d}",
+        "report_env_partial": " (partial)",
+        "report_group_iso": "Isolation",
+        "report_group_exit": "Egress",
+        "report_group_plan": "Plan",
+        "report_col_group": "group",
+        "report_col_count": "n",
+        "report_col_dead_short": "dead",
+        "report_col_marked": "marked",
+        "report_col_degraded": "degr",
+        "report_col_capacity": "cap",
+        "report_hints_title": "Correlation hints",
+        "report_hint_shared_worse": "un-isolated dead {sd}/{sn} vs isolated {ld}/{ln}: shared legacy env likely correlated",
+        "report_hint_exit_all_dead": "all {n} accounts on egress {exit} are dead: suspect egress correlation",
+        "report_waves_title": "Correlated marks",
+        "report_waves_none": "none in window",
+        "report_wave_summary": "{when} · {n} accounts over {span}",
+        "report_wave_same_exit": " · same egress",
+        "report_col_status": "status",
+        "report_col_iso": "iso",
+        "report_col_marks": "d/c",
+        "report_col_switches": "sw",
+        "report_col_added": "added",
+        "report_col_life": "life",
+        "report_col_last_mark": "last mark",
+        "report_iso_slot": "slot",
+        "report_iso_shared": "shared",
+        "report_iso_missing": "slot!",
+        "report_last_archived": "archived",
+        "report_last_shelved": "shelved",
+        "report_accounts_none": "no accounts",
+        "report_scope": "Scope: dead = expired + degraded/capacity/flagged-off + archived; shelved/manual-disable are not dead; life † = dead lifespan (added→dead), else alive age; same-egress/same-shared-env marks in one window are collateral suspicion",
+        "report_more": "… {n} more",
     },
 }
 
@@ -12592,6 +12818,7 @@ def _pool_report_data(cfg, st=None, days=30, now=None):
     _cap5 = _cap7 = 0.0
     _cur_used5 = 0.0
     _earliest = None
+    _r5u = _r5e = _r7u = _r7e = 0.0
     for _q in results:
         if not isinstance(_q, dict):
             continue
@@ -12607,6 +12834,24 @@ def _pool_report_data(cfg, st=None, days=30, now=None):
                 _cap7 += max(0.0, 100.0 - float(_q.get("seven") or 0)) / 100.0
             if _q.get("current"):
                 _cur_used5 = float(_q.get("five") or 0) / 100.0
+            for _uk, _rk, _dur, _acc in (("five", "resets5", 5 * 3600, "5"),
+                                         ("seven", "resets7", 7 * 86400, "7")):
+                if _q.get(_uk) is None or not _q.get(_rk):
+                    continue
+                _rdt = parse_iso(_q.get(_rk))
+                if _rdt is None:
+                    continue
+                try:
+                    _el = max(0.02, min(1.0, (now - (_rdt.timestamp() - _dur)) / _dur))
+                except (TypeError, ValueError, OSError):
+                    continue
+                _uf = max(0.0, min(100.0, float(_q[_uk]))) / 100.0
+                if _acc == "5":
+                    _r5u += _uf
+                    _r5e += _el
+                else:
+                    _r7u += _uf
+                    _r7e += _el
         try:
             _at, _why = _account_recovery_at(_q, _acfg, now)
             if _at and _at > now and (_earliest is None or _at < _earliest):
@@ -12633,7 +12878,9 @@ def _pool_report_data(cfg, st=None, days=30, now=None):
                 g["capacity"] += 1
             if r["status"] == "exhausted":
                 g["exhausted"] += 1
-            if (r["degraded_marks"] + r["capacity_marks"]) and r["status"] != "archived":
+            if r["status"] != "archived" and (
+                    (r["degraded_marks"] + r["capacity_marks"]) > 0
+                    or r["status"] in ("degraded", "capacity", "flagged_off")):
                 g["marked"] += 1
         return sorted(out.values(), key=lambda g: (-g["n"], g["key"]))
 
@@ -12722,6 +12969,75 @@ def _pool_report_data(cfg, st=None, days=30, now=None):
         _conc_now = _degrade_concurrency_status(cfg)
     except Exception:
         _conc_now = {}
+    _use_ratio = None
+    if _r5e > 0 or _r7e > 0:
+        _use_ratio = {
+            "five": round((_r5u / _r5e) if _r5e > 0 else 0.0, 2),
+            "seven": round((_r7u / _r7e) if _r7e > 0 else 0.0, 2),
+        }
+    # Actionable audit advice (localized in the TUI renderer from codes).
+    _advice = []
+    if not rows:
+        _advice.append({"kind": "empty"})
+    else:
+        if totals.get("live", 0) == 0:
+            if _earliest:
+                _advice.append({"kind": "no_usable_until",
+                                "when": _ts_to_iso(_earliest)})
+            else:
+                _advice.append({"kind": "no_usable"})
+        _cur_q = next((q for q in results
+                       if isinstance(q, dict) and q.get("current")), None)
+        if _cur_q is not None:
+            _cur_row = by_pid.get(str(_cur_q.get("id")))
+            _cur_rem = (max(0.0, 100.0 - float(_cur_q.get("five") or 0))
+                        if _cur_q.get("ok") and _cur_q.get("five") is not None else None)
+            _best = next((c for c in (cands or [])
+                          if isinstance(c, dict)
+                          and str(c.get("id")) != str(_cur_q.get("id"))), None)
+            _best_rem = (max(0.0, 100.0 - float(_best.get("five") or 0))
+                         if (_best is not None and _best.get("five") is not None) else None)
+            if (_cur_row and _cur_row["status"] != "live"
+                    and _best is not None and _best_rem is not None):
+                _advice.append({
+                    "kind": "switch_down",
+                    "email": _best.get("email") or account_email(
+                        str(_best.get("id") or ""), _best.get("name", "")),
+                    "best": int(round(_best_rem)),
+                })
+            elif (_cur_row and _cur_row["status"] == "live"
+                  and _cur_rem is not None and _cur_rem <= 20):
+                _best5 = (max((c for c in (cands or []) if isinstance(c, dict)),
+                              key=lambda c: 100.0 - float(c.get("five") or 0),
+                              default=None) if cands else None)
+                _b5_rem = (max(0.0, 100.0 - float(_best5.get("five") or 0))
+                           if (_best5 is not None and _best5.get("five") is not None) else -1.0)
+                if (_best5 is not None and _b5_rem >= _cur_rem + 5
+                        and str(_best5.get("id")) != str(_cur_q.get("id"))):
+                    _advice.append({
+                        "kind": "switch_low",
+                        "email": _best5.get("email") or account_email(
+                            str(_best5.get("id") or ""), _best5.get("name", "")),
+                        "cur": int(round(_cur_rem)), "best": int(round(_b5_rem)),
+                    })
+                else:
+                    _advice.append({"kind": "low_no_alt",
+                                    "cur": int(round(_cur_rem))})
+        if totals.get("expired"):
+            _advice.append({"kind": "expired", "n": totals["expired"]})
+        _marked = (int(totals.get("degraded") or 0)
+                   + int(totals.get("capacity") or 0)
+                   + int(totals.get("flagged_off") or 0))
+        if _marked:
+            _advice.append({"kind": "marked", "n": _marked})
+        if totals.get("exhausted"):
+            _advice.append({"kind": "exhausted", "n": totals["exhausted"]})
+        if totals.get("nodata"):
+            _advice.append({"kind": "nodata", "n": totals["nodata"]})
+        if totals.get("shelved"):
+            _advice.append({"kind": "shelved", "n": totals["shelved"]})
+        if not _advice:
+            _advice.append({"kind": "ok"})
     _overview = {
         "capacity": {"five": round(_cap5, 2), "seven": round(_cap7, 2)},
         "today_usage_multiple": round(
@@ -12730,6 +13046,8 @@ def _pool_report_data(cfg, st=None, days=30, now=None):
         "earliest_recovery": _ts_to_iso(_earliest) if _earliest else None,
         "current_used5_pct": round(_cur_used5 * 100.0, 1),
         "degrade_concurrency": _conc_now,
+        "use_ratio": _use_ratio,
+        "advice": _advice,
     }
     return {
         "generated_at": now, "days": days,
@@ -12781,7 +13099,7 @@ def _pool_report_lines(cfg, days=30, st=None):
          if zh else
          f"Account audit · {d['days']}d window · {_fmt_detail_ts(d['generated_at'])}"),
         "accent_bold")
-    add((f"合计 {t['all']} · 可用 {t['live']} · 废 {t['dead']}"
+    add((f"合计 {t['all']} · 可用 {t['live']} · 废号 {t['dead']}"
          f"（失效 {t['expired']}·降智 {t['degraded']}·容量 {t['capacity']}"
          f"·标记 {t['flagged_off']}·归档 {t['archived']}）"
          f" · 静置 {t['shelved']} · 额度用尽 {t['exhausted']}"
@@ -12806,7 +13124,7 @@ def _pool_report_lines(cfg, days=30, st=None):
     add("概览" if zh else "Overview", "accent_bold")
     _status_bits = [
         f"可用 {t['live']}/{t['all']}",
-        f"废 {t['dead']}（失效 {t['expired']}·降智 {t['degraded']}·容量 {t['capacity']}"
+        f"废号 {t['dead']}（失效 {t['expired']}·降智 {t['degraded']}·容量 {t['capacity']}"
         f"·标记 {t['flagged_off']}·归档 {t['archived']}）",
         f"静置 {t['shelved']}", f"无数据 {t['nodata']}", f"停用 {t['disabled']}",
         f"加号 周{_lad.get('week', 0)}/总{_lad.get('total', 0)}",
@@ -12893,7 +13211,7 @@ def _pool_report_lines(cfg, days=30, st=None):
         add("")
         add("加号存活分析（最近加号 → 存活时长）" if zh
             else "Added-cohort survival (recent additions)", "accent_bold")
-        add((f"  {pad_disp('窗口', 8)} {_rjust_disp('加号', 5)} {_rjust_disp('废', 5)}"
+        add((f"  {pad_disp('窗口', 8)} {_rjust_disp('加号', 5)} {_rjust_disp('废号', 5)}"
              f" {_rjust_disp('废率', 6)} {_rjust_disp('废号存活均值', 13)}"
              f" {_rjust_disp('中位', 8)} {_rjust_disp('存活至今均值', 12)}" if zh else
              f"  {pad_disp('window', 8)} {_rjust_disp('n', 5)} {_rjust_disp('dead', 5)}"
@@ -12963,15 +13281,14 @@ def _pool_report_lines(cfg, days=30, st=None):
         add(title, "accent_bold")
         head = (f"{pad_disp('分组' if zh else 'group', 26)} "
                 f"{pad_disp('数量' if zh else 'n', 6)}"
-                f"{pad_disp('废' if zh else 'dead', 6)}"
+                f"{pad_disp('废号' if zh else 'dead', 6)}"
                 f"{pad_disp('标记' if zh else 'marked', 8)}"
-                f"{pad_disp('降智' if zh else 'degr', 8)}"
-                f"{'容量' if zh else 'cap'}")
+                f"{'降智' if zh else 'degr'}")
         add(head, "muted")
         for g in groups:
             add(f"{pad_disp(trunc_disp(str(g['label']), 25), 26)} "
                 f"{g['n']:>6}{g['dead']:>6}{g['marked']:>8}"
-                f"{g['degraded']:>8}{g['capacity']:>5}",
+                f"{g['degraded']:>8}",
                 "warn" if g["dead"] else "text")
 
     _group_block("隔离方式" if zh else "Isolation", d["groups_iso"])
@@ -16065,29 +16382,708 @@ def run_tui():
             except Exception:
                 pass
 
-        def _reload_report_lines():
-            nonlocal report_lines, report_loaded, message
+        def _reload_report_data():
+            nonlocal report_data, report_loaded, message
             cfg_l = _cfg_now()
             try:
-                report_lines = _pool_report_lines(cfg_l, days=30)
-                report_loaded = True
+                report_data = _pool_report_data(cfg_l, days=30)
             except Exception as e:
-                report_lines = [{"text": f"{type(e).__name__}: {e}"[:160], "tone": "err"}]
-                report_loaded = True
+                report_data = {"_error": f"{type(e).__name__}: {e}"[:160]}
+            report_loaded = True
 
-        def _report_rendered_rows(width):
-            """Wrap report lines to the terminal display width for the tab view."""
+        def _report_rendered_rows(cfg_l, width):
+            """Build the structured Report tab view (KPI card dashboard +
+            aligned, width-adaptive audit sections) from cached report data."""
+            zh = _ui_lang_code(cfg_l) == "zh"
+            avail = max(20, int(width) - 2)
+            d = report_data or {}
+            if d.get("_error"):
+                return [[("  " + trunc_disp(str(d["_error"]), max(4, avail - 2)),
+                          theme.err)]]
             rows = []
-            maxw = max(20, int(width) - 2)
-            for ln in report_lines:
-                text = str((ln or {}).get("text") or "")
-                tone = (ln or {}).get("tone") or "text"
-                if not text:
-                    rows.append({"text": "", "tone": tone, "src": ln})
-                    continue
-                for i, part in enumerate(_wrap_disp(text, maxw)):
-                    rows.append({"text": part if i == 0 else ("  " + part),
-                                 "tone": tone, "src": ln})
+
+            def add_line(segs):
+                rows.append(segs)
+
+            def blank():
+                rows.append([])
+
+            def _clip(segs, maxw):
+                out = []
+                left = max(0, int(maxw))
+                for txt, attr in segs or []:
+                    if left <= 0:
+                        break
+                    t = str(txt or "")
+                    if not t:
+                        continue
+                    tw = _disp_width(t)
+                    if tw <= left:
+                        out.append((t, attr))
+                        left -= tw
+                    else:
+                        t = trunc_disp(t, left)
+                        if t:
+                            out.append((t, attr))
+                            left -= _disp_width(t)
+                        break
+                return out, max(0, int(maxw) - left)
+
+            def _compact_ts(val):
+                try:
+                    return time.strftime("%m-%d %H:%M", time.localtime(float(val)))
+                except (TypeError, ValueError, OSError):
+                    return str(val or "-")
+
+            def _section(title, meta=""):
+                segs = [("▍ ", theme.accent_bold), (title, theme.accent_bold)]
+                used = 2 + _disp_width(title)
+                meta_s = ("  " + meta) if meta else ""
+                mw = _disp_width(meta_s)
+                if meta_s and used + mw + 2 <= avail:
+                    segs.append((meta_s, theme.muted))
+                    used += mw
+                fill = avail - used
+                if fill > 1:
+                    segs.append((" " + "─" * (fill - 1), theme.muted))
+                return segs
+
+            def _subhead(title):
+                add_line([("  " + title, theme.accent)])
+
+            def _table_cols(specs):
+                idxs = list(range(len(specs)))
+
+                def total(ix):
+                    return 2 + sum(specs[i][1] for i in ix) + max(0, len(ix) - 1)
+
+                while len(idxs) > 1 and total(idxs) > avail:
+                    drop = min(idxs, key=lambda i: (specs[i][3], -i))
+                    idxs.remove(drop)
+                return idxs
+
+            def _table_line(cells, idxs, specs):
+                segs = [("  ", theme.text)]
+                for n, i in enumerate(idxs):
+                    if n:
+                        segs.append((" ", theme.text))
+                    text, attr = cells[i]
+                    w = specs[i][1]
+                    t = trunc_disp(str(text), w)
+                    pad = max(0, w - _disp_width(t))
+                    if specs[i][2] == "right":
+                        if pad:
+                            segs.append((" " * pad, theme.text))
+                        segs.append((t, attr))
+                    else:
+                        segs.append((t, attr))
+                        if pad:
+                            segs.append((" " * pad, theme.text))
+                return segs
+
+            def _render_table(specs, header_cells, data_rows):
+                idxs = _table_cols(specs)
+                add_line(_table_line(header_cells, idxs, specs))
+                for cells in data_rows:
+                    add_line(_table_line(cells, idxs, specs))
+
+            # ---- Overview KPI cards ----
+            t = d.get("totals") or {}
+            all_n = int(t.get("all") or 0)
+            live_n = int(t.get("live") or 0)
+            dead_n = int(t.get("dead") or 0)
+            exhausted_n = int(t.get("exhausted") or 0)
+            pct = (100.0 * live_n / all_n) if all_n else 0.0
+            ls = d.get("long_stats") or {}
+            lsw = ls.get("switches") or {}
+            lad = ls.get("adds") or {}
+            lde = ls.get("dead") or {}
+            ov = d.get("overview") or {}
+            cap = ov.get("capacity") or {}
+            rec = ov.get("earliest_recovery")
+            ratio = ov.get("use_ratio")
+
+            ncols = 2 if avail >= 72 else 1
+            gap = 2
+            card_w = max(20, (avail - gap * (ncols - 1)) // ncols)
+            inner_w = max(1, card_w - 4)
+
+            def card_top(title, attr):
+                title = trunc_disp(title, max(1, card_w - 7))
+                fill = max(0, card_w - 5 - _disp_width(title))
+                return [("╭─ ", theme.muted), (title, attr), (" ", theme.muted),
+                        ("─" * fill, theme.muted), ("╮", theme.muted)]
+
+            def card_bottom():
+                return [("╰" + "─" * max(0, card_w - 2) + "╯", theme.muted)]
+
+            def card_line(left, right):
+                right = list(right or [])
+                rw = sum(_disp_width(x) for x, _a in right)
+                if rw > inner_w:
+                    right, rw = _clip(right, inner_w)
+                lmax = max(0, inner_w - rw - (1 if rw and inner_w > rw else 0))
+                left, lw = _clip(left, lmax)
+                gapw = max(0, inner_w - lw - rw)
+                segs = [("│ ", theme.muted)] + left
+                if gapw:
+                    segs.append((" " * gapw, theme.text))
+                segs += right
+                segs.append((" │", theme.muted))
+                return segs
+
+            def card_fill(content):
+                content, cw = _clip(content, inner_w)
+                segs = [("│ ", theme.muted)] + content
+                if inner_w - cw > 0:
+                    segs.append((" " * (inner_w - cw), theme.text))
+                segs.append((" │", theme.muted))
+                return segs
+
+            def live_bar(_w):
+                if all_n <= 0:
+                    return [("░" * inner_w, theme.muted)]
+                other = max(0, all_n - live_n - exhausted_n - dead_n)
+                groups = [(live_n, "█", theme.ok), (exhausted_n, "█", theme.warn),
+                          (dead_n, "█", theme.err), (other, "░", theme.muted)]
+                segs = []
+                cum = prev = 0
+                for idx, (n, ch, attr) in enumerate(groups):
+                    cum += n
+                    end = inner_w if idx == len(groups) - 1 else int(inner_w * cum / max(1, all_n))
+                    cnt = max(0, end - prev)
+                    if cnt:
+                        segs.append((ch * cnt, attr))
+                    prev = end
+                return segs
+
+            _dled_week = int(lde.get("week") or 0)
+            dead_parts = []
+            for _k, _lk in (("expired", "report_dead_parts_expired"),
+                            ("degraded", "report_dead_parts_degraded"),
+                            ("capacity", "report_dead_parts_capacity"),
+                            ("flagged_off", "report_dead_parts_flagged"),
+                            ("archived", "report_dead_parts_archived")):
+                _v = int(t.get(_k) or 0)
+                if _v:
+                    dead_parts.append(s(_lk, cfg_l).format(n=_v))
+            dead_line2 = [(" · ".join(dead_parts), theme.text)] if dead_parts else [
+                (s("report_dead_none", cfg_l), theme.muted)]
+
+            def sw_line2(_w):
+                args = dict(month=int(lsw.get("month") or 0),
+                            total=int(lsw.get("total") or 0),
+                            x=float(ov.get("today_usage_multiple") or 0))
+                variants = [s("report_card_sw_detail", cfg_l).format(**args),
+                            s("report_card_sw_detail_short", cfg_l).format(**args)]
+                txt = variants[-1]
+                for v in variants:
+                    if _disp_width(v) <= inner_w:
+                        txt = v
+                        break
+                return [(txt, theme.muted)]
+
+            def pool_line2(_w):
+                if not rec:
+                    return [(s("report_card_pool_none", cfg_l), theme.muted)]
+                when = short_reset(rec, cfg_l)
+                if ratio:
+                    r5 = float(ratio.get("five") or 0)
+                    r7 = float(ratio.get("seven") or 0)
+                    variants = [
+                        s("report_card_pool_rec_ratio", cfg_l).format(
+                            when=when, r5=r5, r7=r7),
+                        s("report_card_pool_rec_ratio_short", cfg_l).format(
+                            when=when, r5=r5, r7=r7),
+                        s("report_card_pool_rec", cfg_l).format(when=when),
+                    ]
+                    txt = variants[0]
+                    for v in variants:
+                        if _disp_width(v) <= inner_w:
+                            txt = v
+                            break
+                    if _disp_width(txt) > inner_w:
+                        txt = trunc_disp(txt, inner_w)
+                    return [(txt, theme.muted)]
+                txt = s("report_card_pool_rec", cfg_l).format(when=when)
+                return [(txt, theme.muted)]
+
+            cards = [
+                {"title": s("report_card_live", cfg_l),
+                 "tattr": theme.ok if live_n > 0 else (theme.err if all_n else theme.muted),
+                 "l1l": [(f"{live_n}/{all_n}", theme.ok_bold if live_n > 0 else (theme.err_bold if all_n else theme.muted))],
+                 "l1r": [(f"{pct:.0f}%", theme.muted)],
+                 "line2": lambda _w: live_bar(_w)},
+                {"title": s("report_card_dead", cfg_l),
+                 "tattr": theme.err if dead_n > 0 else theme.muted,
+                 "l1l": [(str(dead_n), theme.err_bold if dead_n > 0 else theme.muted)],
+                 "l1r": [(s("report_card_week_plus", cfg_l).format(n=_dled_week),
+                          theme.warn if _dled_week > 0 else theme.muted)],
+                 "line2": lambda _w: dead_line2},
+                {"title": s("report_card_switches", cfg_l),
+                 "tattr": theme.accent_bold,
+                 "l1l": [(s("report_card_sw_today", cfg_l).format(
+                     n=int(lsw.get("today") or 0)), theme.accent_bold)],
+                 "l1r": [(s("report_card_sw_week", cfg_l).format(
+                     n=int(lsw.get("week") or 0)), theme.text)],
+                 "line2": sw_line2},
+                {"title": s("report_card_pool", cfg_l),
+                 "tattr": theme.accent_bold,
+                 "l1l": [(s("report_card_cap_five", cfg_l).format(
+                     v=float(cap.get("five") or 0)), theme.accent_bold)],
+                 "l1r": [(s("report_card_cap_seven", cfg_l).format(
+                     v=float(cap.get("seven") or 0)), theme.text)],
+                 "line2": pool_line2},
+            ]
+            card_blocks = []
+            for c in cards:
+                card_blocks.append([
+                    card_top(c["title"], c["tattr"]),
+                    card_line(c["l1l"], c["l1r"]),
+                    card_fill(c["line2"](inner_w)),
+                    card_bottom(),
+                ])
+            if ncols == 1:
+                for blk in card_blocks:
+                    rows.extend(blk)
+            else:
+                for i in range(0, len(card_blocks), ncols):
+                    grp = card_blocks[i:i + ncols]
+                    for r in range(4):
+                        segs = []
+                        for ci, blk in enumerate(grp):
+                            if ci:
+                                segs.append((" " * gap, theme.text))
+                            segs.extend(blk[r])
+                        rows.append(segs)
+
+            # ---- Advice line ----
+            def _advice_view(item):
+                kind = str(item.get("kind") or "")
+                if kind == "empty":
+                    return "＋", s("report_adv_empty", cfg_l), theme.accent
+                if kind == "no_usable":
+                    return "✕", s("report_adv_no_usable", cfg_l), theme.err_bold
+                if kind == "no_usable_until":
+                    when = short_reset(item.get("when"), cfg_l)
+                    return "✕", s("report_adv_no_usable_until", cfg_l).format(
+                        when=when), theme.err_bold
+                if kind == "switch_down":
+                    return "↪", s("report_adv_switch_down", cfg_l).format(
+                        email=item.get("email") or "-",
+                        best=int(item.get("best") or 0)), theme.warn_bold
+                if kind == "switch_low":
+                    return "↪", s("report_adv_switch_low", cfg_l).format(
+                        email=item.get("email") or "-",
+                        cur=int(item.get("cur") or 0),
+                        best=int(item.get("best") or 0)), theme.warn_bold
+                if kind == "low_no_alt":
+                    return "!", s("report_adv_low_no_alt", cfg_l).format(
+                        cur=int(item.get("cur") or 0)), theme.warn
+                if kind == "expired":
+                    return "✕", s("report_adv_expired", cfg_l).format(
+                        n=int(item.get("n") or 0)), theme.err
+                if kind == "marked":
+                    return "○", s("report_adv_marked", cfg_l).format(
+                        n=int(item.get("n") or 0)), theme.warn
+                if kind == "exhausted":
+                    return "!", s("report_adv_exhausted", cfg_l).format(
+                        n=int(item.get("n") or 0)), theme.warn
+                if kind == "nodata":
+                    return "!", s("report_adv_nodata", cfg_l).format(
+                        n=int(item.get("n") or 0)), theme.warn
+                if kind == "shelved":
+                    return "◌", s("report_adv_shelved", cfg_l).format(
+                        n=int(item.get("n") or 0)), theme.muted
+                return "✓", s("report_adv_ok", cfg_l), theme.ok
+
+            adv_list = ov.get("advice") or []
+            if adv_list:
+                lbl = s("report_advice_label", cfg_l)
+                lbl_w = max(6, _disp_width(lbl) + 2)
+                indent = 2 + lbl_w
+                max_text = max(8, avail - indent)
+                shown = adv_list[:4]
+                for ai, item in enumerate(shown):
+                    icon, txt, attr = _advice_view(item)
+                    for ci, chunk in enumerate(_wrap_disp(icon + " " + txt, max_text)):
+                        segs = [("  ", theme.text)]
+                        if ai == 0 and ci == 0:
+                            segs.append((pad_disp(lbl, lbl_w), theme.accent_bold))
+                        else:
+                            segs.append((" " * lbl_w, theme.text))
+                        segs.append((chunk, attr))
+                        add_line(segs)
+                if len(adv_list) > len(shown):
+                    add_line([(" " * indent, theme.text),
+                              (s("report_adv_more", cfg_l).format(
+                                  n=len(adv_list) - len(shown)), theme.muted)])
+
+            # ---- Long-term stats ----
+            if ls:
+                blank()
+                add_line(_section(s("report_sec_long", cfg_l)))
+                sw_note = s("report_sw_note", cfg_l).format(
+                    a=int(lsw.get("today_auto") or 0),
+                    m=int(lsw.get("today_manual") or 0))
+                dead_note = s("report_dead_note", cfg_l).format(
+                    e=int(lde.get("expired") or 0),
+                    m=int(lde.get("marked") or 0),
+                    a=int(lde.get("archived") or 0))
+                note_w = max(10, avail - (2 + 12 + 6 * 4 + 5))
+                specs = [
+                    (s("report_col_metric", cfg_l), 12, "left", 5),
+                    (s("report_col_today", cfg_l), 6, "right", 2),
+                    (s("report_col_week", cfg_l), 6, "right", 3),
+                    (s("report_col_month", cfg_l), 6, "right", 4),
+                    (s("report_col_total", cfg_l), 6, "right", 5),
+                    (s("report_col_note", cfg_l), note_w, "left", 1),
+                ]
+                header = [(sp[0], theme.muted) for sp in specs]
+                d_tone = (theme.err if int(lde.get("expired") or 0)
+                          else (theme.warn if int(lde.get("total") or 0) else theme.muted))
+                data_rows = [
+                    [(s("report_row_switches", cfg_l), theme.text),
+                     (str(int(lsw.get("today") or 0)), theme.text),
+                     (str(int(lsw.get("week") or 0)), theme.text),
+                     (str(int(lsw.get("month") or 0)), theme.text),
+                     (str(int(lsw.get("total") or 0)), theme.text),
+                     (sw_note, theme.muted)],
+                    [(s("report_row_adds", cfg_l), theme.text),
+                     ("-", theme.muted),
+                     (str(int(lad.get("week") or 0)), theme.text),
+                     (str(int(lad.get("month") or 0)), theme.text),
+                     (str(int(lad.get("total") or 0)), theme.text),
+                     ("", theme.muted)],
+                    [(s("report_row_dead", cfg_l), d_tone),
+                     ("-", theme.muted),
+                     (str(int(lde.get("week") or 0)), d_tone),
+                     (str(int(lde.get("month") or 0)), d_tone),
+                     (str(int(lde.get("total") or 0)), d_tone),
+                     (dead_note, theme.muted)],
+                ]
+                _render_table(specs, header, data_rows)
+                if d.get("history_since"):
+                    _txt = s("report_history_since", cfg_l).format(
+                        when=_fmt_detail_ts(d["history_since"]))
+                    for part in _wrap_disp(_txt, max(8, avail - 2)):
+                        add_line([("  " + part, theme.muted)])
+
+            # ---- Groups ----
+            groups = (("report_group_iso", d.get("groups_iso") or []),
+                      ("report_group_exit", d.get("groups_exit") or []),
+                      ("report_group_plan", d.get("groups_plan") or []))
+            if any(g for _k, g in groups):
+                blank()
+                add_line(_section(s("report_sec_groups", cfg_l)))
+                specs = [
+                    (s("report_col_group", cfg_l), 26, "left", 5),
+                    (s("report_col_count", cfg_l), 6, "right", 4),
+                    (s("report_col_dead_short", cfg_l), 6, "right", 5),
+                    (s("report_col_marked", cfg_l), 8, "right", 3),
+                    (s("report_col_degraded", cfg_l), 8, "right", 2),
+                ]
+                idxs = _table_cols(specs)
+                add_line(_table_line([(sp[0], theme.muted) for sp in specs], idxs, specs))
+                for title_key, glist in groups:
+                    _subhead(s(title_key, cfg_l))
+                    for g in glist:
+                        dnum = int(g.get("dead") or 0)
+                        mnum = int(g.get("marked") or 0)
+                        gnum = int(g.get("degraded") or 0)
+                        cells = [
+                            (str(g.get("label") or "-"), theme.text),
+                            (str(int(g.get("n") or 0)), theme.text),
+                            (str(dnum), theme.err if dnum else theme.text),
+                            (str(mnum), theme.warn if mnum else theme.muted),
+                            (str(gnum), theme.err if gnum else theme.muted),
+                        ]
+                        add_line(_table_line(cells, idxs, specs))
+
+            # ---- Added-cohort survival ----
+            cohorts = ((d.get("survival") or {}).get("cohorts")) or []
+            if cohorts:
+                blank()
+                add_line(_section(s("report_sec_survival", cfg_l)))
+                specs = [
+                    (s("report_col_cohort", cfg_l), 8, "left", 5),
+                    (s("report_col_n", cfg_l), 5, "right", 4),
+                    (s("report_col_dead_n", cfg_l), 5, "right", 5),
+                    (s("report_col_dead_rate", cfg_l), 6, "right", 3),
+                    (s("report_col_avg_life", cfg_l), 13, "right", 2),
+                    (s("report_col_med_life", cfg_l), 8, "right", 2),
+                    (s("report_col_alive_age", cfg_l), 12, "right", 1),
+                ]
+                header = [(sp[0], theme.muted) for sp in specs]
+                data_rows = []
+                for c in cohorts:
+                    n = int(c.get("n") or 0)
+                    dead = int(c.get("dead") or 0)
+                    rate = float(c.get("dead_rate") or 0)
+                    tone = theme.warn if (n and rate >= 0.5) else theme.text
+                    data_rows.append([
+                        (str(c.get("label") or "-"), theme.text),
+                        (str(n), theme.text),
+                        (str(dead), tone),
+                        (f"{rate * 100:.0f}%", tone),
+                        (_report_fmt_life(c.get("avg_life_sec")), theme.text),
+                        (_report_fmt_life(c.get("median_life_sec")), theme.text),
+                        (_report_fmt_life(c.get("avg_alive_age_sec")), theme.text),
+                    ])
+                _render_table(specs, header, data_rows)
+
+            # ---- Operations ----
+            blank()
+            add_line(_section(s("report_sec_ops", cfg_l), s("report_ops_meta", cfg_l)))
+            _subhead(s("report_ops_checks", cfg_l))
+            rc = d.get("recent_checks") or []
+            if not rc:
+                add_line([("    " + s("report_ops_none", cfg_l), theme.muted)])
+            else:
+                email_w = max(12, avail - (2 + 11 + 8 + 12 + 3))
+                specs = [
+                    (s("report_col_time", cfg_l), 11, "left", 4),
+                    (s("report_col_account", cfg_l), email_w, "left", 5),
+                    (s("report_col_verdict", cfg_l), 8, "left", 5),
+                    (s("report_col_trigger", cfg_l), 12, "left", 2),
+                ]
+                header = [(sp[0], theme.muted) for sp in specs]
+                data_rows = []
+                for c in rc[:6]:
+                    _vt = _check_verdict_tone(c.get("verdict"))
+                    _va = getattr(theme, _vt or "muted", theme.muted)
+                    data_rows.append([
+                        (c.get("when") or _compact_ts(c.get("ts")), theme.muted),
+                        (c.get("email") or "-", theme.text),
+                        (_verdict_short(c.get("verdict"), zh), _va),
+                        (c.get("trigger") or "-", theme.muted),
+                    ])
+                _render_table(specs, header, data_rows)
+                if len(rc) > 6:
+                    add_line([("    " + s("report_ops_more", cfg_l).format(
+                        n=len(rc) - 6), theme.muted)])
+            _subhead(s("report_ops_switches", cfg_l))
+            rsw = d.get("recent_switches") or []
+            if not rsw:
+                add_line([("    " + s("report_ops_none", cfg_l), theme.muted)])
+            else:
+                kind_w = 4 if zh else 6
+                email_w = max(12, avail - (2 + 11 + kind_w + 2))
+                specs = [
+                    (s("report_col_time", cfg_l), 11, "left", 4),
+                    (s("report_col_kind", cfg_l), kind_w, "left", 3),
+                    (s("report_col_account", cfg_l), email_w, "left", 5),
+                ]
+                header = [(sp[0], theme.muted) for sp in specs]
+                data_rows = []
+                for sw in rsw[:6]:
+                    is_auto = sw.get("kind") == "auto"
+                    data_rows.append([
+                        (_compact_ts(sw.get("ts")), theme.muted),
+                        (s("report_switch_auto" if is_auto else "report_switch_manual",
+                           cfg_l), theme.accent if is_auto else theme.text),
+                        (str(sw.get("email") or sw.get("pid") or "-"), theme.text),
+                    ])
+                _render_table(specs, header, data_rows)
+                if len(rsw) > 6:
+                    add_line([("    " + s("report_ops_more", cfg_l).format(
+                        n=len(rsw) - 6), theme.muted)])
+
+            # ---- Dependency / script changes ----
+            changes = ((d.get("env") or {}).get("changes")) or []
+            if changes:
+                blank()
+                add_line(_section(s("report_sec_env", cfg_l)))
+                for ci, ch in enumerate(changes[:5]):
+                    is_hist = ch.get("source") == "history"
+                    src = s("report_env_snapshot" if is_hist else "report_env_mtime", cfg_l)
+                    prefix = [("  ", theme.text),
+                              (_fmt_detail_ts(ch.get("ts")), theme.muted),
+                              ("  ", theme.text),
+                              ("[" + src + "]", theme.accent if is_hist else theme.muted),
+                              ("  ", theme.text)]
+                    prefix_w = sum(_disp_width(x) for x, _a in prefix)
+                    chg_txt = ("；" if zh else "; ").join(ch.get("changes") or [])
+                    for pi, part in enumerate(_wrap_disp(chg_txt, max(8, avail - prefix_w))):
+                        if pi == 0:
+                            add_line(prefix + [(part, theme.text)])
+                        else:
+                            add_line([(" " * prefix_w, theme.text), (part, theme.text)])
+                    b = ch.get("before") or {}
+                    a = ch.get("after") or {}
+                    worse = (int(a.get("marks") or 0) > int(b.get("marks") or 0)
+                             or int(a.get("dead") or 0) > int(b.get("dead") or 0))
+                    bl = s("report_env_before_line", cfg_l).format(
+                        m=int(b.get("marks") or 0),
+                        sw=int(b.get("switches") or 0),
+                        d=int(b.get("dead") or 0))
+                    al = s("report_env_after_line", cfg_l).format(
+                        partial=(s("report_env_partial", cfg_l) if ch.get("partial") else ""),
+                        m=int(a.get("marks") or 0),
+                        sw=int(a.get("switches") or 0),
+                        d=int(a.get("dead") or 0))
+                    for part in _wrap_disp(bl + "  →  " + al, max(8, avail - 4)):
+                        add_line([("    ", theme.text),
+                                  (part, theme.warn if worse else theme.muted)])
+                    if ci + 1 < min(len(changes), 5):
+                        blank()
+                if len(changes) > 5:
+                    add_line([("  " + s("report_more", cfg_l).format(
+                        n=len(changes) - 5), theme.muted)])
+            elif d.get("env") is not None:
+                blank()
+                add_line(_section(s("report_sec_env", cfg_l)))
+                for part in _wrap_disp(s("report_env_none", cfg_l), max(8, avail - 2)):
+                    add_line([("  " + part, theme.muted)])
+
+            # ---- Hints & correlated mark waves ----
+            hints = d.get("hints") or []
+            waves = d.get("waves") or []
+            if hints or waves:
+                blank()
+                add_line(_section(s("report_sec_risks", cfg_l), s("report_risk_meta", cfg_l)))
+                if hints:
+                    _subhead(s("report_hints_title", cfg_l))
+                    for h in hints:
+                        if h.get("kind") == "shared_worse":
+                            txt = s("report_hint_shared_worse", cfg_l).format(
+                                sd=int(h.get("shared_dead") or 0),
+                                sn=int(h.get("shared_n") or 0),
+                                ld=int(h.get("slot_dead") or 0),
+                                ln=int(h.get("slot_n") or 0))
+                        elif h.get("kind") == "exit_all_dead":
+                            txt = s("report_hint_exit_all_dead", cfg_l).format(
+                                exit=h.get("exit") or "-", n=int(h.get("n") or 0))
+                        else:
+                            txt = str(h.get("kind") or "")
+                        for part in _wrap_disp("⚠ " + txt, max(8, avail - 4)):
+                            add_line([("  ", theme.text), (part, theme.warn)])
+                _subhead(s("report_waves_title", cfg_l))
+                if not waves:
+                    add_line([("    " + s("report_waves_none", cfg_l), theme.muted)])
+                for w in waves[:6]:
+                    summary = s("report_wave_summary", cfg_l).format(
+                        when=_fmt_detail_ts(w.get("start")),
+                        n=int(w.get("n") or 0),
+                        span=_fmt_dur(w.get("span_sec") or 0))
+                    if w.get("shared_exit"):
+                        summary += s("report_wave_same_exit", cfg_l)
+                    add_line([("  ", theme.text), ("● ", theme.warn), (summary, theme.warn)])
+                    acct_txt = ("，" if zh else ", ").join(
+                        f"{a.get('email') or '-'}({a.get('reason') or '-'})"
+                        for a in (w.get("accounts") or []))
+                    for part in _wrap_disp(acct_txt, max(8, avail - 6)):
+                        add_line([("    ", theme.text), (part, theme.muted)])
+                if len(waves) > 6:
+                    add_line([("    " + s("report_more", cfg_l).format(
+                        n=len(waves) - 6), theme.muted)])
+
+            # ---- Per-account table ----
+            arows = d.get("rows") or []
+            blank()
+            add_line(_section(s("report_sec_accounts", cfg_l),
+                              s("report_accounts_meta", cfg_l).format(n=len(arows))))
+            if not arows:
+                add_line([("  " + s("report_accounts_none", cfg_l), theme.muted)])
+            else:
+                status_w = 10 if zh else 11
+                catalog = [
+                    ("email", s("report_col_account", cfg_l), 14, "left"),
+                    ("status", s("report_col_status", cfg_l), status_w, "left"),
+                    ("iso", s("report_col_iso", cfg_l), 6, "left"),
+                    ("marks", s("report_col_marks", cfg_l), 6, "left"),
+                    ("switches", s("report_col_switches", cfg_l), 5, "right"),
+                    ("added", s("report_col_added", cfg_l), 11, "left"),
+                    ("life", s("report_col_life", cfg_l), 7, "right"),
+                    ("last_mark", s("report_col_last_mark", cfg_l), 16, "left"),
+                ]
+                by_key = {k: (h, w, al) for k, h, w, al in catalog}
+
+                def _min_total(keys):
+                    ks = list(keys)
+                    return sum(by_key[k][1] for k in ks) + max(0, len(ks) - 1)
+
+                sel = {"email", "status", "switches", "life"}
+                for addk in ("marks", "iso", "added", "last_mark"):
+                    trial = set(sel)
+                    trial.add(addk)
+                    if _min_total(trial) <= avail:
+                        sel = trial
+                ordered = [k for k, _h, _w, _al in catalog if k in sel]
+                nonflex = sum(by_key[k][1] for k in ordered
+                              if k not in ("email", "last_mark"))
+                seps = max(0, len(ordered) - 1)
+                rem = avail - 2 - nonflex - seps
+                widths = {}
+                if "email" in sel and "last_mark" in sel:
+                    last_w = max(16, rem // 2)
+                    email_w = max(14, rem - last_w)
+                    widths["email"] = email_w
+                    widths["last_mark"] = last_w
+                elif "email" in sel:
+                    widths["email"] = max(14, rem)
+                for k in ordered:
+                    if k not in widths:
+                        widths[k] = by_key[k][1]
+                col_specs = [(by_key[k][0], widths[k], by_key[k][2], 5)
+                             for k in ordered]
+                header = [(sp[0], theme.muted) for sp in col_specs]
+                data_rows = []
+                for r in arows:
+                    st = str(r.get("status") or "")
+                    if st == "live":
+                        st_attr = theme.ok
+                    elif st in ("exhausted", "nodata"):
+                        st_attr = theme.warn
+                    elif st in ("disabled", "shelved"):
+                        st_attr = theme.muted
+                    else:
+                        st_attr = theme.err
+                    if r.get("iso_backend") == "slot":
+                        if r.get("iso_exists"):
+                            iso_txt, iso_attr = s("report_iso_slot", cfg_l), theme.accent
+                        else:
+                            iso_txt, iso_attr = s("report_iso_missing", cfg_l), theme.warn
+                    else:
+                        iso_txt, iso_attr = s("report_iso_shared", cfg_l), theme.muted
+                    dmarks = int(r.get("degraded_marks") or 0)
+                    cmarks = int(r.get("capacity_marks") or 0)
+                    _created = r.get("created_at")
+                    added_txt = (_compact_ts(_created)
+                                 if isinstance(_created, (int, float)) else "-")
+                    life_txt = "-"
+                    if r.get("lifespan_sec") is not None:
+                        life_txt = _report_fmt_life(r.get("lifespan_sec"))
+                        if r.get("lifespan_state") == "dead":
+                            life_txt = "†" + life_txt
+                    lm = ""
+                    if r.get("last_mark_at"):
+                        lm = (f"{_compact_ts(r.get('last_mark_at'))} "
+                              f"{r.get('last_mark_reason') or ''}").strip()
+                    elif st == "archived" and r.get("archived_at"):
+                        lm = f"{_compact_ts(r.get('archived_at'))} {s('report_last_archived', cfg_l)}"
+                        if r.get("archive_reason"):
+                            lm += (("：" if zh else ": ") + str(r["archive_reason"]))
+                    elif st == "shelved" and r.get("shelved_at"):
+                        lm = f"{_compact_ts(r.get('shelved_at'))} {s('report_last_shelved', cfg_l)}"
+                    email_attr = theme.muted if st in ("shelved", "archived", "disabled") else theme.text
+                    vals = {
+                        "email": (str(r.get("email") or "-"), email_attr),
+                        "status": (_report_status_label(st, zh), st_attr),
+                        "iso": (iso_txt, iso_attr),
+                        "marks": (f"{dmarks}/{cmarks}",
+                                  theme.text if (dmarks or cmarks) else theme.muted),
+                        "switches": (str(int(r.get("switches_to") or 0)), theme.text),
+                        "added": (added_txt, theme.muted),
+                        "life": (life_txt, theme.text),
+                        "last_mark": (lm, theme.muted),
+                    }
+                    data_rows.append([vals[k] for k in ordered])
+                _render_table(col_specs, header, data_rows)
+
+            blank()
+            for part in _wrap_disp(s("report_scope", cfg_l), max(8, avail - 2)):
+                add_line([("  " + part, theme.muted)])
             return rows
 
         def _set_active_tab(_ti):
@@ -16121,6 +17117,7 @@ def run_tui():
         event_hitboxes = []
         report_overlay = False
         report_lines = []
+        report_data = None
         report_scroll = 0
         report_loaded = False
         detail_overlay = False
@@ -16736,7 +17733,7 @@ def run_tui():
                     draw_sessions_tab_body(cfg, h, w)
                 else:
                     if not report_loaded:
-                        _reload_report_lines()
+                        _reload_report_data()
                     draw_report_tab_body(cfg, h, w)
                 stdscr.refresh()
                 return
@@ -17904,11 +18901,11 @@ def run_tui():
             cv.keybar(h - 1, s("keys_tab_sessions", cfg_l))
 
         def draw_report_tab_body(cfg_l, h, w):
-            """Report tab: wrapped, tone-colored audit lines with sticky header."""
+            """Report tab: KPI dashboard overview + aligned audit sections."""
             nonlocal report_scroll
             if not report_loaded:
-                _reload_report_lines()
-            rows = _report_rendered_rows(w)
+                _reload_report_data()
+            rows = _report_rendered_rows(cfg_l, w)
             total = len(rows)
             list_start = 4
             list_end = max(list_start + 1, h - 1)
@@ -17916,15 +18913,22 @@ def run_tui():
             report_scroll = max(0, min(report_scroll, max(0, total - view_h)))
             pos = (str(total) if total <= view_h else
                    f"{report_scroll + 1}-{min(total, report_scroll + view_h)}/{total}")
-            cv.segs(2, 0, [(s("report_title", cfg_l), theme.accent_bold),
-                           ("  " + s("report_window_days", cfg_l).format(days=30),
-                            theme.muted)])
-            if _disp_width(pos) + 2 <= w:
+            _d = report_data or {}
+            _sub = ""
+            if isinstance(_d.get("generated_at"), (int, float)):
+                _sub = s("report_subtitle", cfg_l).format(
+                    days=int(_d.get("days") or 30),
+                    when=_fmt_detail_ts(_d.get("generated_at")))
+            head = [(s("report_title", cfg_l), theme.accent_bold)]
+            if _sub:
+                head.append(("  " + _sub, theme.muted))
+            cv.segs(2, 0, head, right_pad=(_disp_width(pos) + 2 if pos else 0))
+            if pos and _disp_width(pos) + 2 <= w:
                 safe(2, w - _disp_width(pos), pos, theme.muted)
             cv.hline(3, 0)
-            for i, rw in enumerate(rows[report_scroll:report_scroll + view_h]):
-                tone = getattr(theme, rw.get("tone") or "text", theme.text)
-                safe(list_start + i, 0, rw.get("text") or "", tone)
+            for i, segs in enumerate(rows[report_scroll:report_scroll + view_h]):
+                if segs:
+                    cv.segs(list_start + i, 0, segs, right_pad=1)
             if total == 0:
                 safe(list_start, 0, s("report_empty", cfg_l), theme.muted)
             cv.scrollbar(list_start, list_end, report_scroll, view_h, total)
@@ -18875,13 +19879,14 @@ def run_tui():
             if TABS[active_tab] == "report":
                 _hh_r, _ww_r = stdscr.getmaxyx()
                 _view_r = max(1, _hh_r - 5)
-                _maxs_r = max(0, len(_report_rendered_rows(_ww_r)) - _view_r)
+                _cfg_r = _cfg_now()
+                _maxs_r = max(0, len(_report_rendered_rows(_cfg_r, _ww_r)) - _view_r)
                 if ch == 27:
                     _set_active_tab(0)
                     continue
                 if ch == ord("r"):
                     report_loaded = False
-                    _reload_report_lines()
+                    _reload_report_data()
                     report_scroll = 0
                     continue
                 if ch in (curses.KEY_DOWN, ord("j")):
@@ -18974,9 +19979,6 @@ def run_tui():
                         pending_check = (_dq["id"], _dq.get("email") or account_email(_dq["id"], _dq.get("name", "")))
                 else:
                     start_degrade_check()
-                continue
-            if ch == ord("e") and active_tab == 0:
-                _set_active_tab(2)
                 continue
             if ch == ord("a") and active_tab == 0:
                 # Global add-account shortcut on the Accounts tab. Jump the

@@ -82,10 +82,12 @@ def _fake_mat(dst, sid, cfg=None):
     mat_calls.append((dst, sid))
     return {"ok": True, "resumable_id": "01a29000-0000-7000-8000-000000000099"}
 cas._slot_materialize_thread = _fake_mat
-cas._pool_report_lines = lambda cfg, days=30, st=None: [
-    {"text": "REPORT-LINE-ONE", "tone": "text"},
-    {"text": "REPORT-LINE-TWO", "tone": "muted"},
-]
+cas._env_snapshot_current = lambda cfg, now=None: {
+    "ts": int(now or time.time()),
+    "sig": {"deps": {"codex": "9.9.9", "cc-switch": "5.13.0"},
+            "scripts": {}, "method": "audio", "app_version": "9.9.9"},
+    "mtimes": {},
+}
 os.execvp = lambda f, args: exec_calls.append((f, list(args)))
 
 KEYS = {"KEY_DOWN": 258, "KEY_UP": 259, "KEY_LEFT": 260, "KEY_RIGHT": 261,
@@ -224,11 +226,28 @@ assert mat_calls and mat_calls[0][1] == "01a29000-0000-7000-8000-000000000099", 
 assert exec_calls and exec_calls[0][1] == ["codex", "resume", "01a29000-0000-7000-8000-000000000099"], exec_calls
 print("TUI sessions tab + search OK")
 
-# 2) Report tab: separate tab renders report lines
+# 2) Report tab: structured KPI dashboard + scrollable audit sections
 snapshots = []
-rc = run_with([("WAIT", 0.4), (ord("3"), 0.0), ("WAIT", 0.6), (ord("q"), 0.0), ("WAIT", 0.2)])
+rc = run_with([("WAIT", 0.4), (ord("3"), 0.0), ("WAIT", 0.6),
+               (KEYS["KEY_END"], 0.0), ("WAIT", 0.4),
+               (ord("q"), 0.0), ("WAIT", 0.2)])
 assert rc == 0, rc
 txts = frames_text()
-assert any("REPORT-LINE-ONE" in t for t in txts), "report tab did not render report lines"
+assert any("账号体检报表" in t and "可用" in t and "废号" in t
+           and "切号" in t and "池余量" in t and "建议" in t
+           and "长期统计" in t for t in txts), "report KPI dashboard missing"
+assert any("a@example.test" in t and "逐账号" in t for t in txts), \
+    "report per-account table missing after End"
 print("TUI report tab OK")
+
+# 3) `e` on Accounts no longer jumps to Report; stays on Accounts
+snapshots = []
+rc = run_with([("WAIT", 0.4), (ord("e"), 0.0), ("WAIT", 0.4),
+               (ord("q"), 0.0), ("WAIT", 0.2)])
+assert rc == 0, rc
+txts = frames_text()
+assert any("总览" in t for t in txts), "accounts tab did not render after e"
+assert not any("账号体检报表" in t for t in txts), \
+    "e shortcut still jumps from Accounts to Report"
+print("TUI e-report shortcut removed OK")
 print("TUI TAB TESTS PASSED")

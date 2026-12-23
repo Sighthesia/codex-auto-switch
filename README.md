@@ -36,7 +36,7 @@ independently in its own isolated environment, and account shelving.
   server-side refresh-token revocation, card kept, excluded from candidates;
   unshelving re-logs it in automatically.
 - **Quota overview, audit report & TUI** — `status` shows every account's
-  5h/7d remaining quota and reset times; `pool report` (TUI key `e`) audits
+  5h/7d remaining quota and reset times; `pool report` (TUI Report tab) audits
   dead accounts (including archived and shelved), groups them by isolation /
   egress / plan, and flags accounts marked within the same 30-minute window
   as collateral suspicion; the two-tab TUI (account cards + overview table /

@@ -427,17 +427,18 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   token JSON/home paths), `o` open containing folder
   (`_open_containing_folder`). Resize re-wraps entries.
 - TUI layout: four tabs — Accounts / Sessions / Report / Settings
-  (`Tab`/`Shift+Tab`/`1`-`4`; `S` jumps to Sessions, `e` on Accounts jumps
-  to Report). Sessions tab shows `_slot_session_catalog` (cross-slot union
+  (`Tab`/`Shift+Tab`/`1`-`4`; `S` jumps to Sessions; no `e` shortcut to the
+  Report tab). Sessions tab shows `_slot_session_catalog` (cross-slot union
   allowed into the active slot): marks `当前` vs source slot, lists subagent
   parent ids. `/` starts incremental search over title/first message/cwd/id/
   source slot/parent/subagent (`r` refreshes); Enter while editing confirms,
   a second Enter calls `_slot_materialize_thread` (invisible sessions from
   other slots are pulled on demand, subagent ids resolve to their root
-  parent) then execs `codex resume <resumable_id>`. Report tab shows
-  `_pool_report_lines` wrapped and
-  tone-colored with sticky header/scroll position (`r` refresh): overview
-  (status/usage/capacity/operations/env), long-term stats, added-cohort
+  parent) then execs `codex resume <resumable_id>`. Report tab renders
+  `_pool_report_data` as a structured KPI card dashboard (可用/废号/切号/池余量
+  with composition bar and prioritized advice line) followed by aligned,
+  width-adaptive tables with sticky header/scroll position (`r` refresh):
+  long-term stats, added-cohort
   survival analysis (`survival.cohorts` from created_at→dead_at or alive
   age; `†` marks dead lifespan), operation records (degrade-check evidence
   list + recent switches), dependency/script before-vs-after comparison
@@ -501,7 +502,7 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   detail views instead — `pool detail` / TUI `i` adds `切号统计 今日/本周/本月/总`
   and `标记统计 本周/本月/总` via `_account_window_stats` (history plus
   legacy `account_events` totals as lower bound), and `pool report` / TUI
-  `e` (`_pool_report_data` `long_stats`, JSON included) prints a
+  Report tab (`_pool_report_data` `long_stats`, JSON included) prints a
   `长期统计（月/总）` block with switches, adds and dead counts
   (week/month/total + expired/auto-off/archived breakdown).
   `今日用量 ≈N×` = today's switches + current
@@ -516,10 +517,12 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   `建议`: prioritized advice such as the switch target, earliest recovery,
   expired re-login hints, or all-clear — the disabled/shelved advice items
   carry no keyboard-shortcut hints.
-  `e` opens the audit report panel (`_pool_report_lines`): totals (dead =
+  The audit Report tab / `pool report` (`_pool_report_data`, CLI lines via
+  `_pool_report_lines`): totals (dead =
   expired + degraded/capacity/flagged-off + **archived**; shelved and manual
   disables are not dead), groups by isolation backend / egress label / plan
-  (n, dead, marked, degraded, capacity), mark waves (≥2 distinct accounts
+  (n, dead, marked, degraded; marked includes capacity/degraded/flagged
+  status), mark waves (≥2 distinct accounts
   marked within `MARK_WAVE_GAP_SEC` = 30 min, flagged "same egress" when they
   share one), observed correlation hints (shared un-isolated group dead-rate
   worse than isolated; an egress whose accounts are all dead), and a

@@ -82,9 +82,12 @@ assert by_id["acct-2"]["lifespan_state"] == "alive" and by_id["acct-2"]["lifespa
 assert by_id["acct-1"]["lifespan_state"] == "dead" and by_id["acct-1"]["lifespan_sec"] is not None
 cohorts = {c["label"]: c for c in d["survival"]["cohorts"]}
 assert cohorts["全部"]["n"] == 3 and cohorts["全部"]["dead"] >= 2, cohorts
-# overview: capacity, usage, concurrency, records
+# overview: capacity, usage, concurrency, records, advice
 assert d["overview"]["capacity"]["five"] > 0
 assert d["overview"]["today_usage_multiple"] >= 1.0
+assert "use_ratio" in d["overview"]
+_adv = d["overview"].get("advice") or []
+assert any(a.get("kind") == "marked" and a.get("n") == 1 for a in _adv), _adv
 assert d["recent_checks"] and d["recent_checks"][0]["email"] == "two@example.com"
 assert d["recent_switches"] and d["recent_switches"][0]["kind"] == "manual"
 # env snapshot recorded + comparisons with before/after counts
