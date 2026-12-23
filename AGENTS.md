@@ -236,9 +236,11 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   bottom has an archived placeholder row (`已归档 N 个账号`, above the
   add-account row) — Enter or
   click opens the dedicated archived-accounts overlay (`_archived_accounts_data`,
-  `draw_archived_overlay`) listing type (降智/容量标记/被标记/单纯归档),
-  mark counts, added date, shelved/archived date, idle duration, archived
-  date and reason; scroll keys + Esc/q close.
+  `draw_archived_overlay`) listing archive-time status category
+  (降智/标记/普通: degraded marks or a pre-archive degraded check; any
+  capacity/flagged mark; no mark history), mark counts, added date,
+  shelved/archived date, idle duration, archived date and reason; scroll
+  keys + Esc/q close.
 - `account_backend: "slot"` dispatches `official_providers`,
   `current_provider_id`, `cc_quota`/`_live_quota_raw`, `account_email`/
   `account_profile`, `account_cfg_for` (slot.json `enabled`/disabled marks),

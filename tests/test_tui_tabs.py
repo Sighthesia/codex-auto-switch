@@ -283,7 +283,8 @@ rc = run_with([("WAIT", 0.4), (KEYS["KEY_END"], 0.0),
 assert rc == 0, rc
 txts = frames_text()
 assert any("已归档 1 个账号" in t for t in txts), "archived placeholder missing"
-assert any("已归档账号" in t and "b@example.test" in t and "降智" in t
+assert any("已归档账号" in t and "b@example.test" in t and "降智 1" in t
+           and "标记 0" in t and "普通 0" in t and "状态分类" in t
            and "添加" in t and "已静置" in t and "archive reason" not in t
            for t in txts), "archived overlay missing fields"
 print("TUI archived page OK")

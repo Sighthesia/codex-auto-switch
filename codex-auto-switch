@@ -734,12 +734,13 @@ _STR = {
         "keys_archiveslot": [("Enter", "查看"), ("Tab/1-4", "切页"), ("a", "新增"), ("q", "退出")],
         "archive_overlay_title": "已归档账号",
         "archive_overlay_empty": "暂无归档账号",
-        "archive_col_account": "账号", "archive_col_kind": "类型",
+        "archive_col_account": "账号", "archive_col_kind": "状态分类",
         "archive_col_marks": "标记", "archive_col_added": "添加",
         "archive_col_quiet": "静置/归档", "archive_col_idle": "已静置",
         "archive_col_archived": "归档", "archive_col_reason": "原因",
-        "archive_kind_degraded": "降智", "archive_kind_capacity": "容量标记",
-        "archive_kind_flagged": "被标记", "archive_kind_plain": "单纯归档",
+        "archive_kind_degraded": "降智", "archive_kind_marked": "标记",
+        "archive_kind_capacity": "容量标记",
+        "archive_kind_flagged": "被标记", "archive_kind_plain": "普通",
         "archive_mark_degraded": "降智 {n}", "archive_mark_capacity": "容量 {n}",
         "archive_mark_flagged": "标记 {n}",
         "archive_reason_legacy": "导入", "archive_reason_manual": "手动",
@@ -1139,12 +1140,13 @@ _STR = {
         "keys_archiveslot": [("Enter", "view"), ("Tab/1-4", "tabs"), ("a", "add"), ("q", "quit")],
         "archive_overlay_title": "Archived accounts",
         "archive_overlay_empty": "No archived accounts",
-        "archive_col_account": "account", "archive_col_kind": "kind",
+        "archive_col_account": "account", "archive_col_kind": "status",
         "archive_col_marks": "marks", "archive_col_added": "added",
         "archive_col_quiet": "shelved/arch", "archive_col_idle": "idle",
         "archive_col_archived": "archived", "archive_col_reason": "reason",
-        "archive_kind_degraded": "degraded", "archive_kind_capacity": "capacity",
-        "archive_kind_flagged": "marked", "archive_kind_plain": "archived",
+        "archive_kind_degraded": "degraded", "archive_kind_marked": "marked",
+        "archive_kind_capacity": "capacity",
+        "archive_kind_flagged": "marked", "archive_kind_plain": "normal",
         "archive_mark_degraded": "degr {n}", "archive_mark_capacity": "cap {n}",
         "archive_mark_flagged": "mark {n}",
         "archive_reason_legacy": "import", "archive_reason_manual": "manual",
@@ -12621,8 +12623,11 @@ def _archived_accounts_data(cfg, results=None, st=None, now=None):
         lc = _latest_check_mark_for(
             {"id": pid, "name": name, "email": email}, marks) if marks else None
         last_verdict = str((lc or {}).get("verdict") or "")
+        _lc_ts = _report_epoch((lc or {}).get("ts")) if lc else None
+        _check_at_archive = (last_verdict == "degraded" and (
+            archived_at is None or _lc_ts is None or _lc_ts <= archived_at))
         if (reason_id in ("degraded", "degrade", "degrade-check")
-                or degraded_n > 0 or last_verdict == "degraded"):
+                or degraded_n > 0 or _check_at_archive):
             kind = "degraded"
         elif reason_id == "capacity" or capacity_n > 0:
             kind = "capacity"
@@ -19095,32 +19100,38 @@ def run_tui():
             def _kind_info(kind):
                 if kind == "degraded":
                     return s("archive_kind_degraded", cfg_l), theme.err
-                if kind == "capacity":
-                    return s("archive_kind_capacity", cfg_l), theme.warn
-                if kind == "flagged":
-                    return s("archive_kind_flagged", cfg_l), theme.warn
+                if kind in ("capacity", "flagged"):
+                    return s("archive_kind_marked", cfg_l), theme.warn
                 return s("archive_kind_plain", cfg_l), theme.muted
 
-            counts = {"degraded": 0, "capacity": 0, "flagged": 0, "plain": 0}
+            counts = {"degraded": 0, "marked": 0, "plain": 0}
             for r in rows:
                 k = str(r.get("kind") or "plain")
-                counts[k] = counts.get(k, 0) + 1
+                if k == "degraded":
+                    counts["degraded"] += 1
+                elif k in ("capacity", "flagged"):
+                    counts["marked"] += 1
+                else:
+                    counts["plain"] += 1
             sum_segs = [("  ", theme.text)]
-            first = True
-            for k in ("degraded", "capacity", "flagged", "plain"):
-                if not counts.get(k):
-                    continue
-                lbl, attr = _kind_info(k)
-                if not first:
+            for gi, gk in enumerate(("degraded", "marked", "plain")):
+                if gi:
                     sum_segs.append((" · ", theme.muted))
-                sum_segs.append((f"{lbl} {counts[k]}", attr))
-                first = False
-            if sum_segs != [("  ", theme.text)]:
-                cv.segs(2, 0, sum_segs, right_pad=rpad)
+                if gk == "degraded":
+                    lbl = s("archive_kind_degraded", cfg_l)
+                    attr = theme.err if counts[gk] else theme.muted
+                elif gk == "marked":
+                    lbl = s("archive_kind_marked", cfg_l)
+                    attr = theme.warn if counts[gk] else theme.muted
+                else:
+                    lbl = s("archive_kind_plain", cfg_l)
+                    attr = theme.muted
+                sum_segs.append((f"{lbl} {counts[gk]}", attr))
+            cv.segs(2, 0, sum_segs, right_pad=rpad)
 
             specs = [
                 ["email", s("archive_col_account", cfg_l), 26, "left", 10],
-                ["kind", s("archive_col_kind", cfg_l), 9, "left", 8],
+                ["kind", s("archive_col_kind", cfg_l), 10, "left", 8],
                 ["marks", s("archive_col_marks", cfg_l), 12, "left", 2],
                 ["added", s("archive_col_added", cfg_l), 10, "left", 7],
                 ["quiet", s("archive_col_quiet", cfg_l), 12, "left", 10],
