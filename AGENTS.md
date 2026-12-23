@@ -435,8 +435,8 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   a second Enter calls `_slot_materialize_thread` (invisible sessions from
   other slots are pulled on demand, subagent ids resolve to their root
   parent) then execs `codex resume <resumable_id>`. Report tab renders
-  `_pool_report_data` as a structured KPI card dashboard (可用/废号/切号/池余量
-  with composition bar), an overview strip mirroring the Accounts 总览 (状态 row:
+  `_pool_report_data` as a compact 3-row KPI card dashboard (可用/废号/切号/池余量
+  with composition bar; 4 across on wide terminals, 2×2 on narrow), an overview strip mirroring the Accounts 总览 (状态 row:
   加号数/并发数/无数据/静置; `使用/恢复比` 0–3× bar chart for 5h/周 with
   正常/偏快/过快 thresholds; 操作 and 环境 rows), prioritized advice, followed
   by aligned, width-adaptive tables with sticky header/scroll position (`r` refresh):

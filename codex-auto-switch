@@ -911,6 +911,7 @@ _STR = {
         "report_card_sw_today": "今日 {n}",
         "report_card_sw_week": "本周 {n}",
         "report_card_sw_detail": "本月 {month} · 总 {total} · 今日用量 ≈{x}×",
+        "report_card_sw_detail_compact": "月{month} 总{total} 今日用量≈{x:.1f}×",
         "report_card_sw_detail_short": "月 {month} · 总 {total} · ≈{x}×",
         "report_card_cap_five": "5h {v:.1f}窗",
         "report_card_cap_seven": "周 {v:.1f}窗",
@@ -1292,6 +1293,7 @@ _STR = {
         "report_card_sw_today": "today {n}",
         "report_card_sw_week": "week {n}",
         "report_card_sw_detail": "month {month} · total {total} · today ≈{x}×",
+        "report_card_sw_detail_compact": "m{month} all{total} today≈{x:.1f}×",
         "report_card_sw_detail_short": "m{month} · all{total} · ≈{x}×",
         "report_card_cap_five": "5h {v:.1f}win",
         "report_card_cap_seven": "wk {v:.1f}win",
@@ -16523,34 +16525,25 @@ def run_tui():
             rec = ov.get("earliest_recovery")
             ratio = ov.get("use_ratio")
 
-            ncols = 2 if avail >= 72 else 1
-            gap = 2
+            ncols = 4 if avail >= 104 else (2 if avail >= 72 else 1)
+            gap = 1 if ncols == 4 else 2
             card_w = max(20, (avail - gap * (ncols - 1)) // ncols)
             inner_w = max(1, card_w - 4)
 
-            def card_top(title, attr):
-                title = trunc_disp(title, max(1, card_w - 7))
-                fill = max(0, card_w - 5 - _disp_width(title))
-                return [("╭─ ", theme.muted), (title, attr), (" ", theme.muted),
-                        ("─" * fill, theme.muted), ("╮", theme.muted)]
+            def card_top_value(title, title_attr, value_segs):
+                title_t = trunc_disp(title, max(1, card_w - 10))
+                lw = 4 + _disp_width(title_t)  # "╭─ " + title + " "
+                max_val = max(1, card_w - lw - 5)
+                val, vw = _clip(value_segs, max_val)
+                fill = max(1, card_w - lw - vw - 4)
+                segs = [("╭─ ", theme.muted), (title_t, title_attr), (" ", theme.muted),
+                        ("─" * fill, theme.muted), (" ", theme.muted)]
+                segs += val
+                segs.append((" ─╮", theme.muted))
+                return segs
 
             def card_bottom():
                 return [("╰" + "─" * max(0, card_w - 2) + "╯", theme.muted)]
-
-            def card_line(left, right):
-                right = list(right or [])
-                rw = sum(_disp_width(x) for x, _a in right)
-                if rw > inner_w:
-                    right, rw = _clip(right, inner_w)
-                lmax = max(0, inner_w - rw - (1 if rw and inner_w > rw else 0))
-                left, lw = _clip(left, lmax)
-                gapw = max(0, inner_w - lw - rw)
-                segs = [("│ ", theme.muted)] + left
-                if gapw:
-                    segs.append((" " * gapw, theme.text))
-                segs += right
-                segs.append((" │", theme.muted))
-                return segs
 
             def card_fill(content):
                 content, cw = _clip(content, inner_w)
@@ -16595,6 +16588,7 @@ def run_tui():
                             total=int(lsw.get("total") or 0),
                             x=float(ov.get("today_usage_multiple") or 0))
                 variants = [s("report_card_sw_detail", cfg_l).format(**args),
+                            s("report_card_sw_detail_compact", cfg_l).format(**args),
                             s("report_card_sw_detail_short", cfg_l).format(**args)]
                 txt = variants[-1]
                 for v in variants:
@@ -16604,44 +16598,45 @@ def run_tui():
                 return [(txt, theme.muted)]
 
             def pool_line2(_w):
-                if not rec:
-                    return [(s("report_card_pool_none", cfg_l), theme.muted)]
-                txt = s("report_card_pool_rec", cfg_l).format(
-                    when=short_reset(rec, cfg_l))
-                return [(trunc_disp(txt, inner_w), theme.muted)]
+                return [
+                    (s("report_card_cap_five", cfg_l).format(
+                        v=float(cap.get("five") or 0)), theme.accent_bold),
+                    (" · ", theme.muted),
+                    (s("report_card_cap_seven", cfg_l).format(
+                        v=float(cap.get("seven") or 0)), theme.text),
+                ]
 
+            _pool_val = ([(s("report_card_pool_rec", cfg_l).format(
+                when=short_reset(rec, cfg_l)), theme.muted)]
+                if rec else [(s("report_card_pool_none", cfg_l), theme.muted)])
             cards = [
                 {"title": s("report_card_live", cfg_l),
                  "tattr": theme.ok if live_n > 0 else (theme.err if all_n else theme.muted),
-                 "l1l": [(f"{live_n}/{all_n}", theme.ok_bold if live_n > 0 else (theme.err_bold if all_n else theme.muted))],
-                 "l1r": [(f"{pct:.0f}%", theme.muted)],
+                 "value": [(f"{live_n}/{all_n}", theme.ok_bold if live_n > 0 else (theme.err_bold if all_n else theme.muted)),
+                           (f" {pct:.0f}%", theme.muted)],
                  "line2": lambda _w: live_bar(_w)},
                 {"title": s("report_card_dead", cfg_l),
                  "tattr": theme.err if dead_n > 0 else theme.muted,
-                 "l1l": [(str(dead_n), theme.err_bold if dead_n > 0 else theme.muted)],
-                 "l1r": [(s("report_card_week_plus", cfg_l).format(n=_dled_week),
-                          theme.warn if _dled_week > 0 else theme.muted)],
+                 "value": [(str(dead_n), theme.err_bold if dead_n > 0 else theme.muted),
+                           (" " + s("report_card_week_plus", cfg_l).format(n=_dled_week),
+                            theme.warn if _dled_week > 0 else theme.muted)],
                  "line2": lambda _w: dead_line2},
                 {"title": s("report_card_switches", cfg_l),
                  "tattr": theme.accent_bold,
-                 "l1l": [(s("report_card_sw_today", cfg_l).format(
-                     n=int(lsw.get("today") or 0)), theme.accent_bold)],
-                 "l1r": [(s("report_card_sw_week", cfg_l).format(
-                     n=int(lsw.get("week") or 0)), theme.text)],
+                 "value": [(s("report_card_sw_today", cfg_l).format(
+                     n=int(lsw.get("today") or 0)), theme.accent_bold),
+                           (" " + s("report_card_sw_week", cfg_l).format(
+                               n=int(lsw.get("week") or 0)), theme.text)],
                  "line2": sw_line2},
                 {"title": s("report_card_pool", cfg_l),
                  "tattr": theme.accent_bold,
-                 "l1l": [(s("report_card_cap_five", cfg_l).format(
-                     v=float(cap.get("five") or 0)), theme.accent_bold)],
-                 "l1r": [(s("report_card_cap_seven", cfg_l).format(
-                     v=float(cap.get("seven") or 0)), theme.text)],
+                 "value": _pool_val,
                  "line2": pool_line2},
             ]
             card_blocks = []
             for c in cards:
                 card_blocks.append([
-                    card_top(c["title"], c["tattr"]),
-                    card_line(c["l1l"], c["l1r"]),
+                    card_top_value(c["title"], c["tattr"], c["value"]),
                     card_fill(c["line2"](inner_w)),
                     card_bottom(),
                 ])
@@ -16651,7 +16646,7 @@ def run_tui():
             else:
                 for i in range(0, len(card_blocks), ncols):
                     grp = card_blocks[i:i + ncols]
-                    for r in range(4):
+                    for r in range(3):
                         segs = []
                         for ci, blk in enumerate(grp):
                             if ci:
