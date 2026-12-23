@@ -140,7 +140,13 @@ DEFAULT_CONFIG = {
     # Also migrate recently closed threads into the destination on a sharing
     # switch (dest-newer copies win). 0 = no window (all closed threads).
     "slot_migrate_closed_on_switch": True,
-    "slot_migrate_closed_window_days": 30,
+    "slot_migrate_closed_window_days": 7,
+    # Backup retention (STATE_DIR/backups): age + size caps, migrate keeps a
+    # minimum number of newest batches. *_repair dirs are never auto-pruned.
+    "backup_keep_days": 14,
+    "backup_dedupe_max_gb": 2,
+    "backup_migrate_max_gb": 1,
+    "backup_migrate_keep_batches": 5,
     "accounts": {},
 }
 # Fallback aliases (config values always take precedence).
@@ -182,6 +188,8 @@ INT_RANGES = {
     "slot_gateway_health_timeout_sec": (1, 30),
     "slot_switch_grace_sec": (1, 600),
     "slot_migrate_closed_window_days": (0, 3650),
+    "backup_keep_days": (1, 3650), "backup_dedupe_max_gb": (0, 1000),
+    "backup_migrate_max_gb": (0, 1000), "backup_migrate_keep_batches": (1, 1000),
 }
 STR_KEYS = ("continue_prompt", "pinned_account", "relogin_email_profile",
             "slot_shared_proxy_url", "slot_proxy_mode_default")
@@ -2973,6 +2981,89 @@ def _slot_backup_dir(tag="slot-migrate"):
     _slot_ensure_dir(d, 0o700)
     return d
 
+def _dir_size_bytes(path):
+    total = 0
+    try:
+        for root, _dirs, files in os.walk(path):
+            for name in files:
+                try:
+                    total += os.path.getsize(os.path.join(root, name))
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return total
+
+def _prune_backups(cfg=None, dry_run=False):
+    """Rolling retention for STATE_DIR/backups (slot-migrate-* / rollout-dedupe-*).
+
+    A backup dir is kept when it is within backup_keep_days old AND the
+    cumulative size of kept dirs (newest first) stays under the per-prefix
+    cap; slot-migrate additionally always keeps the newest
+    backup_migrate_keep_batches batches. Cap 0 = unlimited size. Other
+    backup dirs (*-repair etc.) are never touched. Returns stats dict.
+    """
+    cfg = cfg if isinstance(cfg, dict) else (CFG or {})
+    try:
+        keep_days = int(cfg.get("backup_keep_days", 14))
+    except Exception:
+        keep_days = 14
+    def _cap_gb(key, default):
+        try:
+            return int(cfg.get(key, default)) * 1024 ** 3
+        except Exception:
+            return default * 1024 ** 3
+    try:
+        keep_batches = max(1, int(cfg.get("backup_migrate_keep_batches", 5)))
+    except Exception:
+        keep_batches = 5
+    policies = [
+        ("rollout-dedupe-", _cap_gb("backup_dedupe_max_gb", 2), 0),
+        ("slot-migrate-", _cap_gb("backup_migrate_max_gb", 1), keep_batches),
+    ]
+    root = STATE_DIR / "backups"
+    stats = {"deleted": 0, "freed_bytes": 0, "kept": 0, "would_delete": 0}
+    if not root.exists():
+        return stats
+    now = time.time()
+    for prefix, cap, floor_keep in policies:
+        try:
+            dirs = [p for p in root.glob(prefix + "*") if p.is_dir()]
+        except OSError:
+            continue
+        def _mtime(p):
+            try:
+                return p.stat().st_mtime
+            except OSError:
+                return 0
+        dirs.sort(key=_mtime, reverse=True)
+        kept_size = 0
+        for i, d in enumerate(dirs):
+            try:
+                size = _dir_size_bytes(d)
+            except Exception:
+                size = 0
+            age_days = (now - _mtime(d)) / 86400.0
+            within_cap = (cap <= 0 or kept_size + size <= cap)
+            if i < floor_keep or (age_days <= keep_days and within_cap):
+                kept_size += size
+                stats["kept"] += 1
+                continue
+            if dry_run:
+                stats["would_delete"] += 1
+                stats["freed_bytes"] += size
+                continue
+            try:
+                shutil.rmtree(d)
+                stats["deleted"] += 1
+                stats["freed_bytes"] += size
+            except Exception as e:
+                log(f"WARN prune backup {d.name}: {type(e).__name__}: {e}")
+    if stats["deleted"] or stats["would_delete"]:
+        log(f"backups pruned: deleted={stats['deleted']} would_delete={stats['would_delete']} "
+            f"freed={stats['freed_bytes']} bytes kept={stats['kept']}")
+    return stats
+
 def _slot_sqlite_backup(src_path, dst_path):
     try:
         if not Path(src_path).exists():
@@ -3577,7 +3668,7 @@ def _slot_repair_flat_meta_id(home, thread_id):
     _slot_reset_thread_projection(home, thread_id)
     return True, True, ""
 
-def slot_migrate_session(src_slot, dst_slot, session_id, cfg=None):
+def slot_migrate_session(src_slot, dst_slot, session_id, cfg=None, backup_dir=None):
     """Copy one closed session (rollout + threads row) into the destination slot.
 
     Never shares sessions/ or the whole state DB; only the requested session's
@@ -3600,7 +3691,9 @@ def slot_migrate_session(src_slot, dst_slot, session_id, cfg=None):
     if not src_db.exists():
         result["error"] = "source state_5.sqlite missing"
         return result
-    backup_dir = _slot_backup_dir("slot-migrate")
+    if backup_dir is None:
+        backup_dir = _slot_backup_dir("slot-migrate")
+    backup_dir = Path(backup_dir)
     _slot_sqlite_backup(src_db, backup_dir / f"{src_slot}-state_5.sqlite")
     if dst_db.exists():
         _slot_sqlite_backup(dst_db, backup_dir / f"{dst_slot}-state_5.sqlite")
@@ -3876,6 +3969,7 @@ def slot_import_host_sessions(dst_slot, cfg=None, dry_run=False,
     summary["total"] = len(rows)
     now = time.time()
     done = 0
+    _batch_backup = None
     for sid, rollout_path in rows:
         existing = sid in dst_ids
         if existing and not repair_existing:
@@ -3897,7 +3991,10 @@ def slot_import_host_sessions(dst_slot, cfg=None, dry_run=False,
         if dry_run:
             (summary["repaired"] if existing else summary["migrated"]).append(sid)
             continue
-        res = slot_migrate_session("host", dst_slot, sid, cfg=cfg)
+        if _batch_backup is None:
+            _batch_backup = _slot_backup_dir("slot-migrate")
+        res = slot_migrate_session("host", dst_slot, sid, cfg=cfg,
+                                   backup_dir=_batch_backup)
         if res.get("ok"):
             target = summary["repaired"] if existing else summary["migrated"]
             target.extend(res.get("migrated_ids") or [sid])
@@ -4095,7 +4192,7 @@ def _slot_syncable_closed_sessions(dst_slot, cfg=None, window_days=None):
     cfg = cfg if isinstance(cfg, dict) else (CFG or {})
     if window_days is None:
         try:
-            window_days = int(cfg.get("slot_migrate_closed_window_days", 30))
+            window_days = int(cfg.get("slot_migrate_closed_window_days", 7))
         except Exception:
             window_days = 30
     cutoff_ms = int((time.time() - window_days * 86400) * 1000) if window_days > 0 else 0
@@ -4250,6 +4347,8 @@ def slot_activate(slot_id, cfg=None, st=None, migrate_sessions=(), migrate_close
             and cfg.get("slot_migrate_closed_on_switch", True)
             and _slot_share_sessions(slot_id, cfg)):
         _effective.extend(_slot_syncable_closed_sessions(slot_id, cfg))
+    _batch_backup = (_slot_backup_dir("slot-migrate")
+                     if _effective and old != slot_id else None)
     for sid in dict.fromkeys(_effective):
         if not sid or old == slot_id:
             continue
@@ -4258,7 +4357,8 @@ def slot_activate(slot_id, cfg=None, st=None, migrate_sessions=(), migrate_close
             if src and not _slot_migration_allowed(src, slot_id, cfg):
                 log(f"slot share off: skip migrate {str(sid)[:8]} src={src} -> {slot_id} (isolated slot keeps its own conversations)")
                 continue
-            res = slot_migrate_session(src, slot_id, sid, cfg=cfg) if src else {"ok": False, "error": "no active slot"}
+            res = slot_migrate_session(src, slot_id, sid, cfg=cfg,
+                                       backup_dir=_batch_backup) if src else {"ok": False, "error": "no active slot"}
             log(f"slot migrate session {sid} src={src}: ok={res.get('ok')} err={res.get('error', '')} backup={res.get('backup_dir')}")
         except Exception as e:
             log(f"WARN slot migrate session {sid}: {type(e).__name__}: {e}")
@@ -4292,6 +4392,10 @@ def slot_activate(slot_id, cfg=None, st=None, migrate_sessions=(), migrate_close
         return False, detail
     if st is not None:
         st["active_slot"] = slot_id
+    try:
+        _prune_backups(cfg)
+    except Exception as e:
+        log(f"WARN prune backups after activate: {type(e).__name__}: {e}")
     return True, "ok"
 
 def _slot_redact_handoff_text(text):
@@ -4444,7 +4548,7 @@ def cmd_slot(args):
     cfg = load_config()
     CFG = cfg
     if not args:
-        print("用法: codex-auto-switch slot init|add|resume|import-host|import-legacy|list|inspect|verify|start|stop|activate|update|sync ...", file=sys.stderr)
+        print("用法: codex-auto-switch slot init|add|resume|import-host|import-legacy|list|inspect|verify|start|stop|activate|update|sync|prune-backups|dedupe ...", file=sys.stderr)
         return 2
     cmd = args[0]
     rest = args[1:]
@@ -4735,6 +4839,7 @@ def cmd_slot(args):
         _dst_rows = _rows_for(_dst)
         _done, _failed, _skipped = [], [], 0
         _flattened_repair = []
+        _batch_backup = _slot_backup_dir("slot-migrate") if _ids else None
         try:
             for _i, _sid in enumerate(_ids):
                 _src = _slot_find_migration_source(_sid, _dst, preferred=_slot_active())
@@ -4747,7 +4852,8 @@ def cmd_slot(args):
                         and int(_drow[2] or 0) >= int(_srow[2] or 0)):
                     _skipped += 1
                     continue
-                _res = slot_migrate_session(_src, _dst, _sid, cfg=cfg)
+                _res = slot_migrate_session(_src, _dst, _sid, cfg=cfg,
+                                            backup_dir=_batch_backup)
                 if _res.get("ok"):
                     _done.append(_sid)
                 else:
@@ -4782,6 +4888,10 @@ def cmd_slot(args):
                     print(f"  已修复 fork 头元数据 {len(_meta_repaired)} 条 …", flush=True)
                 if _deduped_repair:
                     print(f"  已清理重复 base rollout {len(_deduped_repair)} 条 …", flush=True)
+            try:
+                _prune_backups(cfg)
+            except Exception as e:
+                log(f"WARN prune backups after sync: {type(e).__name__}: {e}")
         finally:
             if _was_active:
                 _ok_act, _det_act = slot_activate(_dst, cfg, None, migrate_sessions=[])
@@ -4793,6 +4903,15 @@ def cmd_slot(args):
                           "deduped_repair": len(_deduped_repair),
                           "failed": _failed}, ensure_ascii=False, indent=1))
         return 0 if not _failed else 1
+    if cmd == "prune-backups":
+        _stats = _prune_backups(cfg, dry_run=_flag("--dry-run"))
+        if "--json" in rest:
+            print(json.dumps({"dry_run": _flag("--dry-run"), **_stats},
+                             ensure_ascii=False, indent=1))
+        else:
+            print(f"备份清理: 删除 {_stats['deleted']} 目录（试运行 {_stats['would_delete']}），"
+                  f"释放 {_stats['freed_bytes']} 字节，保留 {_stats['kept']} 个目录")
+        return 0
     if cmd == "activate":
         if not pos:
             print("用法: slot activate <slot-id> [--json]", file=sys.stderr)
