@@ -3112,15 +3112,17 @@ def smart_copy(src, dst):
                 cloned = False
         if not cloned:
             shutil.copyfile(src, tmp)
-        try:
-            os.chmod(tmp, src.stat().st_mode & 0o777)
-        except OSError:
-            pass
+        # fsync before chmod: the source mode may be read-only (0555 release
+        # files), after which an O_RDWR open would be denied.
         fd = os.open(tmp, os.O_RDWR)
         try:
             os.fsync(fd)
         finally:
             os.close(fd)
+        try:
+            os.chmod(tmp, src.stat().st_mode & 0o777)
+        except OSError:
+            pass
         os.replace(tmp, dst)
         return True
     except Exception:
@@ -5295,8 +5297,28 @@ def cmd_slot(args):
         _done_d, _failed_d = [], []
         try:
             for _canon, _target, _sz, _tsrc in _plan:
+                _dir_saved = []
                 try:
                     _st_before = _target.stat()
+                    # Release trees ship read-only dirs (0555): temporarily
+                    # add owner-write on the target's ancestor chain so the
+                    # tmp+replace can land, then restore modes exactly.
+                    _p = _target.parent
+                    while True:
+                        try:
+                            _mode = _p.stat().st_mode & 0o777
+                        except OSError:
+                            break
+                        if _mode & 0o200:
+                            break
+                        try:
+                            os.chmod(_p, _mode | 0o200)
+                        except OSError:
+                            break
+                        _dir_saved.append((_p, _mode))
+                        if _p == _p.parent:
+                            break
+                        _p = _p.parent
                     smart_copy(_canon, _target)
                     try:
                         os.utime(_target, (_st_before.st_atime, _st_before.st_mtime))
@@ -5306,6 +5328,12 @@ def cmd_slot(args):
                 except Exception as e:
                     _failed_d.append((str(_target), f"{type(e).__name__}: {e}"))
                     log(f"WARN slot dedupe { _target}: {type(e).__name__}: {e}")
+                finally:
+                    for _dp, _mode in reversed(_dir_saved):
+                        try:
+                            os.chmod(_dp, _mode)
+                        except OSError:
+                            pass
         finally:
             if _was_active:
                 _ok_act, _det_act = slot_activate(_active_now, cfg, None, migrate_sessions=[])

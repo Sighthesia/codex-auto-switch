@@ -71,6 +71,14 @@ except OSError:
     pass
 assert not (work / "out.bin").exists()
 assert not list(work.glob(".*.tmp*")), list(work.glob(".*.tmp*"))
+# read-only source mode (0555 release files): fsync must happen before chmod
+ro_src = work / "ro.bin"
+ro_src.write_bytes(b"R" * 1024)
+os.chmod(ro_src, 0o555)
+ro_dst = work / "ro-dst.bin"
+assert cas.smart_copy(ro_src, ro_dst) is True
+assert ro_dst.read_bytes() == ro_src.read_bytes()
+assert (ro_dst.stat().st_mode & 0o777) == 0o555
 print("smart_copy OK")
 
 # ---- _prune_backups: age + cap + keep-batch floor, *-repair untouched ----
