@@ -846,7 +846,7 @@ _STR = {
         "dash_week_adds": "加号数 {n}/{total}（本周/总）",
         "dash_nodata": "无数据 {n}",
         "dash_capacity": "总余量 ≈{five:.1f}×(5h) / {seven:.1f}×(周)",
-        "dash_use_ratio": "使用/恢复比 5h {r5:.1f}× {b5} 周 {r7:.1f}× {b7}{verdict}",
+        "dash_use_ratio": "使用/恢复比 5h {r5:.1f}×/周 {r7:.1f}×{verdict}",
         "dash_use_fast": "·偏快",
         "dash_use_faster": "·过快",
         "dash_recovery": "最早恢复 {when}",
@@ -923,6 +923,11 @@ _STR = {
         "report_ratio_meta": "1.0× 正常 · ≥1.5× 偏快 · ≥3.0× 过快",
         "report_ratio_week": "周",
         "report_ratio_normal": "正常",
+        "report_ratio_fast": "偏快",
+        "report_ratio_faster": "过快",
+        "report_ratio_cell": "{label} {val:.2f}× {verdict}",
+        "report_ratio_cell_none": "{label} —",
+        "report_ratio_prefix": "使用/恢复比 {text}",
         "report_advice_label": "建议",
         "report_adv_empty": "池为空，没有可统计账号",
         "report_adv_no_usable": "无可用账号",
@@ -1228,7 +1233,7 @@ _STR = {
         "dash_week_adds": "added {n}/{total} (week/total)",
         "dash_nodata": "no-data {n}",
         "dash_capacity": "pool ≈{five:.1f}×(5h) / {seven:.1f}×(7d)",
-        "dash_use_ratio": "use/recover 5h {r5:.1f}× {b5} 7d {r7:.1f}× {b7}{verdict}",
+        "dash_use_ratio": "use/recover 5h {r5:.1f}×/7d {r7:.1f}×{verdict}",
         "dash_use_fast": "·fast",
         "dash_use_faster": "·too fast",
         "dash_recovery": "earliest recovery {when}",
@@ -1305,6 +1310,11 @@ _STR = {
         "report_ratio_meta": "1.0× normal · ≥1.5× fast · ≥3.0× too fast",
         "report_ratio_week": "7d",
         "report_ratio_normal": "normal",
+        "report_ratio_fast": "fast",
+        "report_ratio_faster": "too fast",
+        "report_ratio_cell": "{label} {val:.2f}× {verdict}",
+        "report_ratio_cell_none": "{label} —",
+        "report_ratio_prefix": "use/recover {text}",
         "report_advice_label": "Advice",
         "report_adv_empty": "Pool is empty",
         "report_adv_no_usable": "No usable accounts",
@@ -10607,17 +10617,6 @@ def bar(pct):
     filled = max(0, min(10, int(round(pct / 10))))
     return "█" * filled + "░" * (10 - filled)
 
-def _ratio_mini_bar(value, width=4):
-    """Compact 0–3× use/recovery ratio bar (1.0 normal, >=1.5 fast, >=3 too fast)."""
-    try:
-        v = max(0.0, min(3.0, float(value)))
-    except (TypeError, ValueError):
-        return "░" * width
-    filled = int(round(v / 3.0 * width))
-    if v > 0 and filled == 0:
-        filled = 1
-    filled = max(0, min(width, filled))
-    return "█" * filled + "░" * (width - filled)
 
 def _disp_width(text):
     return sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in str(text))
@@ -16654,9 +16653,9 @@ def run_tui():
                             segs.extend(blk[r])
                         rows.append(segs)
 
-            # ---- Overview: supplemental status row + use/recovery ratio bars ----
-            _ov_lbls = (s("dash_row_status", cfg_l), s("dash_row_check", cfg_l),
-                        s("dash_row_env", cfg_l))
+            # ---- Overview: supplemental status + numeric ratio rows ----
+            _ov_lbls = (s("dash_row_status", cfg_l), s("dash_row_usage", cfg_l),
+                        s("dash_row_check", cfg_l), s("dash_row_env", cfg_l))
             _ov_lbl_w = max(_disp_width(x) for x in _ov_lbls) + 2
 
             def _ov_row(label, cells):
@@ -16705,35 +16704,26 @@ def run_tui():
                     n=int(t.get("shelved") or 0)), theme.muted))
             _ov_row(s("dash_row_status", cfg_l), _st_cells)
 
-            add_line(_section(s("report_ratio_title", cfg_l),
-                              s("report_ratio_meta", cfg_l)))
-            _ratio_bar_w = max(8, min(48, avail - 28))
+            _ratio_cells = []
             for _rk, _rlabel in (("five", "5h"),
                                  ("seven", s("report_ratio_week", cfg_l))):
                 _rval = None if not ratio else float(ratio.get(_rk) or 0)
                 if _rval is None:
-                    add_line([
-                        ("  ", theme.text), (pad_disp(_rlabel, 4), theme.accent),
-                        ("  ", theme.text), (_rjust_disp("—", 7), theme.muted),
-                        ("  ", theme.text), ("░" * _ratio_bar_w, theme.muted),
-                        ("  ", theme.text), ("—", theme.muted)])
+                    _ratio_cells.append((s("report_ratio_cell_none", cfg_l).format(
+                        label=_rlabel), theme.muted))
                     continue
                 if _rval >= 3.0:
-                    _tone, _vt = theme.err, s("dash_use_faster", cfg_l)
+                    _tone, _vt = theme.err, s("report_ratio_faster", cfg_l)
                 elif _rval >= 1.5:
-                    _tone, _vt = theme.warn, s("dash_use_fast", cfg_l)
+                    _tone, _vt = theme.warn, s("report_ratio_fast", cfg_l)
                 else:
                     _tone, _vt = theme.ok, s("report_ratio_normal", cfg_l)
-                _fill = int(round(max(0.0, min(3.0, _rval)) / 3.0 * _ratio_bar_w))
-                if _rval > 0 and _fill == 0:
-                    _fill = 1
-                _fill = max(0, min(_ratio_bar_w, _fill))
-                add_line([
-                    ("  ", theme.text), (pad_disp(_rlabel, 4), theme.accent),
-                    ("  ", theme.text), (_rjust_disp(f"{_rval:.2f}×", 7), _tone),
-                    ("  ", theme.text), ("█" * _fill, _tone),
-                    ("░" * (_ratio_bar_w - _fill), theme.muted),
-                    ("  ", theme.text), (_vt, _tone)])
+                _txt = s("report_ratio_cell", cfg_l).format(
+                    label=_rlabel, val=_rval, verdict=_vt)
+                if _rk == "five":
+                    _txt = s("report_ratio_prefix", cfg_l).format(text=_txt)
+                _ratio_cells.append((_txt, _tone))
+            _ov_row(s("dash_row_usage", cfg_l), _ratio_cells)
 
             # ---- Advice line ----
             def _advice_view(item):
@@ -16779,23 +16769,36 @@ def run_tui():
             if adv_list:
                 lbl = s("report_advice_label", cfg_l)
                 lbl_w = max(6, _disp_width(lbl) + 2)
-                indent = 2 + lbl_w
-                max_text = max(8, avail - indent)
-                shown = adv_list[:4]
-                for ai, item in enumerate(shown):
+                maxw = max(8, avail - 2 - lbl_w)
+                sep = " · "
+                sepw = _disp_width(sep)
+                adv_lines, cur, cur_w = [], [], 0
+                for item in adv_list:
                     icon, txt, attr = _advice_view(item)
-                    for ci, chunk in enumerate(_wrap_disp(icon + " " + txt, max_text)):
-                        segs = [("  ", theme.text)]
-                        if ai == 0 and ci == 0:
-                            segs.append((pad_disp(lbl, lbl_w), theme.accent_bold))
-                        else:
-                            segs.append((" " * lbl_w, theme.text))
-                        segs.append((chunk, attr))
-                        add_line(segs)
-                if len(adv_list) > len(shown):
-                    add_line([(" " * indent, theme.text),
-                              (s("report_adv_more", cfg_l).format(
-                                  n=len(adv_list) - len(shown)), theme.muted)])
+                    chunks = _wrap_disp(icon + " " + txt, maxw)
+                    for ci, chunk in enumerate(chunks):
+                        cw = _disp_width(chunk)
+                        if cur and cur_w + sepw + cw > maxw:
+                            adv_lines.append(cur)
+                            cur, cur_w = [], 0
+                        if cur:
+                            cur.append((sep, theme.muted))
+                            cur_w += sepw
+                        cur.append((chunk, attr))
+                        cur_w += cw
+                        if ci < len(chunks) - 1:
+                            adv_lines.append(cur)
+                            cur, cur_w = [], 0
+                if cur:
+                    adv_lines.append(cur)
+                for li, ln in enumerate(adv_lines):
+                    segs = [("  ", theme.text)]
+                    if li == 0:
+                        segs.append((pad_disp(lbl, lbl_w), theme.accent_bold))
+                    else:
+                        segs.append((" " * lbl_w, theme.text))
+                    segs.extend(ln)
+                    add_line(segs)
 
             # ---- Overview: operations & environment rows ----
             _ops_cells = []
@@ -17649,9 +17652,7 @@ def run_tui():
                 elif _rmax >= 1.5:
                     _vtxt, _vattr = s("dash_use_fast", cfg_now), theme.warn
                 usage_cells.append((s("dash_use_ratio", cfg_now).format(
-                    r5=_r5, r7=_r7,
-                    b5=_ratio_mini_bar(_r5), b7=_ratio_mini_bar(_r7),
-                    verdict=_vtxt), _vattr))
+                    r5=_r5, r7=_r7, verdict=_vtxt), _vattr))
             # Today's usage ≈ one window per switch today + current account's
             # consumed 5h fraction (estimate: limit switches mean the outgoing
             # account's window was spent).

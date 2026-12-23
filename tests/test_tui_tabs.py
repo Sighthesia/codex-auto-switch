@@ -240,8 +240,10 @@ assert any("账号体检报表" in t and "可用" in t and "废号" in t
            and "使用/恢复比" in t and "加号数" in t and "操作" in t
            and "环境" in t and "长期统计" in t for t in txts), \
     "report KPI dashboard / overview missing"
-assert any("使用/恢复比" in t and "×" in t and "█" in t and "░" in t
-           for t in txts), "report use/recovery ratio bars missing"
+assert any("使用/恢复比" in t and "×" in t for t in txts), \
+    "report use/recovery ratio row missing"
+assert not any("▍ 使用/恢复比" in t for t in txts), \
+    "ratio must be an overview row, not a section title"
 assert any("a@example.test" in t and "逐账号" in t for t in txts), \
     "report per-account table missing after End"
 print("TUI report tab OK")

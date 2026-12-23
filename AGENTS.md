@@ -436,9 +436,10 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   other slots are pulled on demand, subagent ids resolve to their root
   parent) then execs `codex resume <resumable_id>`. Report tab renders
   `_pool_report_data` as a compact 3-row KPI card dashboard (可用/废号/切号/池余量
-  with composition bar; 4 across on wide terminals, 2×2 on narrow), an overview strip mirroring the Accounts 总览 (状态 row:
-  加号数/并发数/无数据/静置; `使用/恢复比` 0–3× bar chart for 5h/周 with
-  正常/偏快/过快 thresholds; 操作 and 环境 rows), prioritized advice, followed
+  with composition bar; 4 across on wide terminals, 2×2 on narrow), an overview
+  strip mirroring the Accounts 总览 (状态 row: 加号数/并发数/无数据/静置;
+  用量 row with numeric `使用/恢复比` 5h/周 + 正常/偏快/过快 verdict, no bar;
+  操作 and 环境 rows), horizontally packed/wrapped advice, followed
   by aligned, width-adaptive tables with sticky header/scroll position (`r` refresh):
   long-term stats, added-cohort
   survival analysis (`survival.cohorts` from created_at→dead_at or alive
@@ -511,10 +512,9 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   account's consumed 5h fraction (estimate: each limit switch spent one
   window); pool capacity (`总余量`) in full-window units (sum of remaining
   %/100 over enabled healthy accounts, 5h and 7d); `使用/恢复比` shown early
-  in the 用量 row as 5h/周 numbers plus compact 4-cell bars (same 0–3× scale
-  as the Report bar chart; `_ratio_mini_bar`) = Σused_fraction / Σelapsed_fraction
-  over enabled healthy accounts for the 5h and weekly rolling windows,
-  where elapsed_fraction
+  in the 用量 row as 5h/周 numbers (+ 偏快/过快 verdict, no bar) =
+  Σused_fraction / Σelapsed_fraction over enabled healthy accounts for the
+  5h and weekly rolling windows, where elapsed_fraction
   (clamped 0.02–1) = (now − (reset − window_len)) / window_len is the
   linear recovery progress; ratio ≥1.5 appends `·偏快` (warn), ≥3 `·过快`
   (err); earliest recovery.

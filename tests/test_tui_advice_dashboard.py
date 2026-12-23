@@ -262,7 +262,7 @@ for piece in ("可用 3/6", "废号数 1/2（本周/总；失效 1·降智停用
     assert piece in status_row, (piece, status_row)
 usage_row = rows[4]
 assert "使用/恢复比" in usage_row and "5h" in usage_row and "周" in usage_row, usage_row
-assert "█" in usage_row and "░" in usage_row, usage_row
+assert "×" in usage_row and "░" not in usage_row, usage_row
 assert "建议切换到 two@example.com" in adv_row, adv_row
 assert "当前 5h 剩 12%" in adv_row and "对方 80%" in adv_row, adv_row
 assert "1 个账号登录失效" in adv_row and "G 全部" in adv_row, adv_row
@@ -317,7 +317,7 @@ assert "系统与服务" in "\n".join(rows) or "切号与续跑" in "\n".join(ro
 # ---- 4. Narrow + English dashboard rendering ------------------------------
 write_snapshot(MIXED, ["a2", "a6"])
 rows = run_session(80, 24, [("WAIT", 0.35), (ord("q"), 0.0)])
-assert "使用/恢复比" in rows[4] and "█" in rows[4], rows[4]
+assert "使用/恢复比" in rows[4] and "░" not in rows[4], rows[4]
 adv_row = rows[5]
 assert "建议切换到 two@example.com" in adv_row, adv_row
 assert "…" not in adv_row, adv_row  # width-aware packing, no clipped half-phrase
