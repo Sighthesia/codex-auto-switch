@@ -25,10 +25,11 @@ cas.DRY_RUN = False
 cas.CFG = cas.load_config()
 
 cas.slot_init("slot-01", email="a@example.test")
+cas.slot_init("slot-02", email="b@example.test")
 cas._slot_set_active("slot-01")
 
-EMAILS = {"slot-01": "a@example.test"}
-cas.official_providers = lambda: [("slot-01", "slot-01")]
+EMAILS = {"slot-01": "a@example.test", "slot-02": "b@example.test"}
+cas.official_providers = lambda: [("slot-01", "slot-01"), ("slot-02", "slot-02")]
 cas.account_email = lambda pid, name="": EMAILS.get(pid, name or pid)
 cas.account_profile = lambda pid, name="": {
     "email": EMAILS.get(pid, ""), "plan": "plus", "login_at": "2026-12-19", "providers": 1}
@@ -42,12 +43,21 @@ cfg_path = Path(os.environ["CODEX_AUTO_SWITCH_CONFIG"])
 cfg_path.parent.mkdir(parents=True, exist_ok=True)
 cfg_path.write_text(json.dumps({
     "language": "zh", "quota_cache_ttl_sec": 3600,
-    "account_backend": "slot", "accounts": {},
+    "account_backend": "slot", "accounts": {
+        "slot-02": {"enabled": False, "archived": True,
+                    "archived_at": time.time() - 3600,
+                    "archive_reason": "tui-x"},
+    },
 }, ensure_ascii=False), encoding="utf-8")
 
 state_dir = Path(os.environ["CODEX_AUTO_SWITCH_STATE_DIR"])
 state_dir.mkdir(parents=True, exist_ok=True)
 now = time.time()
+cas.STATE_FILE.write_text(json.dumps({
+    "account_events": {"slot-02": {
+        "degraded_marks": 1, "last_mark_at": now - 4100,
+        "last_mark_reason": "degraded", "switches_to": 1}},
+}, ensure_ascii=False), encoding="utf-8")
 snapshot = {
     "saved_at": now, "valid_until": now + 3600, "queried_at_max": now - 60,
     "candidates": [], "results": [
@@ -57,7 +67,12 @@ snapshot = {
          "resets5": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now + 2 * 3600)),
          "resets7": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now + 3 * 86400)),
          "queried_at": now - 60,
-         "snap_state": "st_current"}],
+         "snap_state": "st_current"},
+        {"id": "slot-02", "name": "slot-02", "email": "b@example.test",
+         "plan": "Plus", "login_at": "2026-12-18T00:00:00Z", "providers": 1,
+         "current": False, "ok": True, "five": 50.0, "seven": 50.0,
+         "resets5": None, "resets7": None, "queried_at": now - 60,
+         "snap_state": "st_archived"}],
 }
 cas.QUOTA_CACHE_FILE.write_text(json.dumps(snapshot, ensure_ascii=False), encoding="utf-8")
 cas.latest_check_marks = lambda: {"by_slot": {}, "by_email": {}, "latest": None, "count": 0}
@@ -258,4 +273,18 @@ assert any("总览" in t for t in txts), "accounts tab did not render after e"
 assert not any("账号体检报表" in t for t in txts), \
     "e shortcut still jumps from Accounts to Report"
 print("TUI e-report shortcut removed OK")
+
+# 4) bottom archived placeholder opens the dedicated archived page
+snapshots = []
+rc = run_with([("WAIT", 0.4), (KEYS["KEY_END"], 0.0),
+               (KEYS["KEY_UP"], 0.0), ("WAIT", 0.3),
+               (KEYS["KEY_ENTER"], 0.0), ("WAIT", 0.4),
+               (ord("q"), 0.0), ("WAIT", 0.2), (ord("q"), 0.0), ("WAIT", 0.2)])
+assert rc == 0, rc
+txts = frames_text()
+assert any("已归档 1 个账号" in t for t in txts), "archived placeholder missing"
+assert any("已归档账号" in t and "b@example.test" in t and "降智" in t
+           and "添加" in t and "已静置" in t and "archive reason" not in t
+           for t in txts), "archived overlay missing fields"
+print("TUI archived page OK")
 print("TUI TAB TESTS PASSED")

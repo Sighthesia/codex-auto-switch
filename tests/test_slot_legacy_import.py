@@ -28,7 +28,10 @@ CFG.write_text(json.dumps({
     "language": "zh", "account_backend": "slot",
     "slot_proxy_mode_default": "shared",
     "slot_shared_proxy_url": "http://127.0.0.1:10808",
-    "accounts": {"old-prov-1": {"archived": True, "archived_at": now - 500}},
+    "accounts": {"old-prov-1": {
+        "archived": True, "archived_at": now - 500,
+        "disabled_reason": "capacity", "disabled_at": now - 700,
+        "shelved": True, "shelved_at": now - 650}},
 }, ensure_ascii=False), encoding="utf-8")
 
 # legacy CC DB + OAuth store
@@ -58,7 +61,8 @@ Path(os.environ["CC_SWITCH_OAUTH_JSON"]).write_text(json.dumps({
         "aid1": {"account_id": "aid1", "email": "alice@example.com",
                  "chatgpt_account_id": "chatgpt-alice"},
         "aid2": {"account_id": "aid2", "email": "carol@example.com",
-                 "chatgpt_account_id": "chatgpt-carol"},
+                 "chatgpt_account_id": "chatgpt-carol",
+                 "authenticated_at": now - 86400 * 20},
         "aid3": {"account_id": "aid3", "email": "existing@example.com",
                  "chatgpt_account_id": "chatgpt-existing"},
     },
@@ -103,7 +107,13 @@ raw = json.loads(CFG.read_text(encoding="utf-8"))
 acfg = cas.account_cfg_for({"id": alice_sid, "name": alice_sid}, cas.load_config())
 assert acfg.get("archived") is True and acfg.get("archive_reason") == "legacy-import", acfg
 assert abs(float(acfg.get("archived_at") or 0) - (now - 500)) < 2, acfg
+assert acfg.get("disabled_reason") == "capacity", acfg
+assert abs(float(acfg.get("disabled_at") or 0) - (now - 700)) < 2, acfg
+assert acfg.get("shelved") is True, acfg
+assert abs(float(acfg.get("shelved_at") or 0) - (now - 650)) < 2, acfg
 meta = cas._load_slot_meta(alice_sid)
+assert meta.get("disabled_reason") == "capacity", meta
+assert abs(float(meta.get("shelved_at") or 0) - (now - 650)) < 2, meta
 assert meta["account_email"] == "alice@example.com"
 assert meta["account_id"] == "chatgpt-alice", meta
 assert meta["enabled"] is False
@@ -111,6 +121,20 @@ assert meta["enabled"] is False
 assert meta["created_at"].startswith(time.strftime("%Y-%m-%d", time.gmtime(now - 86400 * 40))), meta
 # other imports keep existing keys untouched
 assert raw["accounts"].get("old-prov-1", {}).get("archived") is True
+
+# OAuth-only legacy account (no provider card) falls back to auth timestamp
+carol_sid = by_email["carol@example.com"]
+carol_meta = cas._load_slot_meta(carol_sid)
+assert carol_meta["created_at"].startswith(
+    time.strftime("%Y-%m-%d", time.gmtime(now - 86400 * 20))), carol_meta
+# archived page data helper exposes restored legacy fields
+arc_rows = cas._archived_accounts_data(
+    cas.load_config(), st=json.loads(cas.STATE_FILE.read_text(encoding="utf-8")),
+    now=now)
+arc_alice = next(r for r in arc_rows if r["id"] == alice_sid)
+assert arc_alice["kind"] == "degraded", arc_alice
+assert arc_alice["shelved_at"] is not None and arc_alice["created_at"] is not None
+assert arc_alice["idle_sec"] is not None and arc_alice["idle_sec"] > 0
 
 # counters + histories migrated to the new slot id
 st = json.loads(cas.STATE_FILE.read_text(encoding="utf-8"))

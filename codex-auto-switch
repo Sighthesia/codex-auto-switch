@@ -729,6 +729,24 @@ _STR = {
         "target_add_account": "新增账号",
         "add_slot_label": "新增账号", "add_slot_hint": "Enter 输入 邮箱---密码---2FA密钥",
         "keys_addslot": [("Enter", "新增"), ("Tab/1-4", "切页"), ("q", "退出")],
+        "archive_slot_label": "已归档 {n} 个账号",
+        "archive_slot_hint": "Enter/点击查看归档原因、标记/降智、添加与静置时间",
+        "keys_archiveslot": [("Enter", "查看"), ("Tab/1-4", "切页"), ("a", "新增"), ("q", "退出")],
+        "archive_overlay_title": "已归档账号",
+        "archive_overlay_empty": "暂无归档账号",
+        "archive_col_account": "账号", "archive_col_kind": "类型",
+        "archive_col_marks": "标记", "archive_col_added": "添加",
+        "archive_col_quiet": "静置/归档", "archive_col_idle": "已静置",
+        "archive_col_archived": "归档", "archive_col_reason": "原因",
+        "archive_kind_degraded": "降智", "archive_kind_capacity": "容量标记",
+        "archive_kind_flagged": "被标记", "archive_kind_plain": "单纯归档",
+        "archive_mark_degraded": "降智 {n}", "archive_mark_capacity": "容量 {n}",
+        "archive_mark_flagged": "标记 {n}",
+        "archive_reason_legacy": "导入", "archive_reason_manual": "手动",
+        "archive_reason_tui": "TUI",
+        "archive_note": "静置/归档优先显示静置时间，否则归档/导入时间；已静置为距今时长",
+        "keys_overlay_archive": [("↑↓/jk", "滚动"), ("PgUp/PgDn", "翻页"),
+                                 ("Home/End", "首尾"), ("Esc/q", "返回")],
         "add_hint": "按 Enter 粘贴凭据",
         "add_prompt": "新增账号（邮箱---密码---2FA密钥）: ",
         "add_running": "正在新增账号…（如遇人工验证请在浏览器窗口完成）",
@@ -1116,6 +1134,24 @@ _STR = {
         "target_add_account": "Add account",
         "add_slot_label": "Add account", "add_slot_hint": "Enter for email---password---2FA",
         "keys_addslot": [("Enter", "add"), ("Tab/1-4", "tabs"), ("q", "quit")],
+        "archive_slot_label": "{n} archived account(s)",
+        "archive_slot_hint": "Enter/click for archive reason, marks/degraded, added & shelve times",
+        "keys_archiveslot": [("Enter", "view"), ("Tab/1-4", "tabs"), ("a", "add"), ("q", "quit")],
+        "archive_overlay_title": "Archived accounts",
+        "archive_overlay_empty": "No archived accounts",
+        "archive_col_account": "account", "archive_col_kind": "kind",
+        "archive_col_marks": "marks", "archive_col_added": "added",
+        "archive_col_quiet": "shelved/arch", "archive_col_idle": "idle",
+        "archive_col_archived": "archived", "archive_col_reason": "reason",
+        "archive_kind_degraded": "degraded", "archive_kind_capacity": "capacity",
+        "archive_kind_flagged": "marked", "archive_kind_plain": "archived",
+        "archive_mark_degraded": "degr {n}", "archive_mark_capacity": "cap {n}",
+        "archive_mark_flagged": "mark {n}",
+        "archive_reason_legacy": "import", "archive_reason_manual": "manual",
+        "archive_reason_tui": "TUI",
+        "archive_note": "shelved/archived uses shelve time when set, else archive/import time; idle = age",
+        "keys_overlay_archive": [("↑↓/jk", "scroll"), ("PgUp/PgDn", "page"),
+                                 ("Home/End", "top/bottom"), ("Esc/q", "back")],
         "add_hint": "Enter credential",
         "add_prompt": "Add account (email---password---2FA): ",
         "add_running": "Adding account… (finish any verification in the browser)",
@@ -1445,6 +1481,12 @@ def account_cfg_for(q, cfg):
                     entry["archived_at"] = meta.get("archived_at")
                 if meta.get("archive_reason"):
                     entry["archive_reason"] = meta.get("archive_reason")
+            if meta.get("shelved"):
+                entry["shelved"] = True
+                if isinstance(meta.get("shelved_at"), (int, float)):
+                    entry["shelved_at"] = meta.get("shelved_at")
+            elif isinstance(meta.get("shelved_at"), (int, float)):
+                entry["shelved_at"] = meta.get("shelved_at")
     email = account_email(q["id"], q.get("name", ""))
     for key in (q["id"], email, q.get("name", "")):
         hit = cfg.get("accounts", {}).get(key)
@@ -2045,12 +2087,14 @@ def _legacy_cc_accounts():
     """Pre-slot CC-Switch official accounts (deduped by email).
 
     Sources: the CC Switch OAuth store (`email`, `account_id`,
-    `chatgpt_account_id`) and official provider cards (provider id,
-    `created_at` ms, authBinding accountId, email parsed from the card name
-    or matched via the OAuth store). Old config annotations only contribute
-    archive timestamps. Returns sorted dicts:
+    `chatgpt_account_id`, `authenticated_at`) and official provider cards
+    (provider id, `created_at` ms, authBinding accountId, email parsed from
+    the card name or matched via the OAuth store). Old config annotations
+    contribute archive timestamps, disable marks and shelve timestamps so
+    pre-slot history survives the migration. Returns sorted dicts:
     {email, provider_ids, account_id, chatgpt_account_id, created_ts,
-     archived_at, archived_source}.
+     archived_at, archived_source, disabled_reason, disabled_at,
+     shelved, shelved_at}.
     """
     out = {}
 
@@ -2060,8 +2104,19 @@ def _legacy_cc_accounts():
             return None
         return out.setdefault(em, {
             "email": em, "provider_ids": [], "account_id": "",
-            "chatgpt_account_id": "", "created_ts": None,
-            "archived_at": None, "archived_source": False})
+            "chatgpt_account_id": "", "created_ts": None, "auth_ts": None,
+            "archived_at": None, "archived_source": False,
+            "disabled_reason": None, "disabled_at": None,
+            "shelved": False, "shelved_at": None})
+
+    def _ts(v):
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            x = float(v)
+            if x > 1e11:
+                x /= 1000.0
+            if x > 0:
+                return x
+        return None
 
     oauth_by_aid = {}
     try:
@@ -2082,6 +2137,9 @@ def _legacy_cc_accounts():
                         r["account_id"] = aid
                     if not r["chatgpt_account_id"]:
                         r["chatgpt_account_id"] = chatgpt_id
+                    ats = _ts(v.get("authenticated_at"))
+                    if ats and (r["auth_ts"] is None or ats < r["auth_ts"]):
+                        r["auth_ts"] = ats
     except Exception:
         pass
     try:
@@ -2121,27 +2179,44 @@ def _legacy_cc_accounts():
             r["account_id"] = aid
         if not r["chatgpt_account_id"] and aid in oauth_by_aid:
             r["chatgpt_account_id"] = oauth_by_aid[aid][1]
-        try:
-            raw_ts = float(created)
-            ts = raw_ts / 1000.0 if raw_ts > 1e11 else raw_ts
-            if ts > 0 and (r["created_ts"] is None or ts < r["created_ts"]):
-                r["created_ts"] = ts
-        except (TypeError, ValueError):
-            pass
+        ts = _ts(created)
+        if ts and (r["created_ts"] is None or ts < r["created_ts"]):
+            r["created_ts"] = ts
+    for r in out.values():
+        # OAuth-only legacy accounts lack a provider-card created_at; fall
+        # back to the original authentication timestamp (better than import time).
+        if r["created_ts"] is None and r.get("auth_ts"):
+            r["created_ts"] = r["auth_ts"]
+        r.pop("auth_ts", None)
     try:
         raw_accs = load_raw_config().get("accounts") or {}
     except Exception:
         raw_accs = {}
     for r in out.values():
-        for sel in list(r["provider_ids"]) + [r["email"], r.get("account_id") or ""]:
+        for sel in (list(r["provider_ids"])
+                    + [r["email"], r.get("account_id") or ""]):
             if not sel:
                 continue
             ac = raw_accs.get(sel)
-            if isinstance(ac, dict) and ac.get("archived"):
+            if not isinstance(ac, dict):
+                continue
+            if ac.get("archived"):
                 r["archived_source"] = True
-                at = ac.get("archived_at")
-                if isinstance(at, (int, float)) and not isinstance(at, bool) and at > 0:
-                    r["archived_at"] = float(at)
+                at = _ts(ac.get("archived_at"))
+                if at:
+                    r["archived_at"] = at
+            dr = ac.get("disabled_reason")
+            if isinstance(dr, str) and dr.strip() and not r["disabled_reason"]:
+                r["disabled_reason"] = dr.strip()
+            dat = _ts(ac.get("disabled_at"))
+            if dat:
+                r["disabled_at"] = max(r["disabled_at"] or 0.0, dat)
+            sat = _ts(ac.get("shelved_at"))
+            if sat:
+                r["shelved_at"] = max(r["shelved_at"] or 0.0, sat)
+                r["shelved"] = True
+            elif ac.get("shelved") is True:
+                r["shelved"] = True
     return sorted(out.values(), key=lambda r: r["email"])
 
 
@@ -2155,8 +2230,11 @@ def _slot_import_legacy(cfg=None, dry_run=False):
     in statistics / reports. Legacy per-account counters (account_events)
     are merged into the new slot id and switch/mark history entries keyed by
     old provider ids are remapped/copied; degrade-check evidence files match
-    by account email automatically. Existing slots and old data are untouched;
-    a backup of config/state/slots index is written first.
+    by account email automatically. Old config disable marks and shelve
+    timestamps are carried over too; re-running also backfills those fields
+    (and OAuth auth-time created_at fallbacks) into existing legacy-import
+    shells. Existing non-legacy slots and old config keys are untouched;
+    a backup of config/state/slots index is written first when anything changes.
     """
     cfg = cfg if cfg is not None else load_config()
     accounts = _legacy_cc_accounts()
@@ -2166,13 +2244,69 @@ def _slot_import_legacy(cfg=None, dry_run=False):
         em = str(meta.get("account_email") or "").strip().lower()
         if em:
             existing[em] = sid
+
+    def _iso(ts):
+        try:
+            return datetime.fromtimestamp(float(ts), timezone.utc).strftime(
+                "%Y-%m-%dT%H:%M:%SZ")
+        except (TypeError, ValueError, OSError):
+            return None
+
+    now_import = time.time()
+
+    def _legacy_patch(r, meta, is_new):
+        meta = meta or {}
+        cfg_patch, meta_patch = {}, {}
+        if r.get("created_ts"):
+            iso = _iso(r["created_ts"])
+            if iso and meta.get("created_at") != iso:
+                meta_patch["created_at"] = iso
+        if r.get("disabled_reason") and not meta.get("disabled_reason"):
+            cfg_patch["disabled_reason"] = r["disabled_reason"]
+        if r.get("disabled_at") and not meta.get("disabled_at"):
+            cfg_patch["disabled_at"] = float(r["disabled_at"])
+        if (r.get("shelved") or r.get("shelved_at")) \
+                and not meta.get("shelved") and not meta.get("shelved_at"):
+            cfg_patch["shelved"] = True
+            if r.get("shelved_at"):
+                cfg_patch["shelved_at"] = float(r["shelved_at"])
+        cur_arch = _report_epoch(meta.get("archived_at"))
+        arch_at = r.get("archived_at")
+        if arch_at is None:
+            if not is_new and cur_arch is not None:
+                arch_at = cur_arch
+            else:
+                orig_upd = _report_epoch(meta.get("updated_at"))
+                if not is_new and orig_upd is not None:
+                    arch_at = orig_upd
+                else:
+                    arch_at = now_import
+        if is_new:
+            cfg_patch.update({"archived": True, "archived_at": arch_at,
+                              "archive_reason": "legacy-import"})
+        else:
+            if cur_arch is None:
+                cfg_patch["archived"] = True
+                cfg_patch["archived_at"] = arch_at
+            if meta.get("archived") is not True:
+                cfg_patch["archived"] = True
+            if not meta.get("archive_reason"):
+                cfg_patch["archive_reason"] = "legacy-import"
+        return cfg_patch, meta_patch
+
     used = set(_slot_ids()) | set(_load_slots_index().get("slots") or [])
     n = 1
-    plans, skipped = [], []
+    plans, skipped, backfills = [], [], []
     for r in accounts:
         em = r["email"]
         if em in existing:
-            skipped.append({"email": em, "slot_id": existing[em], "reason": "existing-slot"})
+            sid = existing[em]
+            skipped.append({"email": em, "slot_id": sid, "reason": "existing-slot"})
+            meta = _load_slot_meta(sid) or {}
+            if meta.get("archive_reason") == "legacy-import":
+                cfg_patch, meta_patch = _legacy_patch(r, meta, False)
+                if cfg_patch or meta_patch:
+                    backfills.append((sid, r, cfg_patch, meta_patch))
             continue
         while f"slot-{n:02d}" in used:
             n += 1
@@ -2182,11 +2316,14 @@ def _slot_import_legacy(cfg=None, dry_run=False):
     imported = [{"slot_id": sid, "email": r["email"], "created_ts": r["created_ts"],
                  "archived_at": r["archived_at"], "provider_ids": list(r["provider_ids"])}
                 for sid, r in plans]
+    backfill_preview = [{"slot_id": sid, "email": r["email"],
+                         "fields": sorted(set(cp) | set(mp))}
+                        for sid, r, cp, mp in backfills]
     if dry_run:
         return {"accounts": len(accounts), "imported": imported, "skipped": skipped,
-                "backup": None, "dry_run": True}
+                "backfilled": backfill_preview, "backup": None, "dry_run": True}
     backup = None
-    if plans:
+    if plans or backfills:
         ts = time.strftime("%Y%m%d-%H%M%S")
         bdir = STATE_DIR / "backups" / f"legacy-import-{ts}"
         try:
@@ -2202,6 +2339,17 @@ def _slot_import_legacy(cfg=None, dry_run=False):
             backup = str(bdir)
         except Exception:
             backup = None
+    backfilled = []
+    for sid, r, cfg_patch, meta_patch in backfills:
+        if cfg_patch:
+            save_account_cfg(sid, cfg_patch)
+        if meta_patch:
+            try:
+                _slot_update_meta(sid, meta_patch)
+            except Exception:
+                pass
+        backfilled.append({"slot_id": sid, "email": r["email"],
+                           "fields": sorted(set(cfg_patch) | set(meta_patch))})
     st = load_state()
     changed_state = False
     for sid, r in plans:
@@ -2209,19 +2357,15 @@ def _slot_import_legacy(cfg=None, dry_run=False):
         slot_init(sid, email=r["email"],
                   account_id=(r.get("chatgpt_account_id") or r.get("account_id") or ""),
                   label=label, enabled=False)
-        patch = {"enabled": False}
-        if r.get("created_ts"):
+        meta = _load_slot_meta(sid) or {}
+        cfg_patch, meta_patch = _legacy_patch(r, meta, True)
+        if cfg_patch:
+            save_account_cfg(sid, cfg_patch)
+        if meta_patch:
             try:
-                patch["created_at"] = datetime.fromtimestamp(
-                    float(r["created_ts"]), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-            except (TypeError, ValueError, OSError):
+                _slot_update_meta(sid, meta_patch)
+            except Exception:
                 pass
-        try:
-            _slot_update_meta(sid, patch)
-        except Exception:
-            pass
-        save_account_cfg(sid, {"archived": True, "archived_at": r.get("archived_at"),
-                               "archive_reason": "legacy-import"})
         old_ids = {str(x) for x in (list(r.get("provider_ids") or [])
                                     + [r.get("account_id") or ""]) if x}
         if not old_ids:
@@ -2263,7 +2407,7 @@ def _slot_import_legacy(cfg=None, dry_run=False):
     if changed_state:
         save_state(st)
     return {"accounts": len(accounts), "imported": imported, "skipped": skipped,
-            "backup": backup, "dry_run": False}
+            "backfilled": backfilled, "backup": backup, "dry_run": False}
 
 
 def _slot_add_via_relogin(slot_id, credential, cfg=None):
@@ -10900,7 +11044,8 @@ def save_account_cfg(provider_id, patch):
             sp["disabled_reason"] = patch.get("disabled_reason")
         if "disabled_at" in patch:
             sp["disabled_at"] = patch.get("disabled_at")
-        for _k in ("archived", "archived_at", "archive_reason"):
+        for _k in ("archived", "archived_at", "archive_reason",
+                   "shelved", "shelved_at"):
             if _k in patch:
                 sp[_k] = patch.get(_k)
         if sp:
@@ -12424,6 +12569,93 @@ def _fmt_detail_ts(ts):
         return time.strftime("%Y-%m-%d %H:%M", time.localtime(float(ts)))
     except (TypeError, ValueError):
         return "-"
+
+
+def _archived_accounts_data(cfg, results=None, st=None, now=None):
+    """Structured archived accounts for the TUI archived-accounts page.
+
+    Includes mark history (降智/容量/被标记 counts + restored legacy disable
+    reason), original added timestamp, archived/imported timestamp, shelve
+    timestamp and idle duration since shelved (or archived when not shelved).
+    """
+    now = time.time() if now is None else now
+    st = load_state() if st is None else st
+    if results is None:
+        try:
+            results, _cands, _fc = scan_candidates_cached(cfg)
+        except Exception:
+            results = []
+    marks = latest_check_marks()
+    out = []
+    seen = set()
+    for q in results:
+        pid = str(q.get("id") or "")
+        if not pid or pid in seen:
+            continue
+        acfg = account_cfg_for(q, cfg)
+        if not acfg.get("archived"):
+            continue
+        seen.add(pid)
+        name = q.get("name") or ""
+        email = q.get("email") or account_email(pid, name)
+        iso = _account_isolation(q, cfg)
+        meta = (_load_slot_meta(iso.get("slot_id")) or {}) if iso.get("slot_id") else {}
+        ev = (st.get("account_events") or {}).get(pid) or {}
+        created = _report_epoch(meta.get("created_at")) if meta else None
+        if created is None:
+            created = _report_epoch(q.get("login_at"))
+        archived_at = _report_epoch(acfg.get("archived_at"))
+        archive_reason = str(acfg.get("archive_reason") or "")
+        archive_fallback = None
+        if archived_at is None and archive_reason == "legacy-import" and meta:
+            archive_fallback = _report_epoch(meta.get("updated_at"))
+        archived_disp = archived_at if archived_at is not None else archive_fallback
+        shelved_at = _report_epoch(acfg.get("shelved_at"))
+        disabled_at = _report_epoch(acfg.get("disabled_at"))
+        last_mark_at = _report_epoch(ev.get("last_mark_at"))
+        last_switch_at = _report_epoch(ev.get("last_switch_at"))
+        degraded_n = int(ev.get("degraded_marks") or 0)
+        capacity_n = int(ev.get("capacity_marks") or 0)
+        flagged_n = int(ev.get("flagged_marks") or 0)
+        reason_id = str(acfg.get("disabled_reason") or "").strip().lower()
+        lc = _latest_check_mark_for(
+            {"id": pid, "name": name, "email": email}, marks) if marks else None
+        last_verdict = str((lc or {}).get("verdict") or "")
+        if (reason_id in ("degraded", "degrade", "degrade-check")
+                or degraded_n > 0 or last_verdict == "degraded"):
+            kind = "degraded"
+        elif reason_id == "capacity" or capacity_n > 0:
+            kind = "capacity"
+        elif reason_id or flagged_n > 0:
+            kind = "flagged"
+        else:
+            kind = "plain"
+        quiet_at = shelved_at if shelved_at is not None else archived_disp
+        out.append({
+            "id": pid, "email": email, "name": name,
+            "kind": kind, "mark_reason": reason_id or None,
+            "degraded_marks": degraded_n,
+            "capacity_marks": capacity_n,
+            "flagged_marks": flagged_n,
+            "last_check_verdict": last_verdict or None,
+            "created_at": created,
+            "archived_at": archived_at,
+            "archive_display_at": archived_disp,
+            "archive_fallback": archived_at is None and archive_fallback is not None,
+            "shelved_at": shelved_at,
+            "disabled_at": disabled_at,
+            "last_mark_at": last_mark_at,
+            "last_mark_reason": ev.get("last_mark_reason"),
+            "last_switch_at": last_switch_at,
+            "quiet_at": quiet_at,
+            "idle_sec": (now - quiet_at) if quiet_at is not None else None,
+            "archive_reason": archive_reason or None,
+            "switches_to": int(ev.get("switches_to") or 0),
+            "iso_method": iso.get("method_short") or iso.get("method") or "",
+        })
+    out.sort(key=lambda r: (r.get("quiet_at") is None,
+                            -(r.get("quiet_at") or 0), r["email"].lower()))
+    return out
 
 
 def _account_detail_data(q, cfg, st=None):
@@ -17252,6 +17484,9 @@ def run_tui():
         detail_rows = []
         detail_head = {}
         detail_scroll = 0
+        archived_overlay = False
+        archived_rows = []
+        archived_scroll = 0
         sys_state = {"autostart": autostart_state(), "active": service_active(), "check": None}
         update_worker = {"thread": None, "result": None}
         model_catalog = {"thread": None, "models": None, "ts": 0.0}
@@ -17328,8 +17563,12 @@ def run_tui():
                         _pending_add_remove(_k)
                     except Exception:
                         pass
-                # Permanent "add account" affordance at the very bottom of the
-                # list: Enter opens the inline email---password---2FA prompt.
+                # Permanent "add account" affordance + archived-accounts entry
+                # at the very bottom of the list: Enter/click opens the prompt
+                # or the dedicated archived-accounts page.
+                _arch_n = sum(1 for q in results if is_archived(q, cfg))
+                if _arch_n > 0:
+                    rows.append({"kind": "archiveslot", "n": _arch_n})
                 rows.append({"kind": "addslot"})
                 return rows
             # settings tab: grouped into logical subsections
@@ -17452,6 +17691,8 @@ def run_tui():
             kind = focused_row["kind"]
             if kind == "addslot":
                 return s("keys_addslot", cfg_now)
+            if kind == "archiveslot":
+                return s("keys_archiveslot", cfg_now)
             if kind == "account":
                 if focused_row["q"].get("_pending"):
                     return s("keys_pending", cfg_now)
@@ -17899,7 +18140,12 @@ def run_tui():
                 if r["kind"] in ("sep", "section"):
                     ly += 1
                     continue
-                hgt = 3 if r["kind"] == "account" else 1
+                if r["kind"] == "account":
+                    hgt = 3
+                elif r["kind"] in ("addslot", "archiveslot"):
+                    hgt = 2
+                else:
+                    hgt = 1
                 span_by_si[si] = (ly, ly + hgt - 1)
                 si += 1
                 ly += hgt
@@ -18149,6 +18395,22 @@ def run_tui():
                             cv.safe(_ry, 0, _fill, theme.sel_row)
                     cv.segs(y, 0, [rail, ("＋ " + _add_lbl, _add_attr)], right_pad=rpad)
                     cv.segs(y + 1, 0, [rail, ("  " + _add_hint, theme.muted)], right_pad=rpad)
+                    y += 2
+                    continue
+
+                if row["kind"] == "archiveslot":
+                    if list_top <= y < body_limit:
+                        row_hitboxes.append((y, y + 1, si))
+                    _arc_lbl = s("archive_slot_label", cfg).format(
+                        n=int(row.get("n") or 0))
+                    _arc_hint = s("archive_slot_hint", cfg)
+                    _arc_attr = theme.sel_pill if is_sel else theme.muted
+                    if is_sel:
+                        _fill = " " * max(0, w - rpad)
+                        for _ry in (y, y + 1):
+                            cv.safe(_ry, 0, _fill, theme.sel_row)
+                    cv.segs(y, 0, [rail, ("○ " + _arc_lbl, _arc_attr)], right_pad=rpad)
+                    cv.segs(y + 1, 0, [rail, ("  " + _arc_hint, theme.muted)], right_pad=rpad)
                     y += 2
                     continue
 
@@ -18787,6 +19049,180 @@ def run_tui():
                 safe(2, 0, s("report_empty", cfg_l), theme.muted)
             cv.scrollbar(2, h - 1, report_scroll, view_h, total)
             cv.keybar(h - 1, s("keys_overlay_report", cfg_l))
+            stdscr.refresh()
+
+        def _open_archived_overlay():
+            nonlocal archived_overlay, archived_rows, archived_scroll
+            cfg_l = _cfg_now()
+            try:
+                archived_rows = _archived_accounts_data(
+                    cfg_l, results=results, st=load_state())
+            except Exception as e:  # noqa: BLE001
+                archived_rows = []
+                message = f"{type(e).__name__}: {e}"[:160]
+            archived_scroll = 0
+            archived_overlay = True
+            _request_clear()
+
+        def draw_archived_overlay():
+            nonlocal archived_scroll
+            h, w = stdscr.getmaxyx()
+            _apply_clear()
+            stdscr.erase()
+            cfg_l = _cfg_now()
+            rows = archived_rows
+            total = len(rows)
+            rpad = 2 if total > max(1, h - 5) else 0
+            view_h = max(1, h - 5)  # header(0) hline(1) summary(2) cols(3); keybar h-1
+            archived_scroll = max(0, min(archived_scroll, max(0, total - view_h)))
+            if total <= view_h:
+                pos = str(total)
+            else:
+                pos = f"{archived_scroll + 1}-{min(total, archived_scroll + view_h)}/{total}"
+            title = s("archive_overlay_title", cfg_l)
+            pos_w = _disp_width(pos) if pos else 0
+            x_pos = max(0, w - 1 - pos_w)
+            avail_hdr = max(1, x_pos - 2)
+            hdr = [(title, theme.accent_bold)]
+            _cnt = f"  {total}"
+            if _disp_width(title) + _disp_width(_cnt) <= avail_hdr:
+                hdr.append((_cnt, theme.muted))
+            cv.segs(0, 0, hdr, right_pad=w - x_pos if x_pos < w else 0)
+            if pos and x_pos < w:
+                cv.safe(0, x_pos, pos, theme.muted)
+            cv.hline(1, 0)
+
+            def _kind_info(kind):
+                if kind == "degraded":
+                    return s("archive_kind_degraded", cfg_l), theme.err
+                if kind == "capacity":
+                    return s("archive_kind_capacity", cfg_l), theme.warn
+                if kind == "flagged":
+                    return s("archive_kind_flagged", cfg_l), theme.warn
+                return s("archive_kind_plain", cfg_l), theme.muted
+
+            counts = {"degraded": 0, "capacity": 0, "flagged": 0, "plain": 0}
+            for r in rows:
+                k = str(r.get("kind") or "plain")
+                counts[k] = counts.get(k, 0) + 1
+            sum_segs = [("  ", theme.text)]
+            first = True
+            for k in ("degraded", "capacity", "flagged", "plain"):
+                if not counts.get(k):
+                    continue
+                lbl, attr = _kind_info(k)
+                if not first:
+                    sum_segs.append((" · ", theme.muted))
+                sum_segs.append((f"{lbl} {counts[k]}", attr))
+                first = False
+            if sum_segs != [("  ", theme.text)]:
+                cv.segs(2, 0, sum_segs, right_pad=rpad)
+
+            specs = [
+                ["email", s("archive_col_account", cfg_l), 26, "left", 10],
+                ["kind", s("archive_col_kind", cfg_l), 9, "left", 8],
+                ["marks", s("archive_col_marks", cfg_l), 12, "left", 2],
+                ["added", s("archive_col_added", cfg_l), 10, "left", 7],
+                ["quiet", s("archive_col_quiet", cfg_l), 12, "left", 10],
+                ["idle", s("archive_col_idle", cfg_l), 7, "right", 9],
+                ["archived", s("archive_col_archived", cfg_l), 10, "left", 3],
+                ["reason", s("archive_col_reason", cfg_l), 8, "left", 1],
+            ]
+            avail = max(20, w - 2 - rpad)
+
+            def _total(ix):
+                return 2 + sum(specs[i][2] for i in ix) + max(0, len(ix) - 1)
+
+            idxs = list(range(len(specs)))
+            while len(idxs) > 1 and _total(idxs) > avail:
+                drop = min(idxs, key=lambda i: (specs[i][4], -i))
+                idxs.remove(drop)
+            if _total(idxs) > avail and 0 in idxs:
+                over = _total(idxs) - avail
+                specs[0][2] = max(12, specs[0][2] - over)
+            if 0 in idxs:
+                spare = avail - _total(idxs)
+                if spare > 0:
+                    specs[0][2] = min(40, specs[0][2] + spare)
+
+            def _table_segs(cells):
+                segs = [("  ", theme.text)]
+                for n, i in enumerate(idxs):
+                    if n:
+                        segs.append((" ", theme.text))
+                    text, attr = cells[i]
+                    cw = specs[i][2]
+                    tt = trunc_disp(str(text), cw)
+                    pad = max(0, cw - _disp_width(tt))
+                    if specs[i][3] == "right":
+                        if pad:
+                            segs.append((" " * pad, theme.text))
+                        segs.append((tt, attr))
+                    else:
+                        segs.append((tt, attr))
+                        if pad:
+                            segs.append((" " * pad, theme.text))
+                return segs
+
+            hdr_cells = [(sp[1], theme.muted) for sp in specs]
+            cv.segs(3, 0, _table_segs(hdr_cells), right_pad=rpad)
+
+            def _date(ts):
+                try:
+                    return time.strftime("%Y-%m-%d", time.localtime(float(ts)))
+                except (TypeError, ValueError, OSError):
+                    return "—"
+
+            def _reason(r):
+                rr = str(r.get("archive_reason") or "")
+                if rr == "legacy-import":
+                    return s("archive_reason_legacy", cfg_l)
+                if rr == "manual":
+                    return s("archive_reason_manual", cfg_l)
+                if rr == "tui-x":
+                    return s("archive_reason_tui", cfg_l)
+                return rr or "—"
+
+            def _marks(r):
+                bits = []
+                if r.get("degraded_marks"):
+                    bits.append(s("archive_mark_degraded", cfg_l).format(
+                        n=int(r["degraded_marks"])))
+                if r.get("capacity_marks"):
+                    bits.append(s("archive_mark_capacity", cfg_l).format(
+                        n=int(r["capacity_marks"])))
+                if r.get("flagged_marks"):
+                    bits.append(s("archive_mark_flagged", cfg_l).format(
+                        n=int(r["flagged_marks"])))
+                if not bits and r.get("last_check_verdict") == "degraded":
+                    bits.append(s("archive_kind_degraded", cfg_l))
+                return " ".join(bits) if bits else "—"
+
+            cv.clip_bounds = (4, h - 1)
+            for i, r in enumerate(rows[archived_scroll:archived_scroll + view_h]):
+                k_lbl, k_attr = _kind_info(str(r.get("kind") or "plain"))
+                idle_txt = ("—" if r.get("idle_sec") is None
+                            else _report_fmt_life(r.get("idle_sec")))
+                cells = [
+                    (str(r.get("email") or "-"), theme.text),
+                    (k_lbl, k_attr),
+                    (_marks(r), theme.warn if r.get("degraded_marks")
+                     or r.get("capacity_marks") or r.get("flagged_marks")
+                     else theme.muted),
+                    (_date(r.get("created_at")), theme.muted),
+                    (_date(r.get("quiet_at")), theme.text
+                     if r.get("quiet_at") is not None else theme.muted),
+                    (idle_txt, theme.text if r.get("idle_sec") is not None
+                     else theme.muted),
+                    (_date(r.get("archive_display_at")), theme.muted),
+                    (_reason(r), theme.muted),
+                ]
+                cv.segs(4 + i, 0, _table_segs(cells), right_pad=rpad)
+            cv.clip_bounds = None
+            if total == 0:
+                cv.safe(4, 0, "  " + s("archive_overlay_empty", cfg_l), theme.muted)
+            cv.scrollbar(4, h - 1, archived_scroll, view_h, total)
+            cv.keybar(h - 1, s("keys_overlay_archive", cfg_l))
             stdscr.refresh()
 
         def draw_detail_overlay():
@@ -19452,6 +19888,49 @@ def run_tui():
                     active_reload["pending"] = False
                     _invalidate_quota_snapshot()
                     start_load(initial=False, force=True)
+            if archived_overlay:
+                try:
+                    stdscr.timeout(-1)
+                except Exception:
+                    pass
+                draw_archived_overlay()
+                ch = stdscr.getch()
+                if ch == -1:
+                    continue
+                if ch == curses.KEY_RESIZE:
+                    _request_clear()
+                    continue
+                _hh, _ww = stdscr.getmaxyx()
+                _view = max(1, _hh - 5)
+                _maxs = max(0, len(archived_rows) - _view)
+                if ch in (27, ord("q")):
+                    archived_overlay = False
+                    _request_clear()
+                    dirty = True
+                    continue
+                if ch in (curses.KEY_DOWN, ord("j")):
+                    archived_scroll = min(_maxs, archived_scroll + 1)
+                elif ch in (curses.KEY_UP, ord("k")):
+                    archived_scroll = max(0, archived_scroll - 1)
+                elif ch == curses.KEY_NPAGE:
+                    archived_scroll = min(_maxs, archived_scroll + max(1, _hh - 6))
+                elif ch == curses.KEY_PPAGE:
+                    archived_scroll = max(0, archived_scroll - max(1, _hh - 6))
+                elif ch == curses.KEY_HOME:
+                    archived_scroll = 0
+                elif ch == curses.KEY_END:
+                    archived_scroll = _maxs
+                elif ch == curses.KEY_MOUSE:
+                    try:
+                        _mid, _mx, _my, _mz, _mb = curses.getmouse()
+                    except Exception:
+                        _mb = 0
+                    if _mb & curses.BUTTON4_PRESSED:
+                        archived_scroll = max(0, archived_scroll - 3)
+                    elif _mb & curses.BUTTON5_PRESSED:
+                        archived_scroll = min(_maxs, archived_scroll + 3)
+                dirty = True
+                continue
             if report_overlay:
                 try:
                     stdscr.timeout(-1)
@@ -19856,6 +20335,9 @@ def run_tui():
                             for _y0, _y1, _si in row_hitboxes:
                                 if _y0 <= _my <= _y1:
                                     tab_sel[active_tab] = _si
+                                    if (active_tab == 0 and 0 <= _si < len(selectable)
+                                            and selectable[_si].get("kind") == "archiveslot"):
+                                        _open_archived_overlay()
                                     break
                 continue
             if pending_del is not None:
@@ -20139,6 +20621,10 @@ def run_tui():
             if row["kind"] == "addslot":
                 if ch in (32, curses.KEY_ENTER, 10, 13):
                     start_add_account()
+                continue
+            if row["kind"] == "archiveslot":
+                if ch in (32, curses.KEY_ENTER, 10, 13):
+                    _open_archived_overlay()
                 continue
             if row["kind"] == "account":
                 q = row["q"]

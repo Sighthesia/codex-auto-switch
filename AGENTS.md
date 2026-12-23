@@ -218,16 +218,27 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   `_slot_import_legacy`): each legacy email (OAuth store + official cards,
   deduped, skipping emails already bound to a slot) gets a metadata-only
   slot shell (no auth, `enabled=false`) with `created_at` from the oldest
-  card, then is marked archived (`archived_at` only from old config if set,
+  card (or OAuth `authenticated_at` for OAuth-only accounts), then is marked
+  archived (`archived_at` from old config if set, else the import time;
   `archive_reason: "legacy-import"`) so it stays hidden from the TUI list
-  yet counts in reports/stats (加号数/废号数, report rows). Legacy
-  `account_events` counters are merged into the new slot id, switch/mark
-  history entries keyed by old provider ids are copied to the slot id, and
-  old degrade-check evidence matches by email automatically; existing slots
-  and old data are untouched, config/state/slots index are backed up to
+  yet counts in reports/stats (加号数/废号数, report rows). Old config
+  disable marks (`disabled_reason`/`disabled_at`) and shelve timestamps
+  (`shelved`/`shelved_at`) are carried into the slot meta/config; re-running
+  also backfills missing fields (and created_at auth fallback) into existing
+  `legacy-import` shells. Legacy `account_events` counters are merged into
+  the new slot id, switch/mark history entries keyed by old provider ids are
+  copied to the slot id, and old degrade-check evidence matches by email
+  automatically; existing non-legacy slots and old config keys are untouched,
+  config/state/slots index are backed up to
   `STATE_DIR/backups/legacy-import-*`, and re-running is idempotent.
   Archived accounts report `st_archived` ("已归档") + a 归档 row in
-  `pool detail`/TUI detail.
+  `pool detail`/TUI detail. When archived accounts exist, the Accounts tab
+  bottom has an archived placeholder row (`已归档 N 个账号`, above the
+  add-account row) — Enter or
+  click opens the dedicated archived-accounts overlay (`_archived_accounts_data`,
+  `draw_archived_overlay`) listing type (降智/容量标记/被标记/单纯归档),
+  mark counts, added date, shelved/archived date, idle duration, archived
+  date and reason; scroll keys + Esc/q close.
 - `account_backend: "slot"` dispatches `official_providers`,
   `current_provider_id`, `cc_quota`/`_live_quota_raw`, `account_email`/
   `account_profile`, `account_cfg_for` (slot.json `enabled`/disabled marks),
