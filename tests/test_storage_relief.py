@@ -245,4 +245,24 @@ rc, out = _cmd_slot("sync", "--slot", "slot-02", "--days", "notanint")
 assert rc == 2, (rc, out[:300])
 print("sync --days validation OK")
 
+# ---- catalog + on-demand materialization helpers (TUI/CLI shared) ----
+ONLY = "01a29000-0000-7000-8000-000000000004"
+only_path = sess1 / f"rollout-2026-01-02T05-00-00-{ONLY}.jsonl"
+only_path.write_bytes(jl({"type": "session_meta", "payload": {"id": ONLY, "cwd": "/tmp/proj"}}))
+_insert_row(h1, ONLY, only_path, title="only-in-slot01")
+cat = cas._slot_session_catalog("slot-02", {})
+by_id = {d["id"]: d for d in cat}
+assert ONLY in by_id and by_id[ONLY]["in_active"] is False, by_id.get(ONLY)
+assert PRIVATE not in by_id
+assert CHILD in by_id and by_id[CHILD]["in_active"] is True
+assert by_id[SUBAG]["resumable_id"] == PARENT, by_id[SUBAG]
+res = cas._slot_materialize_thread("slot-02", ONLY, {})
+assert res.get("ok") and res.get("resumable_id") == ONLY, res
+assert list((cas._slot_home("slot-02") / "sessions").rglob(f"*{ONLY}*"))
+cat2 = cas._slot_session_catalog("slot-02", {})
+assert {d["id"]: d for d in cat2}[ONLY]["in_active"] is True
+res_bad = cas._slot_materialize_thread("slot-02", PRIVATE, {})
+assert not res_bad.get("ok"), res_bad
+print("catalog + materialize helpers OK")
+
 print("storage relief tests OK")

@@ -728,7 +728,7 @@ _STR = {
         "ev_badge_event": "· 事件",
         "target_add_account": "新增账号",
         "add_slot_label": "新增账号", "add_slot_hint": "Enter 输入 邮箱---密码---2FA密钥",
-        "keys_addslot": [("Enter", "新增"), ("Tab/1-2", "切页"), ("q", "退出")],
+        "keys_addslot": [("Enter", "新增"), ("Tab/1-4", "切页"), ("q", "退出")],
         "add_hint": "按 Enter 粘贴凭据",
         "add_prompt": "新增账号（邮箱---密码---2FA密钥）: ",
         "add_running": "正在新增账号…（如遇人工验证请在浏览器窗口完成）",
@@ -797,7 +797,7 @@ _STR = {
         "merge_on_msg": "自动合并已开启：下次切号后自动合并已关闭的会话（打开中的跳过）。",
         "pool_next_meta": "下选 {email}",
         "hdr_current": "当前",
-        "tab_accounts": "账号", "tab_settings": "设置",
+        "tab_accounts": "账号", "tab_sessions": "会话", "tab_report": "报表", "tab_settings": "设置",
         "sec_settings_core": "切号与续跑", "sec_settings_degrade": "降智检测",
         "sec_account_ops": "账号维护", "sec_sys_actions": "系统与服务",
         "confirm_check_switch": "切换到 {email} 并检测？ [y/N]",
@@ -868,28 +868,37 @@ _STR = {
         "dash_adv_nodata": "{n} 个账号无额度数据（r 刷新）",
         "dash_adv_shelved": "{n} 个账号已静置",
         "dash_adv_pending": "{n} 个新增已暂停（Enter 继续）",
-        "keys_account": [("Tab/1-2", "切页"), ("Enter", "切换"), ("a", "新增"), ("g/G", "重登录"), ("Space", "启停"), ("i", "详情"), ("p", "置顶"), ("←→", "优先级"),
+        "keys_account": [("Tab/1-4", "切页"), ("Enter", "切换"), ("a", "新增"), ("g/G", "重登录"), ("Space", "启停"), ("i", "详情"), ("p", "置顶"), ("←→", "优先级"),
                          ("r/R", "刷新"), ("z", "静置"), ("x", "归档"), ("d/v", "检测"), ("e", "报表"), ("S", "会话"), ("L", "事件"), ("q", "退出")],
-        "keys_account_expired": [("Tab/1-2", "切页"), ("g/G", "重登录"), ("a", "新增"), ("z", "静置"), ("Enter", "切换"), ("Space", "启停"), ("i", "详情"),
+        "keys_account_expired": [("Tab/1-4", "切页"), ("g/G", "重登录"), ("a", "新增"), ("z", "静置"), ("Enter", "切换"), ("Space", "启停"), ("i", "详情"),
                                  ("p", "置顶"), ("←→", "优先级"), ("r/R", "刷新"), ("x", "归档"), ("d/v", "检测"),
                                  ("S", "会话"), ("L", "事件"), ("q", "退出")],
-        "keys_account_incomplete": [("Tab/1-2", "切页"), ("Enter/g", "继续加号"), ("a", "新增"), ("Space", "启停"), ("i", "详情"),
+        "keys_account_incomplete": [("Tab/1-4", "切页"), ("Enter/g", "继续加号"), ("a", "新增"), ("Space", "启停"), ("i", "详情"),
                                  ("p", "置顶"), ("←→", "优先级"), ("r/R", "刷新"), ("x", "归档"), ("d/v", "检测"),
                                  ("S", "会话"), ("L", "事件"), ("q", "退出")],
-        "keys_account_shelved": [("Tab/1-2", "切页"), ("z/g", "取消静置"), ("a", "新增"), ("Enter", "切换"), ("Space", "启停"), ("i", "详情"),
+        "keys_account_shelved": [("Tab/1-4", "切页"), ("z/g", "取消静置"), ("a", "新增"), ("Enter", "切换"), ("Space", "启停"), ("i", "详情"),
                                  ("p", "置顶"), ("←→", "优先级"), ("r/R", "刷新"), ("x", "归档"), ("d/v", "检测"),
                                  ("S", "会话"), ("L", "事件"), ("q", "退出")],
-        "keys_pending": [("Tab/1-2", "切页"), ("Enter", "继续"), ("x", "删占位"), ("q", "退出")],
-        "keys_setting": [("Tab/1-2", "切页"), ("Space/Enter", "切换"), ("←→", "调整"), ("r/R", "刷新"),
+        "keys_pending": [("Tab/1-4", "切页"), ("Enter", "继续"), ("x", "删占位"), ("q", "退出")],
+        "keys_setting": [("Tab/1-4", "切页"), ("Space/Enter", "切换"), ("←→", "调整"), ("r/R", "刷新"),
                          ("d/v", "检测"), ("S", "会话"), ("L", "事件"), ("q", "退出")],
-        "keys_action": [("Tab/1-2", "切页"), ("Enter", "执行"), ("r/R", "刷新"), ("d/v", "检测"), ("S", "会话"), ("L", "事件"), ("q", "退出")],
-        "keys_info": [("Tab/1-2", "切页"), ("↑↓", "选择"), ("r/R", "刷新"), ("d/v", "检测"), ("S", "会话"), ("L", "事件"), ("q", "退出")],
+        "keys_action": [("Tab/1-4", "切页"), ("Enter", "执行"), ("r/R", "刷新"), ("d/v", "检测"), ("S", "会话"), ("L", "事件"), ("q", "退出")],
+        "keys_info": [("Tab/1-4", "切页"), ("↑↓", "选择"), ("r/R", "刷新"), ("d/v", "检测"), ("S", "会话"), ("L", "事件"), ("q", "退出")],
         "keys_overlay_result": [("↑↓/jk", "移动"), ("Enter", "展收"), ("y", "复制"), ("m", "打码"), ("o", "文件夹"),
                                 ("Tab", "下条"), ("e", "全展"), ("PgUp/PgDn", "翻页"), ("Esc", "返回")],
         "keys_overlay_detail": [("↑↓/jk", "滚动"), ("PgUp/PgDn", "翻页"), ("Home/End", "首尾"), ("Esc/i", "返回")],
         "keys_overlay_sess": [("↑↓/jk", "选择"), ("Enter", "续聊"), ("/", "过滤"), ("Esc", "返回")],
         "keys_overlay_report": [("↑↓/jk", "滚动"), ("PgUp/PgDn", "翻页"),
                                 ("Home/End", "首/尾"), ("Esc/e", "返回")],
+        "keys_tab_sessions": [("↑↓/jk", "选择"), ("Enter", "拉取/恢复"), ("/", "过滤"),
+                              ("r", "刷新"), ("Tab/1-4", "切页"), ("Esc", "返回"), ("q", "退出")],
+        "keys_tab_report": [("↑↓/jk", "滚动"), ("PgUp/PgDn", "翻页"), ("Home/End", "首/尾"),
+                            ("r", "刷新"), ("Tab/1-4", "切页"), ("Esc", "返回"), ("q", "退出")],
+        "sess_tab_empty": "（无可恢复会话）",
+        "sess_tab_hint": "Enter 拉取并恢复；不在当前槽的会话会自动同步并打开",
+        "sess_tab_loading": "正在同步会话…",
+        "sess_tab_cur": "当前",
+        "sess_tab_pull_failed": "拉取会话失败：{err}",
         "report_title": "账号体检报表",
         "report_empty": "暂无账号可统计",
     },
@@ -982,7 +991,7 @@ _STR = {
         "ev_badge_event": "· event",
         "target_add_account": "Add account",
         "add_slot_label": "Add account", "add_slot_hint": "Enter for email---password---2FA",
-        "keys_addslot": [("Enter", "add"), ("Tab/1-2", "tabs"), ("q", "quit")],
+        "keys_addslot": [("Enter", "add"), ("Tab/1-4", "tabs"), ("q", "quit")],
         "add_hint": "Enter credential",
         "add_prompt": "Add account (email---password---2FA): ",
         "add_running": "Adding account… (finish any verification in the browser)",
@@ -1051,7 +1060,7 @@ _STR = {
         "merge_on_msg": "Auto-merge on: closed sessions will merge after the next switch (open ones skipped).",
         "pool_next_meta": "next {email}",
         "hdr_current": "Current",
-        "tab_accounts": "Accounts", "tab_settings": "Settings",
+        "tab_accounts": "Accounts", "tab_sessions": "Sessions", "tab_report": "Report", "tab_settings": "Settings",
         "sec_settings_core": "Switch & Resume", "sec_settings_degrade": "Degrade Check",
         "sec_account_ops": "Account Ops", "sec_sys_actions": "System & Service",
         "confirm_check_switch": "Switch to {email} and check? [y/N]",
@@ -1122,28 +1131,37 @@ _STR = {
         "dash_adv_nodata": "{n} with no quota data (r refresh)",
         "dash_adv_shelved": "{n} shelved",
         "dash_adv_pending": "{n} add(s) paused (Enter resume)",
-        "keys_account": [("Tab/1-2", "tabs"), ("Enter", "switch"), ("a", "add"), ("g/G", "re-login"), ("Space", "toggle"), ("i", "detail"), ("p", "pin"), ("←→", "priority"),
+        "keys_account": [("Tab/1-4", "tabs"), ("Enter", "switch"), ("a", "add"), ("g/G", "re-login"), ("Space", "toggle"), ("i", "detail"), ("p", "pin"), ("←→", "priority"),
                          ("r/R", "refresh"), ("z", "shelve"), ("x", "archive"), ("d/v", "check"), ("e", "report"), ("S", "sessions"), ("L", "events"), ("q", "quit")],
-        "keys_account_expired": [("Tab/1-2", "tabs"), ("g/G", "re-login"), ("a", "add"), ("z", "shelve"), ("Enter", "switch"), ("Space", "toggle"), ("i", "detail"),
+        "keys_account_expired": [("Tab/1-4", "tabs"), ("g/G", "re-login"), ("a", "add"), ("z", "shelve"), ("Enter", "switch"), ("Space", "toggle"), ("i", "detail"),
                                  ("p", "pin"), ("←→", "priority"), ("r/R", "refresh"), ("x", "archive"),
                                  ("d/v", "check"), ("S", "sessions"), ("L", "events"), ("q", "quit")],
-        "keys_account_incomplete": [("Tab/1-2", "tabs"), ("Enter/g", "resume add"), ("a", "add"), ("Space", "toggle"), ("i", "detail"),
+        "keys_account_incomplete": [("Tab/1-4", "tabs"), ("Enter/g", "resume add"), ("a", "add"), ("Space", "toggle"), ("i", "detail"),
                                  ("p", "pin"), ("←→", "priority"), ("r/R", "refresh"), ("x", "archive"),
                                  ("d/v", "check"), ("S", "sessions"), ("L", "events"), ("q", "quit")],
-        "keys_account_shelved": [("Tab/1-2", "tabs"), ("z/g", "unshelve"), ("a", "add"), ("Enter", "switch"), ("Space", "toggle"), ("i", "detail"),
+        "keys_account_shelved": [("Tab/1-4", "tabs"), ("z/g", "unshelve"), ("a", "add"), ("Enter", "switch"), ("Space", "toggle"), ("i", "detail"),
                                  ("p", "pin"), ("←→", "priority"), ("r/R", "refresh"), ("x", "archive"),
                                  ("d/v", "check"), ("e", "report"), ("S", "sessions"), ("L", "events"), ("q", "quit")],
-        "keys_pending": [("Tab/1-2", "tabs"), ("Enter", "resume"), ("x", "remove"), ("q", "quit")],
-        "keys_setting": [("Tab/1-2", "tabs"), ("Space/Enter", "toggle"), ("←→", "adjust"), ("r/R", "refresh"),
+        "keys_pending": [("Tab/1-4", "tabs"), ("Enter", "resume"), ("x", "remove"), ("q", "quit")],
+        "keys_setting": [("Tab/1-4", "tabs"), ("Space/Enter", "toggle"), ("←→", "adjust"), ("r/R", "refresh"),
                          ("d/v", "check"), ("S", "sessions"), ("L", "events"), ("q", "quit")],
-        "keys_action": [("Tab/1-2", "tabs"), ("Enter", "run"), ("r/R", "refresh"), ("d/v", "check"), ("S", "sessions"), ("L", "events"), ("q", "quit")],
-        "keys_info": [("Tab/1-2", "tabs"), ("↑↓", "select"), ("r/R", "refresh"), ("d/v", "check"), ("S", "sessions"), ("L", "events"), ("q", "quit")],
+        "keys_action": [("Tab/1-4", "tabs"), ("Enter", "run"), ("r/R", "refresh"), ("d/v", "check"), ("S", "sessions"), ("L", "events"), ("q", "quit")],
+        "keys_info": [("Tab/1-4", "tabs"), ("↑↓", "select"), ("r/R", "refresh"), ("d/v", "check"), ("S", "sessions"), ("L", "events"), ("q", "quit")],
         "keys_overlay_result": [("↑↓/jk", "move"), ("Enter", "toggle"), ("y", "copy"), ("m", "mask"), ("o", "folder"),
                                 ("Tab", "next"), ("e", "all"), ("PgUp/PgDn", "page"), ("Esc", "back")],
         "keys_overlay_detail": [("↑↓/jk", "scroll"), ("PgUp/PgDn", "page"), ("Home/End", "top/bottom"), ("Esc/i", "back")],
         "keys_overlay_sess": [("↑↓/jk", "select"), ("Enter", "resume"), ("/", "filter"), ("Esc", "back")],
         "keys_overlay_report": [("↑↓/jk", "scroll"), ("PgUp/PgDn", "page"),
                                 ("Home/End", "top/bottom"), ("Esc/e", "back")],
+        "keys_tab_sessions": [("↑↓/jk", "select"), ("Enter", "pull/resume"), ("/", "filter"),
+                              ("r", "refresh"), ("Tab/1-4", "tabs"), ("Esc", "back"), ("q", "quit")],
+        "keys_tab_report": [("↑↓/jk", "scroll"), ("PgUp/PgDn", "page"), ("Home/End", "top/bottom"),
+                            ("r", "refresh"), ("Tab/1-4", "tabs"), ("Esc", "back"), ("q", "quit")],
+        "sess_tab_empty": "(no resumable sessions)",
+        "sess_tab_hint": "Enter pulls & resumes a session from another slot",
+        "sess_tab_loading": "Syncing session…",
+        "sess_tab_cur": "current",
+        "sess_tab_pull_failed": "Pull failed: {err}",
         "report_title": "Account audit",
         "report_empty": "No accounts to audit",
     },
@@ -4424,6 +4442,175 @@ def _slot_syncable_closed_sessions(dst_slot, cfg=None, window_days=None):
         out.append(sid)
     return out
 
+def _slot_session_catalog(dst_slot=None, cfg=None):
+    """Cross-slot resumable session catalog (newest copy per thread).
+
+    Union over host + all slots allowed to migrate into `dst_slot` (or all
+    sharing slots when dst is unset). Each entry carries source_slot, sources,
+    updated_at_ms, title/cwd, thread_source, parent_id (for subagent forks),
+    resumable_id (root parent for subagents), and in_active (already
+    materialized in the active slot so `codex resume --all` sees it). Purely
+    read-only; nothing is copied until `_slot_materialize_thread`.
+    """
+    cfg = cfg if isinstance(cfg, dict) else (CFG or {})
+    dst = str(dst_slot or "") or _slot_active()
+    active_ids = set()
+    if dst:
+        _ah = _slot_home(dst)
+        try:
+            _arows = _slot_thread_rows(_ah)
+            active_ids |= set(_arows)
+            active_ids |= set(_slot_orphan_rollouts(_ah, rows=_arows))
+        except Exception:
+            pass
+    best = {}
+    for src in ["host"] + list(_slot_ids()):
+        if dst:
+            if src != dst and not _slot_migration_allowed(src, dst, cfg):
+                continue
+        else:
+            if src != "host" and not _slot_share_sessions(src, cfg):
+                continue
+        home = (Path.home() / ".codex") if src == "host" else _slot_home(src)
+        try:
+            rows = _slot_thread_rows(home)
+        except Exception:
+            rows = {}
+        try:
+            full = _slot_thread_rows_full(home)
+        except Exception:
+            full = {}
+        try:
+            orphans = _slot_orphan_rollouts(home, rows=rows)
+        except Exception:
+            orphans = {}
+        for tid, d in full.items():
+            if d.get("archived"):
+                continue
+            upd = int(d.get("updated_at_ms") or 0)
+            cur = best.get(tid)
+            if cur is None:
+                e = dict(d)
+                e["updated_at_ms"] = upd
+                e["source_slot"] = src
+                e["sources"] = [src]
+                best[tid] = e
+            else:
+                if src not in cur.get("sources", []):
+                    cur.setdefault("sources", []).append(src)
+                if upd >= int(cur.get("updated_at_ms") or 0):
+                    _srcs = cur.get("sources") or [src]
+                    e = dict(d)
+                    e["updated_at_ms"] = upd
+                    e["source_slot"] = src
+                    e["sources"] = _srcs
+                    best[tid] = e
+        for tid, (p, mt_ms) in orphans.items():
+            if tid in full:
+                continue
+            upd = int(mt_ms or 0)
+            cur = best.get(tid)
+            if cur is not None:
+                if src not in cur.get("sources", []):
+                    cur.setdefault("sources", []).append(src)
+                if upd < int(cur.get("updated_at_ms") or 0):
+                    continue
+            meta = {}
+            try:
+                meta = _first_session_meta_payload(p)
+            except Exception:
+                pass
+            best[tid] = {"id": tid, "title": "", "first_user_message": "",
+                         "cwd": meta.get("cwd") or "", "rollout_path": str(p),
+                         "thread_source": "", "source": "",
+                         "updated_at_ms": upd, "archived": 0,
+                         "source_slot": src,
+                         "sources": (cur.get("sources") if cur else None) or [src]}
+    out = []
+    for tid, d in best.items():
+        srcj = d.get("source") or ""
+        parent = ""
+        if isinstance(srcj, str) and srcj.startswith("{"):
+            try:
+                _sp = ((json.loads(srcj).get("subagent") or {})
+                       .get("thread_spawn") or {})
+                parent = str(_sp.get("parent_thread_id") or "")
+            except Exception:
+                parent = ""
+        d["parent_id"] = parent
+        if parent or str(d.get("thread_source") or "").lower() == "subagent":
+            try:
+                d["resumable_id"] = _slot_resumable_target(tid) or (parent or tid)
+            except Exception:
+                d["resumable_id"] = parent or tid
+        else:
+            d["resumable_id"] = tid
+        d["in_active"] = tid in active_ids
+        d["materializable"] = (not dst) or d["in_active"] or any(
+            s == dst or s == "host" or _slot_migration_allowed(s, dst, cfg)
+            for s in (d.get("sources") or [d.get("source_slot")]))
+        _title = str(d.get("title") or d.get("first_user_message") or "") \
+            .replace("\n", " ").strip()
+        d["display_title"] = _title[:80]
+        out.append(d)
+    out.sort(key=lambda d: int(d.get("updated_at_ms") or 0), reverse=True)
+    return out
+
+def _slot_materialize_thread(dst_slot, session_id, cfg=None):
+    """Copy one thread (and its root parent when it is a subagent) into dst.
+
+    Picks the newest allowed source with `_slot_rollout_mtime_in`, reuses
+    `slot_migrate_session` (creator strip / flatten / projection reset), and
+    returns a result dict with `resumable_id` (the id to `codex resume`).
+    Already-present threads return ok/already without touching files; ids
+    only found in non-sharing slots are refused.
+    """
+    cfg = cfg if isinstance(cfg, dict) else (CFG or {})
+    dst = str(dst_slot or "") or _slot_active()
+    sid = str(session_id or "")
+    if not dst or not sid:
+        return {"ok": False, "error": "no active slot or session id",
+                "resumable_id": sid, "session_id": sid}
+    try:
+        tgt = _slot_resumable_target(sid) or sid
+    except Exception:
+        tgt = sid
+    _home = _slot_home(dst)
+    try:
+        _rows = _slot_thread_rows(_home)
+        _orph = _slot_orphan_rollouts(_home, rows=_rows)
+    except Exception:
+        _rows, _orph = {}, {}
+    if tgt in _rows or tgt in _orph:
+        return {"ok": True, "already": True, "resumable_id": tgt,
+                "session_id": sid, "dst": dst}
+    best_src, best_mt, nonshare_hit = None, None, False
+    for src in ["host"] + list(_slot_ids()):
+        if src == dst:
+            continue
+        try:
+            mt = _slot_rollout_mtime_in(src, tgt)
+        except Exception:
+            mt = None
+        if mt is None:
+            continue
+        if _slot_migration_allowed(src, dst, cfg):
+            if best_mt is None or mt > best_mt:
+                best_src, best_mt = src, mt
+        else:
+            nonshare_hit = True
+    if not best_src:
+        return {"ok": False,
+                "error": ("thread only in non-sharing slot" if nonshare_hit
+                          else "thread not found in any source slot"),
+                "resumable_id": tgt, "session_id": sid, "dst": dst}
+    res = slot_migrate_session(best_src, dst, tgt, cfg=cfg)
+    res = dict(res or {})
+    res["resumable_id"] = tgt
+    res["session_id"] = sid
+    res["dst"] = dst
+    return res
+
 def _slot_collect_open_sessions(st=None):
     """Session ids that must exist in the destination slot after a switch:
     every registered Herdr pane session plus waiting / exec-pending /
@@ -4892,65 +5079,7 @@ def cmd_slot(args):
             # migrate into the active slot (newest copy per thread). Purely a
             # listing — nothing is copied; use `slot sync --thread <id>` to
             # materialize a session into the active slot before resuming it.
-            _active_all = _slot_active()
-            _best_all = {}
-            for _src in ["host"] + list(_slot_ids()):
-                if _active_all:
-                    if not _slot_migration_allowed(_src, _active_all, cfg):
-                        continue
-                elif _src != "host" and not _slot_share_sessions(_src, cfg):
-                    continue
-                _home = (Path.home() / ".codex") if _src == "host" else _slot_home(_src)
-                try:
-                    _full = _slot_thread_rows_full(_home)
-                except Exception:
-                    continue
-                for _tid, _d in _full.items():
-                    if _d.get("archived"):
-                        continue
-                    _upd = int(_d.get("updated_at_ms") or 0)
-                    _cur = _best_all.get(_tid)
-                    if _cur is None or _upd >= int(_cur.get("updated_at_ms") or 0):
-                        _e = dict(_d)
-                        _e["source_slot"] = _src
-                        _best_all[_tid] = _e
-                try:
-                    _orph = _slot_orphan_rollouts(_home, rows=_slot_thread_rows(_home))
-                except Exception:
-                    _orph = {}
-                for _tid, (_p, _mt) in _orph.items():
-                    if _tid in _full:
-                        continue
-                    _cur = _best_all.get(_tid)
-                    if _cur is not None and int(_cur.get("updated_at_ms") or 0) >= int(_mt):
-                        continue
-                    _meta = {}
-                    try:
-                        _meta = _first_session_meta_payload(_p)
-                    except Exception:
-                        pass
-                    _best_all[_tid] = {"id": _tid, "title": "", "first_user_message": "",
-                                       "cwd": _meta.get("cwd") or "", "rollout_path": str(_p),
-                                       "thread_source": "", "source": "",
-                                       "updated_at_ms": int(_mt), "archived": 0,
-                                       "source_slot": _src}
-            _items = sorted(_best_all.values(),
-                            key=lambda d: int(d.get("updated_at_ms") or 0), reverse=True)
-            for _d in _items:
-                _title = str(_d.get("title") or _d.get("first_user_message") or "") \
-                    .replace("\n", " ").strip()
-                _d["display_title"] = _title[:80]
-                _par = ""
-                _srcj = _d.get("source") or ""
-                if isinstance(_srcj, str) and _srcj.startswith("{"):
-                    try:
-                        _sp = ((json.loads(_srcj).get("subagent") or {})
-                               .get("thread_spawn") or {})
-                        _par = str(_sp.get("parent_thread_id") or "")
-                    except Exception:
-                        _par = ""
-                _d["parent_id"] = _par
-                _d["resumable_id"] = _par or _d.get("id")
+            _items = _slot_session_catalog(_slot_active(), cfg)
             if "--json" in rest:
                 print(json.dumps(_items, ensure_ascii=False, indent=1, default=str))
             else:
@@ -4959,7 +5088,8 @@ def cmd_slot(args):
                                            time.localtime(int(_d.get("updated_at_ms") or 0) / 1000))
                              if _d.get("updated_at_ms") else "-")
                     _note = f" [subagent->{_d['parent_id'][:8]}]" if _d.get("parent_id") else ""
-                    print(f"{str(_d.get('id'))[:8]} {str(_d.get('source_slot')):8} {_when} "
+                    _loc = "当前" if _d.get("in_active") else str(_d.get("source_slot") or "")
+                    print(f"{str(_d.get('id'))[:8]} {_loc:8} {_when} "
                           f"{_d.get('cwd') or '-':52} {_d.get('display_title')}{_note}")
             return 0
         rows = []
@@ -15313,10 +15443,10 @@ def run_tui():
             stdscr.timeout(1000)
         except Exception:
             pass
-        TABS = ("accounts", "settings")
+        TABS = ("accounts", "sessions", "report", "settings")
         active_tab = 0
-        tab_sel = [0, 0]
-        tab_scroll = [0, 0]
+        tab_sel = [0, 0, 0, 0]
+        tab_scroll = [0, 0, 0, 0]
         tab_hitboxes = []
         row_hitboxes = []  # list of (screen_y0, screen_y1, sel_idx)
         _state_cache = {"mtime": -1.0, "data": {}}
@@ -15403,6 +15533,7 @@ def run_tui():
         sess_start = 0
         sess_filter = ""
         sess_filter_editing = False
+        sess_loaded = False
 
         def _sess_apply_filter():
             nonlocal sess_rows, sess_sel, sess_start
@@ -15411,11 +15542,72 @@ def run_tui():
                 sess_rows = list(sess_all_rows)
             else:
                 sess_rows = [r for r in sess_all_rows
-                             if q in (r.get("title") or "").lower()
-                             or q in (r.get("account") or "").lower()
+                             if q in (r.get("title") or r.get("display_title") or "").lower()
+                             or q in str(r.get("account") or "").lower()
+                             or q in str(r.get("source_slot") or "").lower()
+                             or q in str(r.get("cwd") or "").lower()
                              or (r.get("id") or "").lower().startswith(q)]
             sess_sel = 0
             sess_start = 0
+
+        def _reload_sess_rows():
+            """Load the Sessions tab catalog (cross-slot for slot backend)."""
+            nonlocal sess_all_rows, sess_loaded, message
+            cfg_l = _cfg_now()
+            rows = []
+            try:
+                if _is_slot_backend(cfg_l):
+                    for _d in _slot_session_catalog(_slot_active(), cfg_l):
+                        _e = dict(_d)
+                        _e["updated_ms"] = int(_d.get("updated_at_ms") or 0)
+                        rows.append(_e)
+                else:
+                    for r in list_sessions(limit=0) or []:
+                        rows.append({
+                            "id": r.get("id"), "title": r.get("title") or "",
+                            "display_title": r.get("title") or "",
+                            "account": r.get("account"), "cwd": r.get("cwd") or "",
+                            "updated_ms": r.get("updated_ms") or 0,
+                            "source_slot": "", "in_active": True,
+                            "resumable_id": r.get("id"), "parent_id": "",
+                            "thread_source": "", "_legacy": True,
+                        })
+            except Exception as e:
+                message = f"{type(e).__name__}: {e}"[:160]
+                rows = []
+            sess_all_rows = rows
+            sess_loaded = True
+            try:
+                _sess_apply_filter()
+            except Exception:
+                pass
+
+        def _reload_report_lines():
+            nonlocal report_lines, report_loaded, message
+            cfg_l = _cfg_now()
+            try:
+                report_lines = _pool_report_lines(cfg_l, days=30)
+                report_loaded = True
+            except Exception as e:
+                report_lines = [{"text": f"{type(e).__name__}: {e}"[:160], "tone": "err"}]
+                report_loaded = True
+
+        def _set_active_tab(_ti):
+            nonlocal active_tab, sess_loaded, report_loaded, sess_filter_editing
+            try:
+                _ti = int(_ti) % len(TABS)
+            except Exception:
+                return
+            active_tab = _ti
+            sess_filter_editing = False
+            if TABS[_ti] == "sessions":
+                sess_loaded = False
+            if TABS[_ti] == "report":
+                report_loaded = False
+            try:
+                _request_clear()
+            except Exception:
+                pass
         result_overlay = False
         result_entries = []
         result_cursor = 0
@@ -15432,6 +15624,7 @@ def run_tui():
         report_overlay = False
         report_lines = []
         report_scroll = 0
+        report_loaded = False
         detail_overlay = False
         detail_rows = []
         detail_head = {}
@@ -16019,7 +16212,8 @@ def run_tui():
             _qwhen = time.strftime("%H:%M", time.localtime(max(_qt))) if _qt else "--:--"
 
             # Row 0-1: horizontal tab bar + active underline hairline
-            tab_labels = [s("tab_accounts", cfg), s("tab_settings", cfg)]
+            tab_labels = [s("tab_accounts", cfg), s("tab_sessions", cfg),
+                          s("tab_report", cfg), s("tab_settings", cfg)]
             svc_dot = ("● " + s("running", cfg), theme.ok) if sys_state["active"] else ("○ " + s("stopped", cfg), theme.muted)
             cur_max = 32 if wide else 20
             cur_short = trunc_disp(cur_email or cur or "?", cur_max)
@@ -16034,6 +16228,20 @@ def run_tui():
             tab_hitboxes = cv.tabbar(tab_labels, active_tab, hdr_right)
 
             t_key = TABS[active_tab]
+            if t_key in ("sessions", "report"):
+                row_hitboxes = []
+                view_state["selectable"] = []
+                view_state["sel"] = 0
+                if t_key == "sessions":
+                    if not sess_loaded:
+                        _reload_sess_rows()
+                    draw_sessions_tab_body(cfg, h, w)
+                else:
+                    if not report_loaded:
+                        _reload_report_lines()
+                    draw_report_tab_body(cfg, h, w)
+                stdscr.refresh()
+                return
             rows_list = build_rows(active_tab)
             selectable_rows = [r for r in rows_list if r["kind"] not in ("sep", "section")]
             sel_cur = max(0, min(tab_sel[active_tab], len(selectable_rows) - 1)) if selectable_rows else 0
@@ -17126,6 +17334,93 @@ def run_tui():
             cv.keybar(h - 1, s("keys_overlay_sess", cfg_l))
             stdscr.refresh()
 
+        def draw_sessions_tab_body(cfg_l, h, w):
+            """Sessions tab: cross-slot catalog, marks sessions not yet in
+            the active slot (invisible to `codex resume --all`) and pulls them
+            on demand with Enter. Tabbar (rows 0-1) is already drawn by draw()."""
+            nonlocal sess_start, sess_sel, row_hitboxes
+            if not sess_loaded:
+                _reload_sess_rows()
+            wide = w >= 104
+            pos = f"{sess_sel + 1}/{len(sess_rows)}" if sess_rows else "0/0"
+            head_segs = [(s("tab_sessions", cfg_l), theme.accent_bold), ("  " + pos, theme.muted)]
+            if sess_filter or sess_filter_editing:
+                fq = "/" + trunc_disp(sess_filter, max(6, w // 3)) + ("▏" if sess_filter_editing else "")
+                head_segs.append(("   " + fq, theme.accent_bold if sess_filter_editing else theme.accent))
+            cv.segs(2, 0, head_segs)
+            cv.hline(3, 0)
+            when_w = 14 if wide else 11
+            loc_w = 14 if wide else 10
+            id_w = 9
+            title_w = max(8, w - 2 - when_w - 1 - loc_w - 1 - id_w - 2)
+            safe(4, 0, f"  {pad_disp(s('sess_updated', cfg_l), when_w)} "
+                       f"{pad_disp(s('sess_account', cfg_l), loc_w)} {s('sess_title', cfg_l)}",
+                 theme.muted)
+            list_start = 5
+            list_end = max(list_start + 1, h - 2)
+            page = max(1, list_end - list_start)
+            if sess_rows:
+                sess_sel = max(0, min(sess_sel, len(sess_rows) - 1))
+            else:
+                sess_sel = 0
+            if sess_sel < sess_start:
+                sess_start = sess_sel
+            if sess_sel >= sess_start + page:
+                sess_start = sess_sel - page + 1
+            sess_start = max(0, min(sess_start, max(0, len(sess_rows) - page)))
+            rpad = 2 if len(sess_rows) > page else 0
+            if not sess_rows:
+                safe(list_start, 0, "  " + (s("sess_no_match", cfg_l)
+                                            if (sess_filter or sess_filter_editing)
+                                            else s("sess_tab_empty", cfg_l)), theme.muted)
+            for i, r in enumerate(sess_rows[sess_start:sess_start + page]):
+                try:
+                    when = datetime.fromtimestamp(r["updated_ms"] / 1000).strftime("%m-%d %H:%M")
+                except Exception:
+                    when = "-"
+                is_s = (sess_start + i) == sess_sel
+                in_act = bool(r.get("in_active"))
+                if in_act:
+                    loc_txt = s("sess_tab_cur", cfg_l)
+                    loc_attr = theme.ok
+                else:
+                    loc_txt = str(r.get("source_slot") or "-")
+                    loc_attr = theme.accent
+                title = r.get("display_title") or r.get("title") or "-"
+                parent = str(r.get("parent_id") or "")
+                if parent:
+                    title = f"{title} ↳{parent[:8]}"
+                title = trunc_disp(title, title_w)
+                rail = ("▌ ", theme.sel_rail) if is_s else ("  ", theme.text)
+                t_attr = theme.sel_pill if is_s else (theme.text if in_act else theme.accent)
+                cv.segs(list_start + i, 0, [
+                    rail,
+                    (pad_disp(when, when_w) + " ", theme.muted),
+                    (pad_disp(trunc_disp(loc_txt, loc_w), loc_w) + " ", loc_attr),
+                    (title, t_attr),
+                    (" [" + str(r.get("id") or "")[:8] + "]", theme.muted),
+                ], right_pad=rpad)
+            cv.scrollbar(list_start, list_end, sess_start, page, len(sess_rows))
+            hint = message if message else s("sess_tab_hint", cfg_l)
+            safe(h - 2, 0, hint, theme.msg_attr(hint) if message else theme.muted)
+            cv.keybar(h - 1, s("keys_tab_sessions", cfg_l))
+
+        def draw_report_tab_body(cfg_l, h, w):
+            """Report tab: audit report lines with scrolling (tabbar already drawn)."""
+            nonlocal report_scroll
+            if not report_loaded:
+                _reload_report_lines()
+            total = len(report_lines)
+            view_h = max(1, h - 3)
+            report_scroll = max(0, min(report_scroll, max(0, total - view_h)))
+            for i, ln in enumerate(report_lines[report_scroll:report_scroll + view_h]):
+                tone = getattr(theme, ln.get("tone") or "text", theme.text)
+                safe(2 + i, 0, trunc_disp(ln.get("text") or "", max(10, w - 2)), tone)
+            if total == 0:
+                safe(2, 0, s("report_empty", cfg_l), theme.muted)
+            cv.scrollbar(2, h - 1, report_scroll, view_h, total)
+            cv.keybar(h - 1, s("keys_tab_report", cfg_l))
+
         def edit_text_line(y, label, initial, secret=False, mask=None):
             # Prefilled single-line editor: Enter confirms the current buffer
             # (never blank unless the user actually cleared it), Esc cancels.
@@ -17912,7 +18207,7 @@ def run_tui():
                         if _my in (0, 1):
                             for _x0, _x1, _ti in tab_hitboxes:
                                 if _x0 <= _mx < _x1:
-                                    active_tab = _ti
+                                    _set_active_tab(_ti)
                                     break
                         else:
                             for _y0, _y1, _si in row_hitboxes:
@@ -17974,17 +18269,127 @@ def run_tui():
                     pending = None
                     message = s("switch_cancelled", _cfg_now())
                 continue
-            if ch in (ord("q"), 27):
+            if ch == ord("q"):
                 return 0
             if ch == 9:  # Tab: next horizontal tab
-                active_tab = (active_tab + 1) % len(TABS)
+                _set_active_tab((active_tab + 1) % len(TABS))
                 continue
             if ch == getattr(curses, "KEY_BTAB", -999):  # Shift+Tab: previous tab
-                active_tab = (active_tab - 1) % len(TABS)
+                _set_active_tab((active_tab - 1) % len(TABS))
                 continue
-            if ch in (ord("1"), ord("2")):
-                active_tab = ch - ord("1")
+            if ord("1") <= ch <= ord("9"):
+                _idx_d = ch - ord("1")
+                if 0 <= _idx_d < len(TABS):
+                    _set_active_tab(_idx_d)
+                    continue
+            # Sessions tab: filter text editing captures all printable keys.
+            if TABS[active_tab] == "sessions" and sess_filter_editing:
+                if ch == 27:
+                    sess_filter = ""
+                    sess_filter_editing = False
+                    _sess_apply_filter()
+                elif ch in (10, 13, curses.KEY_ENTER):
+                    sess_filter_editing = False
+                elif ch in (curses.KEY_BACKSPACE, 127, 8):
+                    sess_filter = sess_filter[:-1]
+                    _sess_apply_filter()
+                elif 32 <= ch < 127:
+                    sess_filter += chr(ch)
+                    _sess_apply_filter()
                 continue
+            # Global shortcuts available from every tab.
+            if ch == ord("S"):
+                _set_active_tab(1)
+                continue
+            if ch == ord("v"):
+                open_result_panel()
+                continue
+            if ch == ord("L"):
+                open_event_panel()
+                continue
+            if TABS[active_tab] == "sessions":
+                if ch == 27:
+                    if sess_filter:
+                        sess_filter = ""
+                        _sess_apply_filter()
+                    else:
+                        _set_active_tab(0)
+                    continue
+                if ch == ord("/"):
+                    sess_filter_editing = True
+                    continue
+                if ch == ord("r"):
+                    sess_loaded = False
+                    _reload_sess_rows()
+                    message = s("refreshed", _cfg_now())
+                    continue
+                if ch in (curses.KEY_DOWN, ord("j")):
+                    if sess_rows:
+                        sess_sel = min(len(sess_rows) - 1, sess_sel + 1)
+                    continue
+                if ch in (curses.KEY_UP, ord("k")):
+                    sess_sel = max(0, sess_sel - 1)
+                    continue
+                if ch == curses.KEY_NPAGE:
+                    if sess_rows:
+                        _hh_s, _ww_s = stdscr.getmaxyx()
+                        sess_sel = min(len(sess_rows) - 1, sess_sel + max(1, _hh_s - 8))
+                    continue
+                if ch == curses.KEY_PPAGE:
+                    if sess_rows:
+                        _hh_s, _ww_s = stdscr.getmaxyx()
+                        sess_sel = max(0, sess_sel - max(1, _hh_s - 8))
+                    continue
+                if ch == curses.KEY_HOME:
+                    sess_sel = 0
+                    continue
+                if ch == curses.KEY_END:
+                    if sess_rows:
+                        sess_sel = len(sess_rows) - 1
+                    continue
+                if ch in (curses.KEY_ENTER, 10, 13, ord(" ")) and sess_rows:
+                    _row_s = sess_rows[sess_sel]
+                    _tgt_s = _row_s.get("resumable_id") or _row_s.get("id")
+                    _cfg_s = _cfg_now()
+                    if _is_slot_backend(_cfg_s) and not _row_s.get("_legacy"):
+                        try:
+                            _res_s = _slot_materialize_thread(_slot_active(), _tgt_s, _cfg_s)
+                        except Exception as e:
+                            _res_s = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+                        if not (_res_s or {}).get("ok"):
+                            message = s("sess_tab_pull_failed", _cfg_s).format(
+                                err=(_res_s or {}).get("error") or "?")
+                            continue
+                        _tgt_s = (_res_s or {}).get("resumable_id") or _tgt_s
+                    return ("resume", _tgt_s)
+                continue
+            if TABS[active_tab] == "report":
+                _hh_r, _ww_r = stdscr.getmaxyx()
+                _view_r = max(1, _hh_r - 3)
+                _maxs_r = max(0, len(report_lines) - _view_r)
+                if ch == 27:
+                    _set_active_tab(0)
+                    continue
+                if ch == ord("r"):
+                    report_loaded = False
+                    _reload_report_lines()
+                    report_scroll = 0
+                    continue
+                if ch in (curses.KEY_DOWN, ord("j")):
+                    report_scroll = min(_maxs_r, report_scroll + 1)
+                elif ch in (curses.KEY_UP, ord("k")):
+                    report_scroll = max(0, report_scroll - 1)
+                elif ch == curses.KEY_NPAGE:
+                    report_scroll = min(_maxs_r, report_scroll + _view_r)
+                elif ch == curses.KEY_PPAGE:
+                    report_scroll = max(0, report_scroll - _view_r)
+                elif ch == curses.KEY_HOME:
+                    report_scroll = 0
+                elif ch == curses.KEY_END:
+                    report_scroll = _maxs_r
+                continue
+            if ch == 27:
+                return 0
             if ch in (curses.KEY_DOWN, ord("j")):
                 if selectable:
                     tab_sel[active_tab] = min(len(selectable) - 1, sel + 1)
@@ -18044,14 +18449,6 @@ def run_tui():
                 start_load(initial=False, force=True)
                 message = s("refreshing_all", cfg)
                 continue
-            if ch == ord("S"):
-                sess_all_rows = list_sessions(limit=0) or []
-                sess_filter = ""
-                sess_filter_editing = False
-                _sess_apply_filter()
-                overlay = True
-                _request_clear()
-                continue
             if ch == ord("d"):
                 _row_d = selectable[sel] if (selectable and 0 <= sel < len(selectable)) else None
                 if _row_d and _row_d["kind"] == "account" and not _row_d["q"].get("_pending"):
@@ -18069,14 +18466,8 @@ def run_tui():
                 else:
                     start_degrade_check()
                 continue
-            if ch == ord("v"):
-                open_result_panel()
-                continue
-            if ch == ord("L"):
-                open_event_panel()
-                continue
             if ch == ord("e") and active_tab == 0:
-                open_report_panel()
+                _set_active_tab(2)
                 continue
             if ch == ord("a") and active_tab == 0:
                 # Global add-account shortcut on the Accounts tab. Jump the

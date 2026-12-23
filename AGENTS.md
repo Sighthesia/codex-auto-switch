@@ -6,9 +6,10 @@ usage limit, restart the Codex app-server daemon, and resume Herdr panes.
 ## Layout
 
 - `codex-auto-switch` — single-file Python 3 program (stdlib only):
-  watch loop, `status` quota view, `tui` (two tabs: scrollable
-  CC-Switch-style account cards with a pinned advice overview board, and
-  Settings), `config`/`pool`/`switch` commands.
+  watch loop, `status` quota view, `tui` (four tabs: scrollable
+  CC-Switch-style account cards with a pinned advice overview board,
+  Sessions catalog with on-demand pull/resume, Report audit, and Settings),
+  `config`/`pool`/`switch` commands.
 - `codex-auto-switch.service` — systemd user unit (`%h/.local/bin/...`,
   runs `watch`). Bare command on a TTY opens the TUI; non-TTY runs the loop.
 - `codex-auto-switch.timer` + `-ensure.service` — on-demand startup: the
@@ -425,8 +426,18 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   `m` toggle masking (`_mask_check_text`: emails/suffix/Bearer/JWT/sk-/
   token JSON/home paths), `o` open containing folder
   (`_open_containing_folder`). Resize re-wraps entries.
-- TUI layout: two tabs, Accounts and Settings (`Tab`/`Shift+Tab`/`1`-`2`).
-  The Accounts tab pins a six-line table-style overview board above the
+- TUI layout: four tabs — Accounts / Sessions / Report / Settings
+  (`Tab`/`Shift+Tab`/`1`-`4`; `S` jumps to Sessions, `e` on Accounts jumps
+  to Report). Sessions tab shows `_slot_session_catalog` (cross-slot union
+  allowed into the active slot): marks `当前` vs source slot, lists subagent
+  parent ids, supports `/` filter and `r` refresh; Enter calls
+  `_slot_materialize_thread` (invisible sessions from other slots are pulled
+  on demand, subagent ids resolve to their root parent) then execs
+  `codex resume <resumable_id>`. Report tab shows `_pool_report_lines`
+  (scrollable, `r` refresh). The old overlay exits remain for Events/Result/
+  Detail; `_slot_materialize_thread` uses `slot_migrate_session` so creator
+  strip/flatten/projection reset apply. The Accounts tab pins a six-line
+  table-style overview board above the
   account list (`总览`: title line, then fixed-label rows `状态` / `用量` /
   `建议` / `操作` / `环境` with cells joined by ` │ `; cells that do not fit the width are
   dropped whole). `操作`: degrade-check script update date + configured
