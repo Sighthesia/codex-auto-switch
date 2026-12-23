@@ -890,16 +890,17 @@ _STR = {
         "keys_overlay_sess": [("↑↓/jk", "选择"), ("Enter", "续聊"), ("/", "过滤"), ("Esc", "返回")],
         "keys_overlay_report": [("↑↓/jk", "滚动"), ("PgUp/PgDn", "翻页"),
                                 ("Home/End", "首/尾"), ("Esc/e", "返回")],
-        "keys_tab_sessions": [("↑↓/jk", "选择"), ("Enter", "拉取/恢复"), ("/", "过滤"),
+        "keys_tab_sessions": [("↑↓/jk", "选择"), ("Enter", "拉取/恢复"), ("/", "搜索"),
                               ("r", "刷新"), ("Tab/1-4", "切页"), ("Esc", "返回"), ("q", "退出")],
         "keys_tab_report": [("↑↓/jk", "滚动"), ("PgUp/PgDn", "翻页"), ("Home/End", "首/尾"),
                             ("r", "刷新"), ("Tab/1-4", "切页"), ("Esc", "返回"), ("q", "退出")],
         "sess_tab_empty": "（无可恢复会话）",
-        "sess_tab_hint": "Enter 拉取并恢复；不在当前槽的会话会自动同步并打开",
+        "sess_tab_hint": "按 / 搜索（标题/目录/ID/来源槽）；Enter 拉取并恢复不在当前槽的会话",
         "sess_tab_loading": "正在同步会话…",
         "sess_tab_cur": "当前",
         "sess_tab_pull_failed": "拉取会话失败：{err}",
         "report_title": "账号体检报表",
+        "report_window_days": "窗口 {days} 天",
         "report_empty": "暂无账号可统计",
     },
     "en": {
@@ -1153,16 +1154,17 @@ _STR = {
         "keys_overlay_sess": [("↑↓/jk", "select"), ("Enter", "resume"), ("/", "filter"), ("Esc", "back")],
         "keys_overlay_report": [("↑↓/jk", "scroll"), ("PgUp/PgDn", "page"),
                                 ("Home/End", "top/bottom"), ("Esc/e", "back")],
-        "keys_tab_sessions": [("↑↓/jk", "select"), ("Enter", "pull/resume"), ("/", "filter"),
+        "keys_tab_sessions": [("↑↓/jk", "select"), ("Enter", "pull/resume"), ("/", "search"),
                               ("r", "refresh"), ("Tab/1-4", "tabs"), ("Esc", "back"), ("q", "quit")],
         "keys_tab_report": [("↑↓/jk", "scroll"), ("PgUp/PgDn", "page"), ("Home/End", "top/bottom"),
                             ("r", "refresh"), ("Tab/1-4", "tabs"), ("Esc", "back"), ("q", "quit")],
         "sess_tab_empty": "(no resumable sessions)",
-        "sess_tab_hint": "Enter pulls & resumes a session from another slot",
+        "sess_tab_hint": "/ searches title/cwd/id/source slot; Enter pulls & resumes sessions outside this slot",
         "sess_tab_loading": "Syncing session…",
         "sess_tab_cur": "current",
         "sess_tab_pull_failed": "Pull failed: {err}",
         "report_title": "Account audit",
+        "report_window_days": "{days}d window",
         "report_empty": "No accounts to audit",
     },
 }
@@ -1322,6 +1324,17 @@ def save_state(st):
                     _mark_pairs.add((round(_ts, 3), _pid, _rsn))
             if _mark_pairs or disk.get("mark_history") or st.get("mark_history"):
                 st["mark_history"] = [[t, p, r] for t, p, r in sorted(_mark_pairs)]
+            # Dependency/script snapshot history (report before/after compare):
+            # union by timestamp so stale writers never drop observed changes.
+            _eh_seen = {}
+            for _src in (disk.get("env_history"), st.get("env_history")):
+                if not isinstance(_src, list):
+                    continue
+                for _e in _src:
+                    if isinstance(_e, dict) and isinstance(_e.get("ts"), (int, float)):
+                        _eh_seen[round(float(_e["ts"]), 3)] = _e
+            if _eh_seen or disk.get("env_history") or st.get("env_history"):
+                st["env_history"] = [_eh_seen[k] for k in sorted(_eh_seen)][-200:]
             # Same-field union for flagged accounts: an older watcher copy or
             # a concurrent manual check may hold a stale in-memory state.
             # Never let such a writer silently clear a capacity flag. Explicit
@@ -12284,6 +12297,192 @@ def _report_exit_label(iso, cfg):
     return iso.get("proxy_label") or ("共享出口" if zh else "shared egress")
 
 
+def _report_epoch(val):
+    """Best-effort epoch seconds from a numeric/ISO timestamp value."""
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        v = float(val)
+        if v > 1e11:
+            v /= 1000.0
+        return v
+    if isinstance(val, str) and val.strip():
+        dt = parse_iso(val.strip())
+        if dt is not None:
+            try:
+                return dt.timestamp()
+            except (TypeError, ValueError, OSError):
+                pass
+        try:
+            return float(val)
+        except (TypeError, ValueError):
+            pass
+    return None
+
+def _report_fmt_life(sec):
+    """Compact human duration for account lifespan (hours/days)."""
+    if sec is None:
+        return "-"
+    try:
+        sec = max(0.0, float(sec))
+    except (TypeError, ValueError):
+        return "-"
+    if sec < 3600:
+        return f"{int(sec // 60)}m"
+    if sec < 86400:
+        return f"{sec / 3600:.1f}h"
+    return f"{sec / 86400:.1f}d"
+
+def _report_path_mtime(path):
+    if not path:
+        return None
+    try:
+        return int(Path(path).stat().st_mtime)
+    except OSError:
+        return None
+
+def _env_snapshot_current(cfg, now=None):
+    """Current dependency versions, script mtimes, and detection method.
+
+    Used by the report to persist change history and compare event rates
+    before/after a dependency or script update (also estimated from binary/
+    script file mtimes when no historical snapshot predates the change).
+    """
+    deps = {}
+    try:
+        for k, v in (_overview_dep_flags() or {}).items():
+            if k == "moltskin":
+                deps[k] = "installed" if v else "missing"
+            else:
+                deps[k] = v or "missing"
+    except Exception:
+        deps = {}
+    script_ts = {}
+    try:
+        _dg = _degrade_script_path()
+    except Exception:
+        _dg = None
+    try:
+        _ops = _relogin_script_path()
+    except Exception:
+        _ops = None
+    for _k, _p in (("degrade_script", _dg), ("relogin_script", _ops),
+                   ("app", Path(__file__).resolve())):
+        _mt = _report_path_mtime(_p)
+        if _mt is not None:
+            script_ts[_k] = _mt
+    mtimes = {}
+    for _cmd in ("codex", "cc-switch", "herdr", "bwrap"):
+        _mt = _report_path_mtime(shutil.which(_cmd))
+        if _mt is not None:
+            mtimes[_cmd] = _mt
+    mtimes.update(script_ts)
+    try:
+        method = _degrade_method_text(cfg, zh=False)
+    except Exception:
+        method = ""
+    sig = {"deps": deps, "scripts": script_ts, "method": method,
+           "app_version": VERSION}
+    return {"ts": int(time.time() if now is None else now),
+            "sig": sig, "mtimes": mtimes}
+
+def _record_env_snapshot(cfg, st, snap=None, now=None):
+    """Append a dependency/script snapshot when the signature changed."""
+    if not isinstance(st, dict):
+        return False
+    snap = snap if isinstance(snap, dict) else _env_snapshot_current(cfg, now)
+    hist = [e for e in (st.get("env_history") or [])
+            if isinstance(e, dict) and isinstance(e.get("sig"), dict)]
+    if hist and hist[-1].get("sig") == snap.get("sig"):
+        return False
+    hist.append(snap)
+    st["env_history"] = hist[-200:]
+    try:
+        save_state(st)
+    except Exception:
+        pass
+    return True
+
+def _report_env_comparisons(st, rows, snap_now, now):
+    """Compare marks/switches/deaths before vs after dependency/script changes.
+
+    Recorded snapshot transitions are used when available; current binary and
+    script file mtimes provide estimated change points so the first report is
+    already useful. Each point uses a +/-48h window (partial after window when
+    the change is recent).
+    """
+    mark_hist = _mark_history_normalize((st or {}).get("mark_history"), now)
+    sw_hist = _switch_history_normalize((st or {}).get("switch_history"), now)
+    dead_ts = [r.get("dead_at") for r in rows
+               if isinstance(r.get("dead_at"), (int, float))]
+    W = 48 * 3600
+    def _counts(t0, t1):
+        return {
+            "marks": sum(1 for ts, _p, _r in mark_hist if t0 <= ts < t1),
+            "switches": sum(1 for ts, _k, _p in sw_hist if t0 <= ts < t1),
+            "dead": sum(1 for ts in dead_ts if t0 <= ts < t1),
+        }
+    def _diff(a, b):
+        out = []
+        da = (a or {}).get("deps") or {}
+        db = (b or {}).get("deps") or {}
+        for k in sorted(set(da) | set(db)):
+            if da.get(k) != db.get(k):
+                out.append(f"{k} {da.get(k) or '-'}→{db.get(k) or '-'}")
+        sa = (a or {}).get("scripts") or {}
+        sb = (b or {}).get("scripts") or {}
+        for k in sorted(set(sa) | set(sb)):
+            if sa.get(k) != sb.get(k):
+                la = _fmt_detail_ts(sa[k]) if sa.get(k) else "-"
+                lb = _fmt_detail_ts(sb[k]) if sb.get(k) else "-"
+                out.append(f"{k} {la}→{lb}")
+        if (a or {}).get("method") != (b or {}).get("method"):
+            out.append(f"method {(a or {}).get('method') or '-'}→{(b or {}).get('method') or '-'}")
+        if (a or {}).get("app_version") != (b or {}).get("app_version"):
+            out.append(f"version {(a or {}).get('app_version') or '-'}→{(b or {}).get('app_version') or '-'}")
+        return out
+    changes = []
+    hist = [e for e in ((st or {}).get("env_history") or [])
+            if isinstance(e, dict) and isinstance(e.get("sig"), dict)
+            and isinstance(e.get("ts"), (int, float))]
+    hist.sort(key=lambda e: e["ts"])
+    for i in range(1, len(hist)):
+        ts = float(hist[i]["ts"])
+        items = _diff(hist[i - 1].get("sig"), hist[i].get("sig"))
+        if not items:
+            continue
+        before = _counts(ts - W, ts)
+        after = _counts(ts, min(now, ts + W))
+        changes.append({"ts": ts, "source": "history", "changes": items,
+                        "before": before, "after": after,
+                        "partial": (ts + W) > now})
+    _labels = {
+        "codex": "codex",
+        "cc-switch": "cc-switch",
+        "herdr": "herdr",
+        "bwrap": "bwrap",
+        "degrade_script": "degrade-check 脚本",
+        "relogin_script": "relogin-moltskin 脚本",
+        "app": "codex-auto-switch 脚本",
+    }
+    _deps_now = (snap_now.get("sig") or {}).get("deps") or {}
+    for _comp, _mt in (snap_now.get("mtimes") or {}).items():
+        if not isinstance(_mt, (int, float)) or _mt <= 0 or _mt > now + 86400:
+            continue
+        if any(abs(_mt - float(c["ts"])) < 6 * 3600 for c in changes):
+            continue
+        _ver = _deps_now.get(_comp)
+        _label = _labels.get(_comp, _comp)
+        if _ver:
+            _items = [f"{_label} {_ver}（文件时间 {_fmt_detail_ts(_mt)}）"]
+        else:
+            _items = [f"{_label}（文件时间 {_fmt_detail_ts(_mt)}）"]
+        before = _counts(_mt - W, _mt)
+        after = _counts(_mt, min(now, _mt + W))
+        changes.append({"ts": float(_mt), "source": "mtime", "changes": _items,
+                        "before": before, "after": after,
+                        "partial": (_mt + W) > now})
+    changes.sort(key=lambda c: c["ts"], reverse=True)
+    return changes
+
 def _pool_report_data(cfg, st=None, days=30, now=None):
     """Aggregate audit + correlation report over ALL known accounts,
     including shelved and archived ones (archived counts as dead)."""
@@ -12295,7 +12494,7 @@ def _pool_report_data(cfg, st=None, days=30, now=None):
         results, cands, _fc = scan_candidates_cached(cfg)
     except Exception:
         results, cands = [], []
-    rows, by_pid = [], {}
+    rows, by_pid, q_by_pid = [], {}, {}
     for q in results:
         pid = str(q.get("id") or "")
         if not pid or pid in by_pid:
@@ -12304,9 +12503,33 @@ def _pool_report_data(cfg, st=None, days=30, now=None):
         email = q.get("email") or account_email(pid, q.get("name") or "")
         iso = _account_isolation(q, cfg)
         ev = (st.get("account_events") or {}).get(pid) or {}
+        _status = _report_status_of(q, acfg)
+        _created = None
+        if iso.get("slot_id"):
+            _m = _load_slot_meta(iso.get("slot_id")) or {}
+            _created = _report_epoch(_m.get("created_at"))
+        if _created is None:
+            _created = _report_epoch(q.get("login_at"))
+        _dead_at = None
+        if _status in REPORT_DEAD_STATUSES:
+            for _cand in (acfg.get("archived_at"), acfg.get("disabled_at"),
+                          ev.get("last_mark_at")):
+                _dead_at = _report_epoch(_cand)
+                if _dead_at is not None:
+                    break
+        _life = None
+        _life_state = ""
+        if _created is not None:
+            if (_dead_at is not None and _dead_at >= _created and
+                    _status in REPORT_DEAD_STATUSES):
+                _life = _dead_at - _created
+                _life_state = "dead"
+            else:
+                _life = max(0.0, now - _created)
+                _life_state = "dead" if _status in REPORT_DEAD_STATUSES else "alive"
         r = {
             "id": pid, "email": email, "plan": q.get("plan"),
-            "status": _report_status_of(q, acfg),
+            "status": _status,
             "iso_backend": iso.get("backend") or "cc-switch",
             "iso_method": iso.get("method_short") or "",
             "iso_exists": bool(iso.get("exists")),
@@ -12323,12 +12546,73 @@ def _pool_report_data(cfg, st=None, days=30, now=None):
             "shelved_at": acfg.get("shelved_at"),
             "archived_at": acfg.get("archived_at"),
             "archive_reason": acfg.get("archive_reason"),
+            "created_at": _created, "dead_at": _dead_at,
+            "lifespan_sec": _life, "lifespan_state": _life_state,
         }
         rows.append(r)
         by_pid[pid] = r
+        q_by_pid[pid] = q
     rows.sort(key=lambda r: (REPORT_STATUS_ORDER.index(r["status"])
                              if r["status"] in REPORT_STATUS_ORDER else 99,
                              r["email"]))
+    # Account-added cohorts: how long accounts added in recent windows
+    # survived (dead lifespan / alive age), instead of only the 30-min mark
+    # wave threshold used for correlated marks.
+    _lt = time.localtime(now)
+    _day0 = time.mktime((_lt.tm_year, _lt.tm_mon, _lt.tm_mday,
+                         0, 0, 0, 0, 0, -1))
+    def _cohort(label, start):
+        mem = [r for r in rows
+               if isinstance(r.get("created_at"), (int, float))
+               and start <= r["created_at"] <= now]
+        dead = [r for r in mem if r["status"] in REPORT_DEAD_STATUSES]
+        lives = sorted(float(r["lifespan_sec"]) for r in dead
+                       if isinstance(r.get("lifespan_sec"), (int, float)))
+        alive_ages = [float(r["lifespan_sec"]) for r in mem
+                      if r["status"] not in REPORT_DEAD_STATUSES
+                      and isinstance(r.get("lifespan_sec"), (int, float))]
+        _med = (lives[len(lives) // 2] if lives else None)
+        _avg = (sum(lives) / len(lives) if lives else None)
+        _aavg = (sum(alive_ages) / len(alive_ages) if alive_ages else None)
+        return {"label": label, "n": len(mem), "dead": len(dead),
+                "dead_rate": (len(dead) / len(mem) if mem else 0.0),
+                "avg_life_sec": _avg, "median_life_sec": _med,
+                "avg_alive_age_sec": _aavg}
+    survival = {
+        "cohorts": [
+            _cohort("今日" if _ui_lang_code(cfg) == "zh" else "today", _day0),
+            _cohort("近3天" if _ui_lang_code(cfg) == "zh" else "3d", now - 3 * 86400),
+            _cohort("近7天" if _ui_lang_code(cfg) == "zh" else "7d", now - 7 * 86400),
+            _cohort("近14天" if _ui_lang_code(cfg) == "zh" else "14d", now - 14 * 86400),
+            _cohort("近30天" if _ui_lang_code(cfg) == "zh" else "30d", now - 30 * 86400),
+            _cohort("全部" if _ui_lang_code(cfg) == "zh" else "all", 0),
+        ],
+    }
+    # Overview metrics: pool capacity, earliest recovery, current usage.
+    _cap5 = _cap7 = 0.0
+    _cur_used5 = 0.0
+    _earliest = None
+    for _q in results:
+        if not isinstance(_q, dict):
+            continue
+        _acfg = account_cfg_for(_q, cfg)
+        if is_archived(_q, cfg):
+            continue
+        if _acfg.get("shelved") or not _acfg.get("enabled", True):
+            continue
+        if _q.get("ok"):
+            if _q.get("five") is not None:
+                _cap5 += max(0.0, 100.0 - float(_q.get("five") or 0)) / 100.0
+            if _q.get("seven") is not None:
+                _cap7 += max(0.0, 100.0 - float(_q.get("seven") or 0)) / 100.0
+            if _q.get("current"):
+                _cur_used5 = float(_q.get("five") or 0) / 100.0
+        try:
+            _at, _why = _account_recovery_at(_q, _acfg, now)
+            if _at and _at > now and (_earliest is None or _at < _earliest):
+                _earliest = _at
+        except Exception:
+            pass
     hist_all = _mark_history_normalize(st.get("mark_history"), now)
     hist = [h for h in hist_all if h[0] >= window_start]
 
@@ -12403,12 +12687,59 @@ def _pool_report_data(cfg, st=None, days=30, now=None):
         }
     except Exception:
         _long_stats = {}
+    _recent_checks = []
+    try:
+        for _ev, _path in list_check_evidence(limit=12):
+            _ev_ts = _parse_check_ts_epoch(_ev.get("ts"), 0) or None
+            _recent_checks.append({
+                "ts": _ev_ts, "when": _fmt_check_ts(_ev.get("ts")),
+                "email": _ev.get("account_email") or "",
+                "verdict": _ev.get("verdict") or "",
+                "trigger": _ev.get("trigger") or _ev.get("kind") or "",
+            })
+    except Exception:
+        _recent_checks = []
+    _recent_sw = []
+    try:
+        for _ts, _kind, _pid in list(_switch_history_normalize(
+                st.get("switch_history"), now))[-8:][::-1]:
+            _rr = by_pid.get(str(_pid)) or {}
+            _recent_sw.append({"ts": _ts, "kind": _kind, "pid": _pid,
+                               "email": _rr.get("email") or str(_pid)[:8]})
+    except Exception:
+        _recent_sw = []
+    _env_now, _env_changes = {}, []
+    try:
+        _env_now = _env_snapshot_current(cfg, now)
+        try:
+            _record_env_snapshot(cfg, st, snap=_env_now)
+        except Exception:
+            pass
+        _env_changes = _report_env_comparisons(st, rows, _env_now, now)
+    except Exception:
+        _env_now, _env_changes = {}, []
+    try:
+        _conc_now = _degrade_concurrency_status(cfg)
+    except Exception:
+        _conc_now = {}
+    _overview = {
+        "capacity": {"five": round(_cap5, 2), "seven": round(_cap7, 2)},
+        "today_usage_multiple": round(
+            float(((_long_stats.get("switches") or {}).get("today", 0))
+                  + _cur_used5), 1),
+        "earliest_recovery": _ts_to_iso(_earliest) if _earliest else None,
+        "current_used5_pct": round(_cur_used5 * 100.0, 1),
+        "degrade_concurrency": _conc_now,
+    }
     return {
         "generated_at": now, "days": days,
         "totals": totals, "rows": rows,
         "groups_iso": groups_iso, "groups_exit": groups_exit,
         "groups_plan": groups_plan, "waves": waves, "hints": hints,
-        "long_stats": _long_stats,
+        "long_stats": _long_stats, "overview": _overview,
+        "survival": survival,
+        "recent_checks": _recent_checks, "recent_switches": _recent_sw,
+        "env": {"now": _env_now, "changes": _env_changes},
         "window_start": window_start,
         "history_since": (hist_all[0][0] if hist_all else None),
     }
@@ -12462,10 +12793,73 @@ def _pool_report_lines(cfg, days=30, st=None):
          f" · shelved {t['shelved']} · exhausted {t['exhausted']}"
          f" · no-data {t['nodata']} · disabled {t['disabled']}"), "text")
     _ls = d.get("long_stats") or {}
+    _ov = d.get("overview") or {}
+    _lsw = _ls.get("switches") or {}
+    _lad = _ls.get("adds") or {}
+    _lde = _ls.get("dead") or {}
+    _envd = d.get("env") or {}
+    _esig = (_envd.get("now") or {}).get("sig") or {}
+    _deps = _esig.get("deps") or {}
+    _rc = d.get("recent_checks") or []
+    _conc = _ov.get("degrade_concurrency") or {}
+    add("")
+    add("概览" if zh else "Overview", "accent_bold")
+    _status_bits = [
+        f"可用 {t['live']}/{t['all']}",
+        f"废 {t['dead']}（失效 {t['expired']}·降智 {t['degraded']}·容量 {t['capacity']}"
+        f"·标记 {t['flagged_off']}·归档 {t['archived']}）",
+        f"静置 {t['shelved']}", f"无数据 {t['nodata']}", f"停用 {t['disabled']}",
+        f"加号 周{_lad.get('week', 0)}/总{_lad.get('total', 0)}",
+        f"废号 周{_lde.get('week', 0)}/总{_lde.get('total', 0)}",
+    ] if zh else [
+        f"live {t['live']}/{t['all']}",
+        f"dead {t['dead']} (expired {t['expired']}·degraded {t['degraded']}·capacity {t['capacity']}"
+        f"·flagged {t['flagged_off']}·archived {t['archived']})",
+        f"shelved {t['shelved']}", f"nodata {t['nodata']}", f"disabled {t['disabled']}",
+        f"adds wk{_lad.get('week', 0)}/all{_lad.get('total', 0)}",
+        f"dead wk{_lde.get('week', 0)}/all{_lde.get('total', 0)}",
+    ]
+    if _conc:
+        _status_bits.append(f"并发 {_conc.get('current', 0)}/{_conc.get('peak', 0)}"
+                            if zh else f"conc {_conc.get('current', 0)}/{_conc.get('peak', 0)}")
+    add(f"  {pad_disp('状态' if zh else 'status', 8)}" + " · ".join(_status_bits), "text")
+    _cap = _ov.get("capacity") or {}
+    _usage_bits = [
+        (f"切号 今日 {_lsw.get('today', 0)}（自动 {_lsw.get('today_auto', 0)}/手动 {_lsw.get('today_manual', 0)}）"
+         f" · 本周 {_lsw.get('week', 0)} · 本月 {_lsw.get('month', 0)} · 总 {_lsw.get('total', 0)}" if zh else
+         f"switches today {_lsw.get('today', 0)}（auto {_lsw.get('today_auto', 0)}/manual {_lsw.get('today_manual', 0)}）"
+         f" · week {_lsw.get('week', 0)} · month {_lsw.get('month', 0)} · total {_lsw.get('total', 0)}"),
+        (f"池余量 5h {_cap.get('five', 0):.1f}窗 / 周 {_cap.get('seven', 0):.1f}窗" if zh else
+         f"capacity 5h {_cap.get('five', 0):.1f}win / weekly {_cap.get('seven', 0):.1f}win"),
+        (f"今日用量 ≈{_ov.get('today_usage_multiple', 0):.1f}×" if zh else
+         f"today ≈{_ov.get('today_usage_multiple', 0):.1f}×"),
+    ]
+    if _ov.get("earliest_recovery"):
+        _usage_bits.append((f"最早恢复 {_ov['earliest_recovery']}" if zh else
+                            f"earliest recovery {_ov['earliest_recovery']}"))
+    add(f"  {pad_disp('用量' if zh else 'usage', 8)}" + " · ".join(_usage_bits), "text")
+    _last_c = _rc[0] if _rc else None
+    _ops_bits = [
+        (f"降智检测 脚本 {_script_update_date(_degrade_script_path()) or '-'} · 方式 {_degrade_method_text(cfg, zh)}" if zh else
+         f"degrade-check script {_script_update_date(_degrade_script_path()) or '-'} · method {_degrade_method_text(cfg, zh)}"),
+        (f"账号管理 脚本 {_script_update_date(_relogin_script_path()) or '-'}" if zh else
+         f"account-ops script {_script_update_date(_relogin_script_path()) or '-'}"),
+        ((f"最近检查 {_last_c.get('when')} {_last_c.get('email')} {_last_c.get('verdict')}"
+          if _last_c else "最近检查 无") if zh else
+         (f"last check {_last_c.get('when')} {_last_c.get('email')} {_last_c.get('verdict')}"
+          if _last_c else "last check none")),
+        (f"检查记录 {len(_rc)}" if zh else f"checks {len(_rc)}"),
+    ]
+    add(f"  {pad_disp('操作' if zh else 'ops', 8)}" + " · ".join(_ops_bits), "text")
+    _env_bits = [f"{k} {_deps.get(k)}" for k in ("codex", "cc-switch", "herdr", "bwrap", "moltskin")
+                 if k in _deps]
+    _env_bits += [
+        f"{'应用' if zh else 'app'} {_esig.get('app_version') or VERSION}",
+        f"{'降智脚本' if zh else 'degrade script'} {_script_update_date(_degrade_script_path()) or '-'}",
+        f"{'账号脚本' if zh else 'ops script'} {_script_update_date(_relogin_script_path()) or '-'}",
+    ]
+    add(f"  {pad_disp('环境' if zh else 'env', 8)}" + " · ".join(_env_bits), "muted")
     if _ls:
-        _lsw = _ls.get("switches") or {}
-        _lad = _ls.get("adds") or {}
-        _lde = _ls.get("dead") or {}
         add("")
         add("长期统计（月/总）" if zh else "Long-term stats (month/total)", "accent_bold")
         add((f"  {pad_disp('切号次数', 10)}今日 {_lsw.get('today', 0)} · 本周 {_lsw.get('week', 0)}"
@@ -12490,6 +12884,79 @@ def _pool_report_lines(cfg, days=30, st=None):
              if zh else
              f"mark history since {_fmt_detail_ts(d['history_since'])}"
              f" (older marks only exist as counters)"), "muted")
+
+    # Added-account survival cohorts (recent windows) — more informative than
+    # only the 30-min correlated-mark wave threshold for judging dead accounts.
+    _surv = d.get("survival") or {}
+    _cohorts = _surv.get("cohorts") or []
+    if _cohorts:
+        add("")
+        add("加号存活分析（最近加号 → 存活时长）" if zh
+            else "Added-cohort survival (recent additions)", "accent_bold")
+        add((f"  {pad_disp('窗口', 8)} {_rjust_disp('加号', 5)} {_rjust_disp('废', 5)}"
+             f" {_rjust_disp('废率', 6)} {_rjust_disp('废号存活均值', 13)}"
+             f" {_rjust_disp('中位', 8)} {_rjust_disp('存活至今均值', 12)}" if zh else
+             f"  {pad_disp('window', 8)} {_rjust_disp('n', 5)} {_rjust_disp('dead', 5)}"
+             f" {_rjust_disp('rate', 6)} {_rjust_disp('dead life avg', 13)}"
+             f" {_rjust_disp('median', 8)} {_rjust_disp('alive avg', 12)}"), "muted")
+        for c in _cohorts:
+            add(f"  {pad_disp(str(c.get('label') or '-'), 8)} {int(c.get('n') or 0):>5}"
+                f" {int(c.get('dead') or 0):>5} {float(c.get('dead_rate') or 0) * 100:>5.0f}%"
+                f" {_report_fmt_life(c.get('avg_life_sec')):>13}"
+                f" {_report_fmt_life(c.get('median_life_sec')):>8}"
+                f" {_report_fmt_life(c.get('avg_alive_age_sec')):>12}",
+                "warn" if (c.get("n") and float(c.get("dead_rate") or 0) >= 0.5) else "text")
+
+    # Operation records: degrade checks + recent switches.
+    add("")
+    add("操作记录（降智检测 / 切号）" if zh else "Operations (degrade checks / switches)",
+        "accent_bold")
+    add("  降智检测记录" if zh else "  degrade-check records", "muted")
+    if not _rc:
+        add("    " + ("无" if zh else "none"), "muted")
+    for c in _rc[:10]:
+        _vtone = _check_verdict_tone(c.get("verdict"))
+        add(f"    {_fmt_check_ts(c.get('ts')) if not c.get('when') else c.get('when')}  "
+            f"{pad_disp(trunc_disp(c.get('email') or '-', 26), 28)}"
+            f"{pad_disp(_verdict_short(c.get('verdict'), zh), 8)}"
+            f"{c.get('trigger') or '-'}", _vtone)
+    add("  最近切号记录" if zh else "  recent switches", "muted")
+    _rsw = d.get("recent_switches") or []
+    if not _rsw:
+        add("    " + ("无" if zh else "none"), "muted")
+    for sw in _rsw[:8]:
+        add(f"    {_fmt_detail_ts(sw.get('ts'))}  "
+            f"{('自动' if sw.get('kind') == 'auto' else '手动') if zh else sw.get('kind')}  "
+            f"{trunc_disp(str(sw.get('email') or sw.get('pid') or '-'), 32)}", "text")
+
+    # Dependency / script update before-vs-after comparison.
+    _env_changes = (_envd.get("changes") or [])
+    add("")
+    add("依赖/脚本更新前后对比（±48 小时；历史快照或文件时间推算）" if zh else
+        "Dependency/script change comparison (±48h; snapshot or file-time estimate)",
+        "accent_bold")
+    if not _env_changes:
+        add("  " + ("暂无可比变更点（后续检测到版本/脚本变化会自动记录并对比）"
+                    if zh else "no comparable changes yet"), "muted")
+    for ch in _env_changes[:8]:
+        b = ch.get("before") or {}
+        a = ch.get("after") or {}
+        _src = ("快照" if ch.get("source") == "history" else "文件时间") if zh else (
+            "snapshot" if ch.get("source") == "history" else "file-time")
+        _chg_txt = "；".join(ch.get("changes") or [])
+        _worse = (int(a.get("marks") or 0) > int(b.get("marks") or 0)
+                  or int(a.get("dead") or 0) > int(b.get("dead") or 0))
+        add(f"  {_fmt_detail_ts(ch.get('ts'))} [{_src}] {trunc_disp(_chg_txt, 72)}",
+            "warn" if _worse else "accent")
+        add((f"    前48h: 标记 {b.get('marks', 0)} · 切号 {b.get('switches', 0)}"
+             f" · 废 {b.get('dead', 0)}  →  后48h"
+             f"{'（尚未满窗）' if ch.get('partial') else ''}: 标记 {a.get('marks', 0)}"
+             f" · 切号 {a.get('switches', 0)} · 废 {a.get('dead', 0)}" if zh else
+             f"    before48h: marks {b.get('marks', 0)} · switches {b.get('switches', 0)}"
+             f" · dead {b.get('dead', 0)}  →  after48h"
+             f"{' (partial)' if ch.get('partial') else ''}: marks {a.get('marks', 0)}"
+             f" · switches {a.get('switches', 0)} · dead {a.get('dead', 0)}"),
+            "warn" if _worse else "text")
 
     def _group_block(title, groups, extra=None):
         add("")
@@ -12545,11 +13012,13 @@ def _pool_report_lines(cfg, days=30, st=None):
 
     add("")
     add("逐账号" if zh else "Per account", "accent_bold")
-    add((f"{pad_disp('账号' if zh else 'account', 32)}"
+    add((f"{pad_disp('账号' if zh else 'account', 28)}"
          f"{pad_disp('状态' if zh else 'status', 10)}"
-         f"{pad_disp('隔离' if zh else 'iso', 8)}"
-         f"{pad_disp('降智/容量' if zh else 'degr/cap', 10)}"
-         f"{_rjust_disp('切号' if zh else 'sw', 5)} "
+         f"{pad_disp('隔离' if zh else 'iso', 7)}"
+         f"{pad_disp('降智/容量' if zh else 'degr/cap', 9)}"
+         f"{_rjust_disp('切号' if zh else 'sw', 4)} "
+         f"{pad_disp('加入' if zh else 'added', 11)}"
+         f"{pad_disp('存活' if zh else 'life', 8)} "
          f"{'最近标记' if zh else 'last mark'}"),
         "muted")
     for r in d["rows"]:
@@ -12558,28 +13027,39 @@ def _pool_report_lines(cfg, days=30, st=None):
         if r.get("last_mark_at"):
             _lm = f"{_fmt_detail_ts(r['last_mark_at'])} {r.get('last_mark_reason') or ''}".strip()
         elif r["status"] == "archived" and r.get("archived_at"):
-            _lm = (_fmt_detail_ts(r["archived_at"]) + " 归档"
-                   + (f"：{r['archive_reason']}" if r.get("archive_reason") else ""))
+            _lm = (_fmt_detail_ts(r["archived_at"]) + (" 归档" if zh else " archived")
+                   + (("：" if zh else ": ") + str(r["archive_reason"]) if r.get("archive_reason") else ""))
         elif r["status"] == "shelved" and r.get("shelved_at"):
             _lm = _fmt_detail_ts(r["shelved_at"]) + (" 静置" if zh else " shelved")
         _iso = "slot" if r["iso_backend"] == "slot" else "shared"
         if r["iso_backend"] == "slot" and not r["iso_exists"]:
             _iso = "slot!"
+        _added = (time.strftime("%m-%d %H:%M", time.localtime(r["created_at"]))
+                  if isinstance(r.get("created_at"), (int, float)) else "-")
+        _life = "-"
+        if r.get("lifespan_sec") is not None:
+            _life = _report_fmt_life(r.get("lifespan_sec"))
+            if r.get("lifespan_state") == "dead":
+                _life = "†" + _life
         tone = "err" if r["status"] in REPORT_DEAD_STATUSES else (
             "warn" if r["status"] in ("exhausted", "nodata", "disabled") else "text")
-        add(f"{pad_disp(trunc_disp(r['email'], 31), 32)}"
+        add(f"{pad_disp(trunc_disp(r['email'], 27), 28)}"
             f"{pad_disp(_report_status_label(r['status'], zh), 10)}"
-            f"{pad_disp(_iso, 8)}"
-            f"{pad_disp(_mk, 10)}"
-            f"{r['switches_to']:>5} {_lm}"
+            f"{pad_disp(_iso, 7)}"
+            f"{pad_disp(_mk, 9)}"
+            f"{r['switches_to']:>4} "
+            f"{pad_disp(_added, 11)}"
+            f"{pad_disp(_life, 8)} {_lm}"
             f"  [{r['exit']}]", tone)
     add("")
-    add("口径：废=失效+降智/容量/标记停用+归档；静置与人工停用不计废；"
-        "同一出口或同一共享环境的多账号同期被标记，视为被连带嫌疑"
-        if zh else
-        "Scope: dead = expired + degraded/capacity/flagged-off + archived; "
-        "shelved and manual disables are not dead; same-egress/same-shared-env "
-        "marks in one window are treated as collateral suspicion", "muted")
+    add(("口径：废=失效+降智/容量/标记停用+归档；静置与人工停用不计废；"
+         "存活列 † 为已废账号寿命（加入→废），其余为存活至今；"
+         "同一出口或同一共享环境的多账号同期被标记，视为被连带嫌疑"
+         if zh else
+         "Scope: dead = expired + degraded/capacity/flagged-off + archived; "
+         "shelved/manual-disable are not dead; life † = dead lifespan "
+         "(added→dead), else alive age; same-egress/same-shared-env marks in "
+         "one window are collateral suspicion"), "muted")
     return out
 
 
@@ -15542,10 +16022,13 @@ def run_tui():
                 sess_rows = list(sess_all_rows)
             else:
                 sess_rows = [r for r in sess_all_rows
-                             if q in (r.get("title") or r.get("display_title") or "").lower()
+                             if q in (r.get("title") or r.get("display_title")
+                                      or r.get("first_user_message") or "").lower()
                              or q in str(r.get("account") or "").lower()
                              or q in str(r.get("source_slot") or "").lower()
                              or q in str(r.get("cwd") or "").lower()
+                             or q in str(r.get("parent_id") or "").lower()
+                             or q in str(r.get("thread_source") or "").lower()
                              or (r.get("id") or "").lower().startswith(q)]
             sess_sel = 0
             sess_start = 0
@@ -15591,6 +16074,21 @@ def run_tui():
             except Exception as e:
                 report_lines = [{"text": f"{type(e).__name__}: {e}"[:160], "tone": "err"}]
                 report_loaded = True
+
+        def _report_rendered_rows(width):
+            """Wrap report lines to the terminal display width for the tab view."""
+            rows = []
+            maxw = max(20, int(width) - 2)
+            for ln in report_lines:
+                text = str((ln or {}).get("text") or "")
+                tone = (ln or {}).get("tone") or "text"
+                if not text:
+                    rows.append({"text": "", "tone": tone, "src": ln})
+                    continue
+                for i, part in enumerate(_wrap_disp(text, maxw)):
+                    rows.append({"text": part if i == 0 else ("  " + part),
+                                 "tone": tone, "src": ln})
+            return rows
 
         def _set_active_tab(_ti):
             nonlocal active_tab, sess_loaded, report_loaded, sess_filter_editing
@@ -17406,19 +17904,30 @@ def run_tui():
             cv.keybar(h - 1, s("keys_tab_sessions", cfg_l))
 
         def draw_report_tab_body(cfg_l, h, w):
-            """Report tab: audit report lines with scrolling (tabbar already drawn)."""
+            """Report tab: wrapped, tone-colored audit lines with sticky header."""
             nonlocal report_scroll
             if not report_loaded:
                 _reload_report_lines()
-            total = len(report_lines)
-            view_h = max(1, h - 3)
+            rows = _report_rendered_rows(w)
+            total = len(rows)
+            list_start = 4
+            list_end = max(list_start + 1, h - 1)
+            view_h = max(1, list_end - list_start)
             report_scroll = max(0, min(report_scroll, max(0, total - view_h)))
-            for i, ln in enumerate(report_lines[report_scroll:report_scroll + view_h]):
-                tone = getattr(theme, ln.get("tone") or "text", theme.text)
-                safe(2 + i, 0, trunc_disp(ln.get("text") or "", max(10, w - 2)), tone)
+            pos = (str(total) if total <= view_h else
+                   f"{report_scroll + 1}-{min(total, report_scroll + view_h)}/{total}")
+            cv.segs(2, 0, [(s("report_title", cfg_l), theme.accent_bold),
+                           ("  " + s("report_window_days", cfg_l).format(days=30),
+                            theme.muted)])
+            if _disp_width(pos) + 2 <= w:
+                safe(2, w - _disp_width(pos), pos, theme.muted)
+            cv.hline(3, 0)
+            for i, rw in enumerate(rows[report_scroll:report_scroll + view_h]):
+                tone = getattr(theme, rw.get("tone") or "text", theme.text)
+                safe(list_start + i, 0, rw.get("text") or "", tone)
             if total == 0:
-                safe(2, 0, s("report_empty", cfg_l), theme.muted)
-            cv.scrollbar(2, h - 1, report_scroll, view_h, total)
+                safe(list_start, 0, s("report_empty", cfg_l), theme.muted)
+            cv.scrollbar(list_start, list_end, report_scroll, view_h, total)
             cv.keybar(h - 1, s("keys_tab_report", cfg_l))
 
         def edit_text_line(y, label, initial, secret=False, mask=None):
@@ -18365,8 +18874,8 @@ def run_tui():
                 continue
             if TABS[active_tab] == "report":
                 _hh_r, _ww_r = stdscr.getmaxyx()
-                _view_r = max(1, _hh_r - 3)
-                _maxs_r = max(0, len(report_lines) - _view_r)
+                _view_r = max(1, _hh_r - 5)
+                _maxs_r = max(0, len(_report_rendered_rows(_ww_r)) - _view_r)
                 if ch == 27:
                     _set_active_tab(0)
                     continue

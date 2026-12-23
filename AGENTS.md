@@ -430,11 +430,21 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   (`Tab`/`Shift+Tab`/`1`-`4`; `S` jumps to Sessions, `e` on Accounts jumps
   to Report). Sessions tab shows `_slot_session_catalog` (cross-slot union
   allowed into the active slot): marks `当前` vs source slot, lists subagent
-  parent ids, supports `/` filter and `r` refresh; Enter calls
-  `_slot_materialize_thread` (invisible sessions from other slots are pulled
-  on demand, subagent ids resolve to their root parent) then execs
-  `codex resume <resumable_id>`. Report tab shows `_pool_report_lines`
-  (scrollable, `r` refresh). The old overlay exits remain for Events/Result/
+  parent ids. `/` starts incremental search over title/first message/cwd/id/
+  source slot/parent/subagent (`r` refreshes); Enter while editing confirms,
+  a second Enter calls `_slot_materialize_thread` (invisible sessions from
+  other slots are pulled on demand, subagent ids resolve to their root
+  parent) then execs `codex resume <resumable_id>`. Report tab shows
+  `_pool_report_lines` wrapped and
+  tone-colored with sticky header/scroll position (`r` refresh): overview
+  (status/usage/capacity/operations/env), long-term stats, added-cohort
+  survival analysis (`survival.cohorts` from created_at→dead_at or alive
+  age; `†` marks dead lifespan), operation records (degrade-check evidence
+  list + recent switches), dependency/script before-vs-after comparison
+  (`env_history` snapshots union-merged in `save_state`; ±48h marks /
+  switches / dead counts, also estimated from binary/script file mtimes),
+  isolation/egress/plan groups, correlated marks, hints, per-account table
+  with added/life columns. The old overlay exits remain for Events/Result/
   Detail; `_slot_materialize_thread` uses `slot_migrate_session` so creator
   strip/flatten/projection reset apply. The Accounts tab pins a six-line
   table-style overview board above the

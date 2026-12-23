@@ -206,17 +206,23 @@ def frames_text():
     return out
 
 
-# 1) Sessions tab: lists active + other-slot sessions; Enter pulls and resumes
+# 1) Sessions tab: lists active + other-slot sessions; / searches;
+# Enter pulls and resumes the filtered selection.
 rc = run_with([("WAIT", 0.4), (ord("2"), 0.0), ("WAIT", 0.6),
-               (KEYS["KEY_DOWN"], 0.0), (KEYS["KEY_ENTER"], 0.0), ("WAIT", 0.3)])
+               (ord("/"), 0.0), (ord("o"), 0.0), (ord("t"), 0.0),
+               (ord("h"), 0.0), (ord("e"), 0.0), (ord("r"), 0.0),
+               (KEYS["KEY_ENTER"], 0.0), ("WAIT", 0.3),
+               (KEYS["KEY_ENTER"], 0.0), ("WAIT", 0.3)])
 assert rc == 0, rc
 txts = frames_text()
-hit = [t for t in txts if "other-slot-session" in t and "parent-thread" in t]
-assert hit, "sessions tab did not render both sessions"
-assert any("当前" in t and "slot-02" in t for t in hit), "sessions tab missing slot/state markers"
+hit_all = [t for t in txts if "other-slot-session" in t and "parent-thread" in t]
+assert hit_all, "sessions tab did not render both sessions"
+assert any("当前" in t and "slot-02" in t for t in hit_all), "sessions tab missing slot/state markers"
+hit_search = [t for t in txts if "other-slot-session" in t and "parent-thread" not in t and "/other" in t]
+assert hit_search, "sessions tab search did not filter to the matching session"
 assert mat_calls and mat_calls[0][1] == "01a29000-0000-7000-8000-000000000099", mat_calls
 assert exec_calls and exec_calls[0][1] == ["codex", "resume", "01a29000-0000-7000-8000-000000000099"], exec_calls
-print("TUI sessions tab OK")
+print("TUI sessions tab + search OK")
 
 # 2) Report tab: separate tab renders report lines
 snapshots = []
