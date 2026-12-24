@@ -975,6 +975,7 @@ _STR = {
         "report_dead_none": "无废号",
         "report_sec_long": "长期统计",
         "report_sec_survival": "加号存活分析",
+        "report_sec_sustain": "持续使用测算",
         "report_sec_ops": "操作记录",
         "report_sec_env": "依赖 / 脚本变更对比",
         "report_sec_groups": "分组统计",
@@ -1388,6 +1389,7 @@ _STR = {
         "report_dead_none": "no dead accounts",
         "report_sec_long": "Long-term stats",
         "report_sec_survival": "Added-cohort survival",
+        "report_sec_sustain": "Sustained-use forecast",
         "report_sec_ops": "Operations",
         "report_sec_env": "Dependency / script changes",
         "report_sec_groups": "Groups",
@@ -6813,6 +6815,7 @@ def _load_quota_snapshot(fallback_ttl=120, cfg=None):
         return None
 
 def _save_quota_snapshot(results, cands, fallback_ttl=120, cfg=None):
+    _usage_ledger_update(results)
     try:
         STATE_DIR.mkdir(parents=True, exist_ok=True)
         cfg = cfg or {}
@@ -7121,6 +7124,7 @@ def _ledger_store_full(st, raw, cfg):
     by = {q["id"]: dict(q) for q in raw
           if isinstance(q, dict) and q.get("id")}
     rows = [by[i] for i in ids if i in by]
+    _usage_ledger_update(rows)
     now = time.time()
     st["quota_ledger"] = {
         "saved_at": now,
@@ -7148,6 +7152,7 @@ def _ledger_upsert_rows(st, updates):
     if changed:
         led["results"] = [by[i] for i in ids if i in by]
         led["ids"] = ids
+        _usage_ledger_update(list(updates or []))
     return changed
 
 def _full_live_scan_for_decision(st, cfg, reason):
@@ -13511,6 +13516,617 @@ def _report_env_comparisons(st, rows, snap_now, now):
     changes.sort(key=lambda c: c["ts"], reverse=True)
     return changes
 
+# ---------------------------------------------------------------------------
+# Sustained-use forecast + report trends
+# ---------------------------------------------------------------------------
+# Burn rate is measured, not guessed: every fresh quota reading feeds a
+# monotonic ledger of consumed 5h windows (S5) and consumed weekly fractions
+# (S7) in usage-samples.json. rate = windows burned per active hour; the
+# weekly price of one window (k7) is the ratio of the two counters. A small
+# discrete simulation of the pool (per-account 5h/7d resets, lowest-5h-first
+# draw, fresh accounts added as "extra") answers: how long can I run
+# non-stop, how long do I wait after exhausting, and how many accounts make
+# continuous use stall-free.
+
+_SPARK_CHARS = "▁▂▃▄▅▆▇█"
+_USAGE_SAMPLE_KEEP_SEC = 14 * 86400
+_USAGE_SAMPLE_MAX = 6000
+
+
+def _usage_samples_path():
+    return STATE_DIR / "usage-samples.json"
+
+
+def _spark(values, lo=None, hi=None):
+    """Unicode sparkline (8 levels); empty/flat series render as the floor."""
+    vals = [float(v) for v in (values or [])]
+    if not vals:
+        return ""
+    lo = min(vals) if lo is None else lo
+    hi = max(vals) if hi is None else hi
+    if hi <= lo:
+        return (_SPARK_CHARS[0] if hi <= 0 else _SPARK_CHARS[-1]) * len(vals)
+    out = []
+    for v in vals:
+        r = (min(max(v, lo), hi) - lo) / (hi - lo)
+        out.append(_SPARK_CHARS[min(7, int(r * 8))])
+    return "".join(out)
+
+
+def _frac_bar(frac, width=8):
+    f = max(0.0, min(1.0, float(frac or 0.0)))
+    n = int(round(f * width))
+    return "█" * n + "░" * (width - n)
+
+
+def _fmt_dur_h(h):
+    """Compact duration from hours: 12m / 2h14m / 3.4d."""
+    if h is None:
+        return "-"
+    try:
+        h = max(0.0, float(h))
+    except (TypeError, ValueError):
+        return "-"
+    if h < 1.0:
+        return f"{int(round(h * 60))}m"
+    if h < 48.0:
+        hh = int(h)
+        mm = int(round((h - hh) * 60))
+        if mm == 60:
+            hh, mm = hh + 1, 0
+        return f"{hh}h{mm:02d}m"
+    return f"{h / 24.0:.1f}d"
+
+
+def _iso_epoch(v):
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        return float(v)
+    dt = parse_iso(v) if isinstance(v, str) else None
+    if dt is None:
+        return None
+    try:
+        return dt.timestamp()
+    except (TypeError, ValueError, OSError):
+        return None
+
+
+def _usage_ledger_update(results, now=None):
+    """Fold fresh per-account quota readings into the cumulative consumption
+    ledger. Safe to call repeatedly (readings are de-duplicated by
+    queried_at); never raises."""
+    try:
+        now = time.time() if now is None else now
+        path = _usage_samples_path()
+        try:
+            d = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(d, dict):
+                d = {}
+        except Exception:
+            d = {}
+        accts = d.get("accts") if isinstance(d.get("accts"), dict) else {}
+        s5 = float(d.get("s5") or 0.0)
+        s7 = float(d.get("s7") or 0.0)
+        samples = [x for x in (d.get("samples") or [])
+                   if isinstance(x, list) and len(x) == 3]
+        changed = False
+        newest = 0.0
+        for q in results or []:
+            if not isinstance(q, dict) or not q.get("ok") or q.get("_pending"):
+                continue
+            pid = str(q.get("id") or "")
+            qa = q.get("queried_at")
+            if not pid or not isinstance(qa, (int, float)) or qa <= 0:
+                continue
+            prev = accts.get(pid)
+            cur = {"qa": float(qa), "f": q.get("five"), "s": q.get("seven"),
+                   "r5": _iso_epoch(q.get("resets5")),
+                   "r7": _iso_epoch(q.get("resets7"))}
+            if prev and cur["qa"] <= float(prev.get("qa") or 0):
+                continue
+            if prev:
+                for vk, rk, win in (("f", "r5", 5 * 3600), ("s", "r7", 7 * 86400)):
+                    nv, pv = cur[vk], prev.get(vk)
+                    if not isinstance(nv, (int, float)) or not isinstance(pv, (int, float)):
+                        continue
+                    nr, pr = cur[rk], prev.get(rk)
+                    reset = (nv < pv - 0.05) or (
+                        nr is not None and pr is not None and abs(nr - pr) > 0.5 * 3600
+                        and nr > pr)
+                    delta = (nv / 100.0) if reset else max(0.0, (nv - pv) / 100.0)
+                    delta = min(delta, 1.0)
+                    if vk == "f":
+                        s5 += delta
+                    else:
+                        s7 += delta
+                    if delta > 0:
+                        changed = True
+            accts[pid] = cur
+            newest = max(newest, cur["qa"])
+        # Forget accounts that no longer exist in the scan.
+        ids = {str(q.get("id") or "") for q in results or [] if isinstance(q, dict)}
+        if ids:
+            accts = {k: v for k, v in accts.items() if k in ids}
+        ts = newest or now
+        last_ts = samples[-1][0] if samples else 0.0
+        if newest and (changed or ts - last_ts >= 300):
+            samples.append([round(ts, 1), round(s5, 4), round(s7, 4)])
+        elif not samples and newest:
+            samples.append([round(ts, 1), round(s5, 4), round(s7, 4)])
+        cutoff = now - _USAGE_SAMPLE_KEEP_SEC
+        samples = [x for x in samples if x[0] >= cutoff][-_USAGE_SAMPLE_MAX:]
+        d = {"accts": accts, "s5": round(s5, 4), "s7": round(s7, 4),
+             "samples": samples, "updated": now}
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp%d" % os.getpid())
+        tmp.write_text(json.dumps(d), encoding="utf-8")
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
+def _usage_samples_load():
+    try:
+        d = json.loads(_usage_samples_path().read_text(encoding="utf-8"))
+        return [x for x in (d.get("samples") or [])
+                if isinstance(x, list) and len(x) == 3]
+    except Exception:
+        return []
+
+
+def _burn_from_ledger(samples, now, lookback_h=24.0, max_gap_h=1.5):
+    """(rate windows/h, active_hours, windows_total) over active intervals."""
+    t0 = now - lookback_h * 3600
+    active = cons = 0.0
+    prev = None
+    for ts, a5, _a7 in samples:
+        if ts < t0:
+            prev = (ts, a5)
+            continue
+        if prev is not None:
+            dt = (ts - prev[0]) / 3600.0
+            ds = a5 - prev[1]
+            if ds > 1e-6 and 0 < dt <= max_gap_h:
+                active += dt
+                cons += ds
+        prev = (ts, a5)
+    if active >= 0.25 and cons >= 0.05:
+        return cons / active, active, cons
+    return None, active, cons
+
+
+def _k7_from_ledger(samples, now, lookback_h=168.0):
+    t0 = now - lookback_h * 3600
+    rows = [x for x in samples if x[0] >= t0]
+    if len(rows) < 2:
+        return None
+    d5 = rows[-1][1] - rows[0][1]
+    d7 = rows[-1][2] - rows[0][2]
+    if d5 >= 1.0 and d7 > 0:
+        return max(0.003, min(0.5, d7 / d5))
+    return None
+
+
+def _burn_from_switches(st, now, lookback_h=12.0):
+    """Fallback rate when no ledger exists yet: auto switches ≈ exhausted
+    5h windows. Returns (rate windows/h, n) or (None, 0)."""
+    t0 = now - lookback_h * 3600
+    ts = sorted(t for t, k, _p in _switch_history_normalize(
+        (st or {}).get("switch_history"), now) if k == "auto" and t >= t0)
+    if len(ts) < 3:
+        return None, len(ts)
+    gaps = sorted(b - a for a, b in zip(ts, ts[1:]) if b - a <= 3 * 3600)
+    if not gaps:
+        return None, len(ts)
+    med = gaps[len(gaps) // 2] / 3600.0
+    if med <= 0.02:
+        return None, len(ts)
+    return 1.0 / med, len(ts)
+
+
+def _burn_from_snapshot(pool, now, lookback_h=12.0):
+    """Fallback: windows opened within the lookback and how much of each is
+    already used, spread over the span since the earliest of them."""
+    wins = 0.0
+    earliest = None
+    for a in pool:
+        if a["u5"] <= 0.001 or a["r5"] is None:
+            continue
+        start = a["r5"] - 5 * 3600
+        if start < now - lookback_h * 3600 or start > now:
+            continue
+        wins += a["u5"]
+        earliest = start if earliest is None else min(earliest, start)
+    if earliest is None or wins < 0.5:
+        return None
+    return wins / max(1.0, (now - earliest) / 3600.0)
+
+
+def _k7_from_switches(pool, st, now):
+    """Fallback weekly price of one 5h window: weekly used% of accounts that
+    were switched away from, divided by those switches (last 7d)."""
+    t0 = now - 7 * 86400
+    hist = [(t, p) for t, k, p in _switch_history_normalize(
+        (st or {}).get("switch_history"), now)]
+    away = {}
+    for (t0_, p0), (t1_, _p1) in zip(hist, hist[1:]):
+        if t1_ >= t0:
+            away[p0] = away.get(p0, 0) + 1
+    ratios = []
+    for a in pool:
+        n = away.get(a.get("id"), 0)
+        if n >= 1 and a.get("u7") is not None and a["u7"] > 0.02:
+            ratios.append(a["u7"] / n)
+    if len(ratios) >= 3:
+        ratios.sort()
+        return max(0.003, min(0.5, ratios[len(ratios) // 2]))
+    return None
+
+
+def _sustain_pool(results, cfg, now):
+    pool = []
+    for q in results or []:
+        if (not isinstance(q, dict) or q.get("_loading") or q.get("_pending")
+                or not q.get("ok")):
+            continue
+        try:
+            if is_archived(q, cfg):
+                continue
+            acfg = account_cfg_for(q, cfg)
+        except Exception:
+            continue
+        if acfg.get("shelved") or not acfg.get("enabled", True):
+            continue
+        f = q.get("five")
+        if f is None:
+            continue
+        u5 = max(0.0, min(100.0, float(f))) / 100.0
+        sv = q.get("seven")
+        u7 = None if sv is None else max(0.0, min(100.0, float(sv))) / 100.0
+        r5 = _iso_epoch(q.get("resets5"))
+        r7 = _iso_epoch(q.get("resets7"))
+        if u5 > 0.001 and r5 is None:
+            r5 = now + 5 * 3600
+        pool.append({"id": str(q.get("id") or ""), "u5": u5, "u7": u7,
+                     "r5": r5, "r7": r7})
+    return pool
+
+
+def _sustain_simulate(pool, rate, k7, now, extra=0, horizon_h=168.0,
+                      step_h=0.5, trace_h=24):
+    """Draw `rate` windows/hour from the pool (lowest remaining 5h first)."""
+    INF = float("inf")
+    n = len(pool) + extra
+    u5, u7, r5, r7 = [], [], [], []
+    for a in pool:
+        x5, x7 = a["u5"], (a["u7"] or 0.0)
+        e5 = None if a["r5"] is None else (a["r5"] - now) / 3600.0
+        e7 = None if a["r7"] is None else (a["r7"] - now) / 3600.0
+        if e5 is not None and e5 <= 0:
+            x5, e5 = 0.0, None
+        if e7 is not None and e7 <= 0:
+            x7, e7 = 0.0, None
+        u5.append(x5)
+        u7.append(x7)
+        r5.append(e5)
+        r7.append(e7)
+    for _ in range(extra):
+        u5.append(0.0)
+        u7.append(0.0)
+        r5.append(None)
+        r7.append(None)
+    t = 0.0
+    stall = 0.0
+    first_stall = None
+    wait = None
+    trace = []
+    next_trace = 0.0
+    steps = int(horizon_h / step_h)
+    eps = 1e-9
+    for _ in range(steps):
+        for i in range(n):
+            if r5[i] is not None and t >= r5[i]:
+                u5[i], r5[i] = 0.0, None
+            if r7[i] is not None and t >= r7[i]:
+                u7[i], r7[i] = 0.0, None
+        if t >= next_trace and len(trace) < trace_h:
+            trace.append(sum(1 for i in range(n)
+                             if u5[i] < 1 - eps and u7[i] < 1 - eps))
+            next_trace += 1.0
+        demand = rate * step_h
+        while demand > eps:
+            best = -1
+            for i in range(n):
+                if u5[i] < 1 - eps and u7[i] < 1 - eps:
+                    if best < 0 or u5[i] > u5[best]:
+                        best = i
+            if best < 0:
+                stall += demand / rate if rate > 0 else 0.0
+                if first_stall is None:
+                    first_stall = t
+                    ready = INF
+                    for i in range(n):
+                        if u7[i] >= 1 - eps and r7[i] is not None:
+                            ready = min(ready, r7[i])
+                        elif u5[i] >= 1 - eps and r5[i] is not None:
+                            ready = min(ready, r5[i])
+                    wait = None if ready == INF else max(0.0, ready - t)
+                break
+            cap = min(demand, 1.0 - u5[best])
+            if k7:
+                cap = min(cap, (1.0 - u7[best]) / k7)
+            cap = max(cap, 1e-6)
+            u5[best] += cap
+            if r5[best] is None:
+                r5[best] = t + 5.0
+            if k7:
+                u7[best] += cap * k7
+                if r7[best] is None:
+                    r7[best] = t + 168.0
+            demand -= cap
+        t += step_h
+    return {"first_stall_h": first_stall, "wait_h": wait,
+            "stall_h": stall, "stall_frac": stall / horizon_h,
+            "trace": trace}
+
+
+def _sustain_forecast(results, cfg, st=None, now=None):
+    """Answer: at my current burn rate, how long can I run non-stop, how long
+    is the wait once the pool is dry, and how many accounts avoid stalls."""
+    now = time.time() if now is None else now
+    st = st if st is not None else load_state()
+    out = {"ok": False, "reason": "no_pool"}
+    try:
+        pool = _sustain_pool(results, cfg, now)
+        out["pool_n"] = len(pool)
+        if not pool:
+            return out
+        samples = _usage_samples_load()
+        rate, active_h, cons = _burn_from_ledger(samples, now)
+        rate_src = "ledger"
+        if rate is None:
+            rate = _burn_from_snapshot(pool, now)
+            rate_src = "snapshot"
+        if rate is None:
+            rate, _n = _burn_from_switches(st, now)
+            rate_src = "switches"
+        k7 = _k7_from_ledger(samples, now)
+        k7_src = "ledger"
+        if k7 is None:
+            k7 = _k7_from_switches(pool, st, now)
+            k7_src = "switches"
+        out.update({"rate": None, "k7": k7 if k7 is None else round(k7, 4),
+                    "rate_src": None, "k7_src": k7_src if k7 else None,
+                    "active_h": round(active_h, 2)})
+        if rate is None:
+            out["reason"] = "no_rate"
+            return out
+        base = _sustain_simulate(pool, rate, k7, now)
+        need_extra = 0
+        if base["stall_frac"] > 0.02:
+            n0 = max(rate * 5.0, (rate * 168.0 * k7) if k7 else 0.0)
+            hi = max(2, int(n0 * 1.6) + 4 - len(pool))
+            ok_hi = False
+            for _grow in range(4):
+                if _sustain_simulate(pool, rate, k7, now, extra=hi)["stall_frac"] <= 0.02:
+                    ok_hi = True
+                    break
+                hi *= 2
+                if hi > 600:
+                    break
+            if not ok_hi:
+                need_extra = None
+            else:
+                lo = 1
+                while lo < hi:
+                    mid = (lo + hi) // 2
+                    if _sustain_simulate(pool, rate, k7, now,
+                                         extra=mid)["stall_frac"] <= 0.02:
+                        hi = mid
+                    else:
+                        lo = mid + 1
+                need_extra = lo
+        usable_now = sum(1 for a in pool if a["u5"] < 0.999
+                         and (a["u7"] is None or a["u7"] < 0.999))
+        out.update({
+            "ok": True, "reason": "", "rate": round(rate, 3),
+            "rate_src": rate_src, "interval_h": round(1.0 / rate, 2),
+            "usable_now": usable_now,
+            "runway_h": base["first_stall_h"],
+            "wait_h": base["wait_h"],
+            "stall_frac": round(base["stall_frac"], 3),
+            "extra": need_extra,
+            "need_total": (None if need_extra is None
+                           else len(pool) + need_extra),
+            "trace": base["trace"], "horizon_h": 168,
+        })
+    except Exception as e:
+        out["reason"] = "error:%s" % e
+    return out
+
+
+_SUSTAIN_CACHE = {"key": None, "ts": 0.0, "val": None, "thread": None}
+
+
+def _sustain_cached(results, cfg, ttl=30.0):
+    """Non-blocking wrapper for the live TUI overview: returns the last value
+    and refreshes in a background thread when stale (the simulation can take
+    seconds for large pools)."""
+    now = time.time()
+    try:
+        key = tuple((q.get("id"), q.get("five"), q.get("seven"), q.get("ok"))
+                    for q in results or [] if isinstance(q, dict))
+    except Exception:
+        key = None
+    c = _SUSTAIN_CACHE
+    fresh = c["key"] == key and now - c["ts"] < ttl
+    if fresh or (c["thread"] is not None and c["thread"].is_alive()):
+        return c["val"]
+    snap = [dict(q) for q in results or [] if isinstance(q, dict)]
+
+    def _run():
+        try:
+            val = _sustain_forecast(snap, cfg, None, time.time())
+        except Exception:
+            val = None
+        c.update({"key": key, "ts": time.time(), "val": val})
+
+    th = threading.Thread(target=_run, daemon=True)
+    c["thread"] = th
+    th.start()
+    return c["val"]
+
+
+def _sustain_lines(sus, zh=True):
+    """[(label, text, tone)] shared by the Report tab and CLI."""
+    if not sus or not sus.get("pool_n"):
+        return [("续航" if zh else "runway",
+                 "没有可用于测算的账号" if zh else "no accounts to model", "muted")]
+    if not sus.get("ok"):
+        return [("续航" if zh else "runway",
+                 ("暂无用量样本：正常使用一段时间后给出测算（需要至少一个完整的活跃时段）"
+                  if zh else "no usage samples yet; forecast appears after some active use"),
+                 "muted")]
+    rate = float(sus["rate"])
+    src = {"ledger": "额度账本", "snapshot": "当前额度快照推算", "switches": "切号推算"} if zh else {
+        "ledger": "quota ledger", "snapshot": "quota snapshot", "switches": "switch history"}
+    rows = []
+    rows.append((("速度" if zh else "rate"),
+                 (f"{rate:.2f} 窗口/小时 · 约每 {_fmt_dur_h(sus['interval_h'])} 用完一个 5h 额度"
+                  f"（{src.get(sus.get('rate_src'), '-')}）") if zh else
+                 (f"{rate:.2f} windows/h · one 5h window per {_fmt_dur_h(sus['interval_h'])}"
+                  f" ({src.get(sus.get('rate_src'), '-')})"), "text"))
+    if sus.get("k7"):
+        rows.append((("周限" if zh else "weekly"),
+                     (f"每个 5h 窗口约占周额度 {sus['k7'] * 100:.1f}%"
+                      f"（{src.get(sus.get('k7_src'), '-')}）") if zh else
+                     (f"one 5h window ≈ {sus['k7'] * 100:.1f}% of weekly"
+                      f" ({src.get(sus.get('k7_src'), '-')})"), "muted"))
+    else:
+        rows.append((("周限" if zh else "weekly"),
+                     "周额度价格样本不足，仅按 5h 窗口测算（可能偏乐观）" if zh else
+                     "not enough data on weekly price; 5h windows only (optimistic)",
+                     "warn"))
+    rs, wt = sus.get("runway_h"), sus.get("wait_h")
+    pct = int(round(float(sus.get("stall_frac") or 0) * 100))
+    if rs is None:
+        txt = ("按此速度 7 天内不会断档，可持续使用" if zh
+               else "sustainable for 7 days at this rate")
+        tone = "ok"
+    elif rs <= 0.01:
+        txt = ((f"当前已无可用额度，约 {_fmt_dur_h(wt)} 后恢复首个账号；"
+                f"连续使用约 {pct}% 时间在等待") if zh else
+               (f"no usable quota now; first account back in {_fmt_dur_h(wt)}; "
+                f"~{pct}% of time waiting"))
+        tone = "err"
+    else:
+        txt = ((f"可连续使用 {_fmt_dur_h(rs)}，耗尽后需等 {_fmt_dur_h(wt)} 恢复；"
+                f"此后约 {pct}% 时间在等待") if zh else
+               (f"{_fmt_dur_h(rs)} of non-stop use, then wait {_fmt_dur_h(wt)}; "
+                f"~{pct}% of time waiting"))
+        tone = "warn"
+    rows.append((("续航" if zh else "runway"), txt, tone))
+    pool_n = int(sus.get("pool_n") or 0)
+    if sus.get("extra") is None:
+        need = (("按此速度账号数需求过大（>600），已超出可行范围" if zh
+                 else "required account count exceeds 600; rate is not sustainable"))
+        tone2 = "err"
+        bar = ""
+    else:
+        nt = int(sus["need_total"])
+        extra = int(sus["extra"])
+        need = ((f"稳定连续使用需要 {nt} 个账号（现 {pool_n} 个"
+                 + (f"，还差 {extra}）" if extra else "，已满足）")) if zh else
+                (f"{nt} accounts for stall-free use (have {pool_n}"
+                 + (f", need {extra} more)" if extra else ", enough)")))
+        tone2 = "ok" if not extra else "warn"
+        bar = "  " + _frac_bar(min(1.0, pool_n / max(1, nt)), 10) + f" {pool_n}/{nt}"
+    rows.append((("需账号" if zh else "needed"), need + bar, tone2))
+    tr = sus.get("trace") or []
+    if tr:
+        rows.append((("未来24h" if zh else "next 24h"),
+                     ("可用账号数 " if zh else "usable accounts ")
+                     + _spark(tr, 0, max(max(tr), 1)) + f"  (0–{max(tr)})", "muted"))
+    return rows
+
+
+def _local_day0(now):
+    lt = time.localtime(now)
+    return time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1))
+
+
+def _daily_counts(stamps, now, days=28):
+    """Per-local-day event counts, oldest -> newest (len == days)."""
+    day0 = _local_day0(now)
+    out = [0] * days
+    for ts in stamps:
+        if not isinstance(ts, (int, float)) or isinstance(ts, bool) or ts > now:
+            continue
+        age = 0 if ts >= day0 else int(-(-(day0 - ts) // 86400))
+        if age < days:
+            out[days - 1 - age] += 1
+    return out
+
+
+def _km_survival(rows):
+    """Kaplan-Meier survival of added accounts (dead = event, alive =
+    censored at current age). Returns None below 3 observations."""
+    obs = []
+    for r in rows:
+        life = r.get("lifespan_sec")
+        if not isinstance(life, (int, float)) or r.get("created_at") is None:
+            continue
+        obs.append((max(0.0, float(life)) / 86400.0,
+                    r.get("lifespan_state") == "dead"))
+    if len(obs) < 3:
+        return None
+    ev_times = sorted({t for t, e in obs if e})
+
+    def S(t):
+        surv = 1.0
+        for et in ev_times:
+            if et > t:
+                break
+            at_risk = sum(1 for x, _e in obs if x >= et)
+            d = sum(1 for x, e in obs if e and x == et)
+            if at_risk:
+                surv *= 1.0 - d / at_risk
+        return surv
+
+    pts = {str(k): round(S(k), 3) for k in (1, 3, 7, 14, 30)
+           if k <= max(x for x, _e in obs) + 1e-9}
+    daily = [round(S(float(k)), 3) for k in range(0, 15)]
+    med = next((float(t) for t in ev_times if S(t) <= 0.5), None)
+    return {"n": len(obs), "events": sum(1 for _t, e in obs if e),
+            "points": pts, "daily": daily, "median_days": med,
+            "max_age_days": round(max(x for x, _e in obs), 1)}
+
+
+
+def _sustain_cells(sus, zh=True):
+    """Compact (text, tone) cells for the Accounts-tab overview usage row."""
+    if not sus or not sus.get("ok"):
+        return []
+    rs, wt = sus.get("runway_h"), sus.get("wait_h")
+    if rs is None:
+        a = ("续航 可持续" if zh else "runway sustainable", "ok")
+    elif rs <= 0.01:
+        a = ((f"续航 0 · 等 {_fmt_dur_h(wt)}" if zh
+              else f"runway 0 · wait {_fmt_dur_h(wt)}"), "err")
+    else:
+        a = ((f"续航 {_fmt_dur_h(rs)} · 后等 {_fmt_dur_h(wt)}" if zh
+              else f"runway {_fmt_dur_h(rs)} · then {_fmt_dur_h(wt)}"), "warn")
+    cells = [a]
+    pool_n = int(sus.get("pool_n") or 0)
+    if sus.get("extra") is None:
+        cells.append(("稳定需 >600 号" if zh else "needs >600 accts", "err"))
+    else:
+        nt = int(sus["need_total"])
+        cells.append(((f"稳定需 {nt} 号（现 {pool_n}）" if zh
+                       else f"needs {nt} accts (have {pool_n})"),
+                      "ok" if not sus["extra"] else "warn"))
+    return cells
+
+
 def _pool_report_data(cfg, st=None, days=30, now=None):
     """Aggregate audit + correlation report over ALL known accounts,
     including shelved and archived ones (archived counts as dead)."""
@@ -13846,6 +14462,25 @@ def _pool_report_data(cfg, st=None, days=30, now=None):
             _advice.append({"kind": "shelved", "n": totals["shelved"]})
         if not _advice:
             _advice.append({"kind": "ok"})
+    try:
+        _sus = _sustain_forecast(results, cfg, st, now)
+    except Exception:
+        _sus = {"ok": False, "reason": "error"}
+    try:
+        _long_stats["trend"] = {
+            "days": 28,
+            "switches": _daily_counts(
+                [x[0] for x in _switch_history_normalize(st.get("switch_history"), now)],
+                now, 28),
+            "adds": _daily_counts([r.get("created_at") for r in rows], now, 28),
+            "dead": _daily_counts([r.get("dead_at") for r in rows], now, 28),
+        }
+    except Exception:
+        pass
+    try:
+        survival["km"] = _km_survival(rows)
+    except Exception:
+        survival["km"] = None
     _overview = {
         "capacity": {"five": round(_cap5, 2), "seven": round(_cap7, 2)},
         "today_usage_multiple": round(
@@ -13864,7 +14499,7 @@ def _pool_report_data(cfg, st=None, days=30, now=None):
         "groups_iso": groups_iso, "groups_exit": groups_exit,
         "groups_plan": groups_plan, "waves": waves, "hints": hints,
         "long_stats": _long_stats, "overview": _overview,
-        "survival": survival,
+        "survival": survival, "sustain": _sus,
         "recent_checks": _recent_checks, "recent_switches": _recent_sw,
         "env": {"now": _env_now, "changes": _env_changes},
         "window_start": window_start,
@@ -14020,6 +14655,27 @@ def _pool_report_lines(cfg, days=30, st=None):
              f"mark history since {_fmt_detail_ts(d['history_since'])}"
              f" (older marks only exist as counters)"), "muted")
 
+    _sus_d = d.get("sustain")
+    if _sus_d is not None:
+        add("")
+        add("持续使用测算（按当前使用速度）" if zh else "Sustained-use forecast (at current burn rate)",
+            "accent_bold")
+        for _lb, _tx, _tn in _sustain_lines(_sus_d, zh):
+            add(f"  {pad_disp(_lb, 8)}{_tx}", _tn)
+    _trd = (d.get("long_stats") or {}).get("trend") or {}
+    if _trd:
+        add("")
+        add("近 28 天趋势（每格 1 天，最右为今天）" if zh
+            else "28-day trend (1 cell = 1 day, rightmost = today)", "accent_bold")
+        for _tk, _tl in (("switches", "切号" if zh else "switches"),
+                         ("adds", "加号" if zh else "adds"),
+                         ("dead", "废号" if zh else "dead")):
+            _ser = _trd.get(_tk) or []
+            if _ser:
+                add(f"  {pad_disp(_tl, 8)}{_spark(_ser, 0, max(max(_ser), 1))}"
+                    f"  {'合计' if zh else 'total'} {sum(_ser)} · "
+                    f"{'峰值' if zh else 'peak'} {max(_ser)}", "text")
+
     # Added-account survival cohorts (recent windows) — more informative than
     # only the 30-min correlated-mark wave threshold for judging dead accounts.
     _surv = d.get("survival") or {}
@@ -14041,6 +14697,16 @@ def _pool_report_lines(cfg, days=30, st=None):
                 f" {_report_fmt_life(c.get('median_life_sec')):>8}"
                 f" {_report_fmt_life(c.get('avg_alive_age_sec')):>12}",
                 "warn" if (c.get("n") and float(c.get("dead_rate") or 0) >= 0.5) else "text")
+
+    _km = (_surv or {}).get("km")
+    if _km:
+        _ptxt = " · ".join(f"{k}{'天' if zh else 'd'} {float(v) * 100:.0f}%"
+                           for k, v in (_km.get("points") or {}).items())
+        _med = _km.get("median_days")
+        add(f"  {pad_disp('存活曲线' if zh else 'survival', 10)}{_spark(_km.get('daily') or [], 0, 1)}"
+            f"  0→14{'天' if zh else 'd'}  {_ptxt}"
+            + ((f" · {'中位' if zh else 'median'} {_med:.1f}{'天' if zh else 'd'}")
+               if _med is not None else ""), "text")
 
     # Operation records: degrade checks + recent switches.
     add("")
@@ -17735,6 +18401,17 @@ def run_tui():
                     _env_cells.append((s("dash_moltskin_ok", cfg_l), theme.ok))
             _ov_row(s("dash_row_env", cfg_l), _env_cells)
 
+            # ---- Sustained-use forecast ----
+            _sus = d.get("sustain")
+            if _sus is not None:
+                blank()
+                add_line(_section(s("report_sec_sustain", cfg_l)))
+                for _lb, _tx, _tn in _sustain_lines(_sus, zh):
+                    for _pi, _part in enumerate(_wrap_disp(_tx, max(8, avail - 12))):
+                        add_line([("  ", theme.text),
+                                  (pad_disp(_lb if _pi == 0 else "", 8), theme.muted),
+                                  (_part, getattr(theme, _tn, theme.text))])
+
             # ---- Long-term stats ----
             if ls:
                 blank()
@@ -17794,6 +18471,26 @@ def run_tui():
                             d=_ac_d, m=_ac_m, p=_ac_p), theme.muted),
                     ])
                 _render_table(specs, header, data_rows)
+                _tr = ls.get("trend") or {}
+                if _tr:
+                    _subhead("趋势（每格 1 天，最右为今天）" if zh
+                             else "Trend (1 cell = 1 day, rightmost = today)")
+                    _tcols = max(7, min(int(_tr.get("days") or 28), avail - 2 - 12 - 26))
+                    for _tk, _tlk in (("switches", "report_row_switches"),
+                                      ("adds", "report_row_adds"),
+                                      ("dead", "report_row_dead")):
+                        _ser = (_tr.get(_tk) or [])[-_tcols:]
+                        if not _ser:
+                            continue
+                        _tot, _pk = sum(_ser), max(_ser)
+                        _tattr = (theme.err if (_tk == "dead" and _tot)
+                                  else (theme.muted if not _tot else theme.accent))
+                        add_line([("  ", theme.text),
+                                  (pad_disp(s(_tlk, cfg_l), 12), theme.muted),
+                                  (_spark(_ser, 0, max(_pk, 1)), _tattr),
+                                  ("  " + (f"{len(_ser)}天 合计 {_tot} · 峰值 {_pk}/天" if zh
+                                           else f"{len(_ser)}d total {_tot} · peak {_pk}/d"),
+                                   theme.muted)])
                 if d.get("history_since"):
                     _txt = s("report_history_since", cfg_l).format(
                         when=_fmt_detail_ts(d["history_since"]))
@@ -17813,6 +18510,7 @@ def run_tui():
                     (s("report_col_dead_short", cfg_l), 6, "right", 5),
                     (s("report_col_marked", cfg_l), 8, "right", 3),
                     (s("report_col_degraded", cfg_l), 8, "right", 2),
+                    (s("report_col_dead_rate", cfg_l), 13, "left", 3),
                 ]
                 idxs = _table_cols(specs)
                 add_line(_table_line([(sp[0], theme.muted) for sp in specs], idxs, specs))
@@ -17829,6 +18527,11 @@ def run_tui():
                             (str(mnum), theme.warn if mnum else theme.muted),
                             (str(gnum), theme.err if gnum else theme.muted),
                         ]
+                        _gn = int(g.get("n") or 0)
+                        _gr = (dnum / _gn) if _gn else 0.0
+                        cells.append((_frac_bar(_gr, 8) + f" {_gr * 100:3.0f}%",
+                                      theme.err if _gr >= 0.5 else
+                                      (theme.warn if _gr > 0 else theme.muted)))
                         add_line(_table_line(cells, idxs, specs))
 
             # ---- Added-cohort survival ----
@@ -17840,7 +18543,7 @@ def run_tui():
                     (s("report_col_cohort", cfg_l), 8, "left", 5),
                     (s("report_col_n", cfg_l), 5, "right", 4),
                     (s("report_col_dead_n", cfg_l), 5, "right", 5),
-                    (s("report_col_dead_rate", cfg_l), 6, "right", 3),
+                    (s("report_col_dead_rate", cfg_l), 13, "left", 3),
                     (s("report_col_avg_life", cfg_l), 13, "right", 2),
                     (s("report_col_med_life", cfg_l), 8, "right", 2),
                     (s("report_col_alive_age", cfg_l), 12, "right", 1),
@@ -17856,12 +18559,32 @@ def run_tui():
                         (str(c.get("label") or "-"), theme.text),
                         (str(n), theme.text),
                         (str(dead), tone),
-                        (f"{rate * 100:.0f}%", tone),
+                        (_frac_bar(rate, 8) + f" {rate * 100:3.0f}%", tone),
                         (_report_fmt_life(c.get("avg_life_sec")), theme.text),
                         (_report_fmt_life(c.get("median_life_sec")), theme.text),
                         (_report_fmt_life(c.get("avg_alive_age_sec")), theme.text),
                     ])
                 _render_table(specs, header, data_rows)
+                _km = (d.get("survival") or {}).get("km")
+                if _km:
+                    _pts = _km.get("points") or {}
+                    _ptxt = " · ".join(
+                        f"{k}{'天' if zh else 'd'} {float(v) * 100:.0f}%"
+                        for k, v in _pts.items())
+                    _med = _km.get("median_days")
+                    _mtxt = ((f"中位存活 {_med:.1f} 天" if zh else f"median {_med:.1f}d")
+                             if _med is not None else
+                             ("中位存活 >%.0f 天" % _km.get("max_age_days", 0) if zh
+                              else "median >%.0fd" % _km.get("max_age_days", 0)))
+                    _daily = _km.get("daily") or []
+                    add_line([("  ", theme.text),
+                              (pad_disp("存活曲线" if zh else "survival", 10), theme.muted),
+                              (_spark(_daily, 0, 1), theme.accent),
+                              ("  0→14" + ("天" if zh else "d"), theme.muted)])
+                    add_line([("  ", theme.text), (pad_disp("", 10), theme.text),
+                              (f"{_ptxt} · {_mtxt}", theme.text),
+                              (f"  (n={_km.get('n')}, " + ("废" if zh else "dead ")
+                               + f"{_km.get('events')})", theme.muted)])
 
             # ---- Operations ----
             blank()
@@ -18583,6 +19306,12 @@ def run_tui():
                     _vtxt, _vattr = s("dash_use_fast", cfg_now), theme.warn
                 usage_cells.append((s("dash_use_ratio", cfg_now).format(
                     r5=_r5, r7=_r7, verdict=_vtxt), _vattr))
+            try:
+                for _stx, _stn in _sustain_cells(_sustain_cached(results, cfg_now),
+                                                 ui_lang(cfg_now) != "en"):
+                    usage_cells.append((_stx, getattr(theme, _stn, theme.text)))
+            except Exception:
+                pass
             # Today's usage ≈ one window per switch today + current account's
             # consumed 5h fraction (estimate: limit switches mean the outgoing
             # account's window was spent).

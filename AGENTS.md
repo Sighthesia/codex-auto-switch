@@ -624,3 +624,5 @@ systemctl --user restart codex-auto-switch.service
 ```
 
 - TUI account cards are two lines: line 1 email + 5h quota, line 2 plan/login date/state/check mark + 7d quota. Isolation (`⚠ <method>`) is shown only when it deviates from the pool majority, `p0`/single-provider/fresh query age are hidden, and healthy dependency versions are muted.
+
+- Sustained-use forecast: every fresh quota reading feeds `usage-samples.json` (cumulative consumed 5h windows / weekly fractions, `_usage_ledger_update`); burn rate = windows per active hour (fallbacks: current-quota snapshot, switch history), weekly price of a window from the same ledger. `_sustain_forecast` simulates the pool (5h/7d resets, lowest-5h-first) to give runway, wait after exhaustion and the stall-free account count; shown in the Accounts overview usage row, the Report tab "持续使用测算" section, `pool report` and `d["sustain"]`. Report also carries 28-day trend sparklines (switches/adds/dead), dead-rate bars in group/cohort tables, and a Kaplan–Meier survival curve (`survival.km`).
