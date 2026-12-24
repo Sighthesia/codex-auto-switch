@@ -506,13 +506,19 @@ def _pid_alive(pid):
 
 # ---------------- Config ----------------
 
+_CONFIG_PARSE_FAILED = {"v": False}
+_LAST_KNOWN_BACKEND = {"v": None}
+
 def load_raw_config():
     try:
         d = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+        _CONFIG_PARSE_FAILED["v"] = False
         return d if isinstance(d, dict) else {}
     except FileNotFoundError:
+        _CONFIG_PARSE_FAILED["v"] = False
         return {}
     except Exception as e:
+        _CONFIG_PARSE_FAILED["v"] = True
         log(f"WARN config read {CONFIG_FILE}: {e}")
         return {}
 
@@ -583,6 +589,16 @@ def load_config():
         elif key not in _WARNED_CONFIG:
             _WARNED_CONFIG.add(key)
             log(f"WARN config key {key} invalid value {value!r}; using default")
+    # A transient config read/parse failure must not flip a slot deployment
+    # into cc-switch mode for one hot-reload cycle (host daemon paths would
+    # then operate on the slot daemon via the published host link). Keep
+    # the last successfully parsed backend until the file reads again.
+    if _CONFIG_PARSE_FAILED["v"] and _LAST_KNOWN_BACKEND["v"]:
+        if cfg.get("account_backend") != _LAST_KNOWN_BACKEND["v"]:
+            log(f"WARN config unreadable; keeping last known backend {_LAST_KNOWN_BACKEND['v']}")
+        cfg["account_backend"] = _LAST_KNOWN_BACKEND["v"]
+    elif not _CONFIG_PARSE_FAILED["v"]:
+        _LAST_KNOWN_BACKEND["v"] = cfg.get("account_backend")
     # Explicit layer multi-select wins; otherwise migrate the legacy
     # single-choice preset (absent = all layers, audio first).
     raw_layers = raw.get("degrade_check_layers")
@@ -2923,9 +2939,23 @@ def slot_start(slot_id, cfg=None, timeout=60):
             _slot_publish_host_control(slot_id)
         return True
     # Single-active invariant: no other slot daemon may be running.
+    # The version probe can fail closed-to-False (bwrap/proxy hiccup)
+    # while the daemon is alive, so a /proc process scan is the
+    # existence backstop: stop any stray found either way, and only
+    # proceed once neither probe nor scan sees it.
     for other in _slot_ids():
-        if other != slot_id and slot_daemon_running(other, cfg):
-            raise RuntimeError(f"another slot daemon is running: {other} (stop it first)")
+        if other == slot_id:
+            continue
+        _live = False
+        try:
+            _live = slot_daemon_running(other, cfg)
+        except Exception:
+            _live = False
+        if _live or _slot_proc_pids(other):
+            log(f"WARN slot start {slot_id}: stopping stray slot daemon {other} first")
+            slot_stop(other, cfg)
+            if slot_daemon_running(other, cfg) or _slot_proc_pids(other):
+                raise RuntimeError(f"another slot daemon is running: {other} (stop it first)")
     try:
         _seed_runtime_repo_from_host()
         _register_runtime_releases(_slot_home(slot_id))
@@ -2965,6 +2995,29 @@ def slot_start(slot_id, cfg=None, timeout=60):
     return ok
 
 _SLOT_DAEMON_PROBE = {"ts": 0.0}
+_SLOT_ENSURE_STATE = {"retry_at": 0.0, "stray_scan": 0.0}
+
+def _slot_stop_stray_daemons(act, cfg, force=False):
+    """Stop non-active slot daemons (single-active enforcement).
+
+    Cheap /proc scan first (the bwrap version probe runs inside
+    slot_stop only for slots that actually have processes). Throttled
+    to 60s unless forced; the activation path forces it so a stray
+    cannot block slot_start's guard.
+    """
+    now = time.time()
+    if not force and now - _SLOT_ENSURE_STATE["stray_scan"] < 60:
+        return
+    _SLOT_ENSURE_STATE["stray_scan"] = now
+    for _other in _slot_ids():
+        if _other == act:
+            continue
+        try:
+            if _slot_proc_pids(_other):
+                log(f"ACTION slot ensure: stopping stray slot daemon {_other}")
+                slot_stop(_other, cfg)
+        except Exception as e:
+            log(f"WARN slot ensure stop stray {_other}: {type(e).__name__}: {e}")
 
 
 def _slot_ensure_active_daemon(cfg, st=None, host_home=None):
@@ -2981,8 +3034,13 @@ def _slot_ensure_active_daemon(cfg, st=None, host_home=None):
     if not act:
         return False
     meta = _load_slot_meta(act)
-    if not meta or not meta.get("enabled", True):
+    if not meta:
         return False
+    # An active slot auto-disabled by a degraded verdict stays active
+    # (policy may choose not to switch) and still serves live TUIs, so
+    # daemon/link maintenance must continue; enabled=false only bars
+    # the slot from being SELECTED as a switch target, not from being
+    # maintained while active.
     if _non_official_pause_active(cfg):
         return False
     home = Path(host_home) if host_home is not None else Path.home()
@@ -3009,6 +3067,7 @@ def _slot_ensure_active_daemon(cfg, st=None, host_home=None):
         except OSError:
             live = False
     if live:
+        _slot_stop_stray_daemons(act, cfg)
         try:
             return _slot_ensure_host_links(act, host_home=host_home)
         except Exception as e:
@@ -3029,23 +3088,30 @@ def _slot_ensure_active_daemon(cfg, st=None, host_home=None):
         # Avoid spawning bwrap `daemon version` on every poll; retry soon.
         return False
     if running:
+        _sock_alive = True
+        if exp_sock and active is not None:
+            _sock_alive = exp_sock in active
+        if _sock_alive:
+            _slot_stop_stray_daemons(act, cfg)
+            try:
+                return _slot_ensure_host_links(act, host_home=host_home)
+            except Exception as e:
+                log(f"WARN slot ensure host links {act}: {type(e).__name__}: {e}")
+                return False
+        # Version probe says running but the socket is not a live
+        # listener: republishing can only loop on the dead target.
+        # Force a fresh start below.
+        log(f"WARN slot {act} daemon reports running but its socket is not a live listener; restarting")
         try:
-            return _slot_ensure_host_links(act, host_home=host_home)
+            slot_stop(act, cfg)
         except Exception as e:
-            log(f"WARN slot ensure host links {act}: {type(e).__name__}: {e}")
-            return False
+            log(f"WARN slot {act} zombie stop: {type(e).__name__}: {e}")
+    if time.time() < _SLOT_ENSURE_STATE["retry_at"]:
+        return False
     # Single-active enforcement: a stray slot daemon (e.g. the previous
     # slot restarted by a racing ensure during a switch) blocks
     # slot_start's guard forever; stop it so activation can proceed.
-    for _other in _slot_ids():
-        if _other == act:
-            continue
-        try:
-            if slot_daemon_running(_other, cfg):
-                log(f"ACTION slot ensure: stopping stray slot daemon {_other}")
-                slot_stop(_other, cfg)
-        except Exception as e:
-            log(f"WARN slot ensure stop stray {_other}: {type(e).__name__}: {e}")
+    _slot_stop_stray_daemons(act, cfg, force=True)
     try:
         _slot_cleanup_stale_host_link(host_home=host_home)
     except Exception as e:
@@ -3055,13 +3121,17 @@ def _slot_ensure_active_daemon(cfg, st=None, host_home=None):
         ok, detail = slot_activate(act, cfg, st, migrate_sessions=[])
     except Exception as e:
         log(f"ERROR slot {act} ensure start: {type(e).__name__}: {e}")
+        _SLOT_ENSURE_STATE["retry_at"] = time.time() + 120
         return False
     log(f"slot {act} ensure start ok={ok} ({detail})")
     if not ok:
+        _SLOT_ENSURE_STATE["retry_at"] = time.time() + 120
         try:
             _slot_cleanup_stale_host_link(host_home=host_home)
         except Exception:
             pass
+    else:
+        _SLOT_ENSURE_STATE["retry_at"] = 0.0
     return bool(ok)
 
 
@@ -5180,14 +5250,61 @@ def _slot_collect_open_sessions(st=None):
 
 _SLOT_ACTIVATE_LOCK = threading.RLock()
 
+@contextmanager
+def _slot_activate_file_lock(timeout=120):
+    """Cross-process activate mutex (watcher/TUI/CLI share one switch).
+
+    The in-process RLock alone cannot stop a TUI/CLI manual switch from
+    racing the watcher's auto-switch (or a racing ensure restarting the
+    OLD slot mid-switch, which brought both daemons up). Fail-closed:
+    after the timeout the caller gets locked=False and must abort.
+    """
+    try:
+        _slot_ensure_dir(STATE_DIR, 0o700)
+        lf = open(STATE_DIR / "slot-activate.lock", "a+")
+    except OSError:
+        yield False
+        return
+    locked = False
+    if fcntl is None:
+        # No flock on this platform (e.g. Windows): fall back to the
+        # in-process RLock in slot_activate.
+        locked = True
+    if fcntl is not None:
+        deadline = time.time() + timeout
+        while True:
+            try:
+                fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except OSError:
+                if time.time() >= deadline:
+                    break
+                time.sleep(0.1)
+    try:
+        yield locked
+    finally:
+        if locked:
+            try:
+                fcntl.flock(lf, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        try:
+            lf.close()
+        except OSError:
+            pass
+
 def slot_activate(slot_id, cfg=None, st=None, migrate_sessions=(), migrate_closed=False):
-    # Serialize switches vs ensure-driven restarts in this process: a
-    # racing ensure once restarted the OLD slot mid-switch (active pointer
-    # still on it during migration), and both daemons came up.
+    # Serialize switches across threads AND processes: a racing ensure
+    # once restarted the OLD slot mid-switch (active pointer still on
+    # it during migration), and both daemons came up.
     with _SLOT_ACTIVATE_LOCK:
-        return _slot_activate_inner(slot_id, cfg=cfg, st=st,
-                                      migrate_sessions=migrate_sessions,
-                                      migrate_closed=migrate_closed)
+        with _slot_activate_file_lock() as _locked:
+            if not _locked:
+                return False, "another slot switch is in progress (activate lock timeout)"
+            return _slot_activate_inner(slot_id, cfg=cfg, st=st,
+                                          migrate_sessions=migrate_sessions,
+                                          migrate_closed=migrate_closed)
 
 def _slot_activate_inner(slot_id, cfg=None, st=None, migrate_sessions=(), migrate_closed=False):
     """Single-active switch: stop old slot -> migrate sessions -> start new slot.
@@ -5206,9 +5323,20 @@ def _slot_activate_inner(slot_id, cfg=None, st=None, migrate_sessions=(), migrat
         _ = slot_env(slot_id, cfg)
     except Exception as e:
         return False, str(e)
-    if not meta.get("enabled", True):
+    if not meta.get("enabled", True) and slot_id != _slot_active():
         return False, f"slot disabled: {slot_id}"
     old = _slot_active()
+    # Compute the migration set BEFORE stopping anything: the closed-sync
+    # scan is read-only, and running it after the stop would strand the
+    # system with no daemon if the scan raised.
+    _effective = list(migrate_sessions)
+    if (migrate_closed and old and old != slot_id
+            and cfg.get("slot_migrate_closed_on_switch", True)
+            and _slot_share_sessions(slot_id, cfg)):
+        try:
+            _effective.extend(_slot_syncable_closed_sessions(slot_id, cfg))
+        except Exception as e:
+            log(f"WARN slot closed-sync scan failed: {type(e).__name__}: {e} (continuing with explicit sessions only)")
     if old and old != slot_id and slot_daemon_running(old, cfg):
         log(f"slot switch: stopping old slot {old}")
         if not slot_stop(old, cfg):
@@ -5219,11 +5347,6 @@ def _slot_activate_inner(slot_id, cfg=None, st=None, migrate_sessions=(), migrat
         # Ensure no lingering old-slot process remains.
         if _slot_proc_pids(old):
             _slot_kill_pids(_slot_proc_pids(old), grace=8)
-    _effective = list(migrate_sessions)
-    if (migrate_closed and old and old != slot_id
-            and cfg.get("slot_migrate_closed_on_switch", True)
-            and _slot_share_sessions(slot_id, cfg)):
-        _effective.extend(_slot_syncable_closed_sessions(slot_id, cfg))
     _batch_backup = (_slot_backup_dir("slot-migrate")
                      if _effective and old != slot_id else None)
     for sid in dict.fromkeys(_effective):
@@ -5239,7 +5362,16 @@ def _slot_activate_inner(slot_id, cfg=None, st=None, migrate_sessions=(), migrat
             log(f"slot migrate session {sid} src={src}: ok={res.get('ok')} err={res.get('error', '')} backup={res.get('backup_dir')}")
         except Exception as e:
             log(f"WARN slot migrate session {sid}: {type(e).__name__}: {e}")
-    _slot_set_active(slot_id)
+    try:
+        _slot_set_active(slot_id)
+    except Exception as e:
+        log(f"WARN slot set-active {slot_id} failed: {type(e).__name__}: {e}")
+        if old and old != slot_id:
+            try:
+                slot_start(old, cfg)
+            except Exception:
+                pass
+        return False, f"set active slot failed: {e}"
     try:
         ok = slot_start(slot_id, cfg)
     except Exception as e:
@@ -5257,15 +5389,26 @@ def _slot_activate_inner(slot_id, cfg=None, st=None, migrate_sessions=(), migrat
         detail = f"slot {slot_id} daemon failed to start"
         if old and old != slot_id:
             restored = False
+            # Stop any late-arriving new-slot daemon first, and move the
+            # pointer back BEFORE starting old so slot_start's publish
+            # gate (active == itself) applies and the pointer never sits
+            # on a slot whose daemon is not the running one.
+            try:
+                slot_stop(slot_id, cfg)
+            except Exception:
+                pass
+            try:
+                _slot_set_active(old)
+            except Exception as e:
+                log(f"WARN slot rollback set-active {old} failed: {type(e).__name__}: {e}")
+            if st is not None:
+                st["active_slot"] = old
             try:
                 restored = bool(slot_start(old, cfg))
                 if restored:
                     _slot_publish_host_control(old)
             except Exception as e:
                 log(f"WARN slot rollback to {old} failed: {type(e).__name__}: {e}")
-            _slot_set_active(old)
-            if st is not None:
-                st["active_slot"] = old
             if restored:
                 detail += f" (rolled back to {old})"
             else:
@@ -5768,6 +5911,15 @@ def cmd_slot(args):
                     _watcher_stopped = _watcher_stopped or _r.returncode == 0
                 except Exception:
                     pass
+            _wpid_now = None
+            try:
+                _wpid_now = int((STATE_DIR / "watch.pid").read_text().strip())
+            except Exception:
+                _wpid_now = None
+            if _wpid_now and _pid_alive(_wpid_now):
+                print("slot sync 中止: watcher 进程仍在运行，未能停止", file=sys.stderr)
+                _restart_watcher()
+                return 1
             if slot_daemon_running(_dst, cfg):
                 if not slot_stop(_dst, cfg) or slot_daemon_running(_dst, cfg):
                     print(f"slot sync 中止: 目标槽位 {_dst} 守护未停下", file=sys.stderr)
@@ -8090,9 +8242,9 @@ def _active_unix_socket_paths():
         return None
     paths = set()
     for line in lines:
-        parts = line.split()
+        parts = line.split(None, 7)
         if len(parts) >= 8 and parts[7].startswith("/"):
-            paths.add(os.path.realpath(parts[7]))
+            paths.add(os.path.realpath(parts[7].removesuffix(" (deleted)")))
     return paths
 
 def cleanup_stale_daemon_sockets(sock_dir=None, link_path=None, codex_home=None):
@@ -8125,11 +8277,10 @@ def cleanup_stale_daemon_sockets(sock_dir=None, link_path=None, codex_home=None)
         except OSError:
             pass
     active = _active_unix_socket_paths()
-    if active:
-        protected |= active
-    elif not protected:
+    if active is None:
         # Cannot tell current from stale; do not delete anything.
         return 0
+    protected |= active
     removed = 0
     try:
         entries = list(sock_dir.iterdir())
@@ -8143,6 +8294,11 @@ def cleanup_stale_daemon_sockets(sock_dir=None, link_path=None, codex_home=None)
             if rp in protected:
                 continue
             if not stat.S_ISSOCK(entry.lstat().st_mode):
+                continue
+            # Re-verify liveness right before unlinking: another process
+            # may have bound this path after the opening snapshot.
+            _now_active = _active_unix_socket_paths()
+            if _now_active is not None and rp in _now_active:
                 continue
             entry.unlink()
             removed += 1
@@ -8163,6 +8319,10 @@ def daemon_info():
         return None
 
 def daemon_running():
+    # Depth guard: in slot mode the host control link points at the SLOT
+    # daemon, so host-home probing must never be treated as authoritative.
+    if _is_slot_backend():
+        return False
     d = daemon_info()
     return bool(d and d.get("status") == "running")
 
@@ -8177,6 +8337,9 @@ def wait_daemon_ready(timeout=60):
 
 def start_daemon_verified():
     """Start the daemon if it is not running and wait until ready."""
+    if _is_slot_backend():
+        log("WARN host daemon start refused in slot backend")
+        return False
     if daemon_running():
         return True
     log("ACTION daemon start")
@@ -8307,6 +8470,12 @@ def restart_daemon_verified():
     stop + start, and finally terminate an unmanaged app server on the
     control socket before starting fresh. Returns True only when a fresh
     `daemon version` reports running."""
+    if _is_slot_backend():
+        # The unmanaged-server termination path below would resolve the
+        # published host link (the SLOT daemon's socket in slot mode) and
+        # could kill the slot daemon. Refuse outright.
+        log("WARN host daemon restart refused in slot backend")
+        return False
     log("ACTION daemon restart")
     restart_ok = False
     try:
@@ -9925,6 +10094,37 @@ def _try_spawn_exec(sid, st):
         return False
     info = thread_info(sid)
     cwd = (info[1] if info else entry.get("cwd")) or ""
+    _spawn_env = None
+    if _is_slot_backend():
+        # Never spawn a bare host-home `codex exec` in slot mode: it would
+        # read the stale host rollout/auth (or pull up a host daemon) and
+        # write a divergent line. Gate on the active slot daemon being
+        # up and spawn with the slot's own environment (CODEX_HOME +
+        # fail-closed proxy), exactly like _slot_run's env injection.
+        if not entry.get("fresh") and not info:
+            log(f"SKIP exec spawn session={sid[:8]}: thread not in active slot DB (not migrated?)")
+            entry["next_try"] = time.time() + 20
+            save_state(st)
+            return False
+        try:
+            if not _slot_ensure_active_daemon(CFG, st):
+                log(f"SKIP exec spawn session={sid[:8]}: active slot daemon not ready")
+                entry["next_try"] = time.time() + 20
+                save_state(st)
+                return False
+            _act_exec = _slot_active()
+            _slot_env = slot_env(_act_exec, CFG) if _act_exec else None
+            if not _slot_env:
+                log(f"SKIP exec spawn session={sid[:8]}: no active slot env")
+                entry["next_try"] = time.time() + 20
+                save_state(st)
+                return False
+            _spawn_env = {**os.environ, **_slot_env}
+        except Exception as e:
+            log(f"SKIP exec spawn session={sid[:8]}: slot env/daemon gate failed: {type(e).__name__}: {e}")
+            entry["next_try"] = time.time() + 20
+            save_state(st)
+            return False
     try:
         STATE_DIR.mkdir(parents=True, exist_ok=True)
     except OSError:
@@ -9943,7 +10143,8 @@ def _try_spawn_exec(sid, st):
     try:
         p = subprocess.Popen(cmd, cwd=cwd if cwd and os.path.isdir(cwd) else None,
                              stdin=subprocess.DEVNULL, stdout=logf,
-                             stderr=subprocess.STDOUT, start_new_session=True)
+                             stderr=subprocess.STDOUT, start_new_session=True,
+                             env=_spawn_env)
     except Exception as e:
         log(f"ERROR exec resume spawn session={sid[:8]}: {e}")
         try:
@@ -10445,6 +10646,14 @@ def switch_and_resume(candidate, pane_ids, st, cfg, previous_email="", exec_sess
         log(f"DRY-RUN would prompt {cfg.get('continue_prompt')!r} to panes: {pane_ids} exec_sessions: {list(exec_sessions)}")
         return True
     slot_mode = _is_slot_backend(cfg)
+    if slot_mode:
+        # Per-candidate backoff: a slot whose daemon failed to start must
+        # not be retried every cycle (each attempt stops the old daemon,
+        # migrates, fails and rolls back, disconnecting every pane).
+        _sf = st.get("switch_fail") or {}
+        if _sf.get("id") == candidate.get("id") and time.time() - (_sf.get("ts") or 0) < 300:
+            log(f"SKIP switch to {candidate.get('id')}: previous attempt failed recently (backoff)")
+            return False
     safe_handoffs = {}
     if slot_mode:
         migrate = []
@@ -10529,6 +10738,8 @@ def switch_and_resume(candidate, pane_ids, st, cfg, previous_email="", exec_sess
             log(f"ERROR switch failed rc={switch_rc} out={r.stdout[:200]} err={r.stderr[:200]}")
         else:
             log(f"ERROR switch failed ({switch_detail})")
+        if slot_mode:
+            st["switch_fail"] = {"id": candidate.get("id"), "ts": now}
         if now - st.get("last_switch_fail_warn", 0) > 3600:
             _fail_email = trunc_disp(account_email(candidate['id'], candidate.get('name', '')), 22)
             _fail_detail = trunc_disp(switch_detail, 20)
@@ -10540,6 +10751,7 @@ def switch_and_resume(candidate, pane_ids, st, cfg, previous_email="", exec_sess
     recent.append(now)
     st["switch_times"] = recent
     _record_switch_history(st, "auto", now, pid=candidate.get("id"))
+    st.pop("switch_fail", None)
     st["_last_current_account"] = candidate["id"]
     _bump_account_event(st, candidate["id"], "switches_to", "last_switch_at")
     _patch_quota_snapshot_current(candidate.get("id"), candidate, cfg)
@@ -22509,6 +22721,20 @@ def cycle(st, cfg, from_start=False):
                     except Exception as _e:
                         log(f"WARN relay pause slot stop {_act}: "
                             f"{type(_e).__name__}: {_e}")
+        if _is_slot_backend(cfg):
+            # The entry stop above is one-shot; if it failed, retry every
+            # paused cycle until the slot daemon is actually stopped and
+            # the host link no longer points at a slot socket, so relay
+            # clients are never hijacked by a surviving slot daemon.
+            _act = _slot_active()
+            if _act:
+                try:
+                    _slot_unpublish_host_control()
+                    if slot_daemon_running(_act, cfg):
+                        _ok_stop = slot_stop(_act, cfg)
+                        log(f"EVENT relay pause retry: slot {_act} stopped={_ok_stop}")
+                except Exception as _e:
+                    log(f"WARN relay pause retry {_act}: {type(_e).__name__}: {_e}")
         save_state(st)
         return bool(panes)
     if st.pop("_non_official_paused", None):
@@ -22710,7 +22936,10 @@ def cycle(st, cfg, from_start=False):
             if not healthy:
                 log(f"ACTION daemon start before reconnect pane={p['pane']}")
                 healthy = start_daemon_verified()
-        removed = cleanup_stale_daemon_sockets()
+        _ck_home = None
+        if _is_slot_backend(cfg) and _slot_active():
+            _ck_home = _slot_home(_slot_active())
+        removed = cleanup_stale_daemon_sockets(codex_home=_ck_home)
         if not healthy:
             log(f"WARN reconnect pane={p['pane']} skipped: daemon not running (stale sockets cleaned={removed})")
         elif DRY_RUN:
@@ -23003,14 +23232,25 @@ def main():
                 _watching = bool(_wpid and _pid_alive(_wpid))
                 _host_sock_live = False
                 _hl = Path.home() / ".codex" / "app-server-control" / "app-server-control.sock"
-                if _hl.is_symlink():
+                # Only the ACTIVE slot's own socket counts as healthy: a
+                # live foreign (host) daemon must not suppress slot_need,
+                # or the slot daemon would never be brought up again.
+                _exp_e = ""
+                if _act_e:
+                    _ls_e = _slot_home(_act_e) / "app-server-control" / "app-server-control.sock"
+                    try:
+                        if _ls_e.is_symlink():
+                            _exp_e = os.path.realpath(os.readlink(_ls_e))
+                    except OSError:
+                        pass
+                if _exp_e and _hl.is_symlink():
                     try:
                         _ht = os.path.realpath(os.readlink(_hl))
                         _au = _active_unix_socket_paths()
-                        _host_sock_live = (_ht in _au) if _au is not None else os.path.exists(_ht)
+                        _host_sock_live = (_ht == _exp_e) and ((_ht in _au) if _au is not None else os.path.exists(_ht))
                     except OSError:
                         pass
-                if (_act_e and _meta_e and _meta_e.get("enabled", True)
+                if (_act_e and _meta_e
                         and not _watching and not _host_sock_live
                         and not _non_official_pause_active(_ecfg)
                         and not slot_daemon_running(_act_e, _ecfg)):
