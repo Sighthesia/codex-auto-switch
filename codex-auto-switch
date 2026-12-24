@@ -2988,11 +2988,24 @@ def _slot_ensure_active_daemon(cfg, st=None, host_home=None):
     home = Path(host_home) if host_home is not None else Path.home()
     link = home / ".codex" / "app-server-control" / "app-server-control.sock"
     active = _active_unix_socket_paths()
+    # Only the active slot's own socket counts as live. A live FOREIGN
+    # socket (e.g. a host daemon that overwrote the published link after a
+    # failed switch) must not short-circuit: ensure_host_links would then
+    # WARN-loop forever ("control socket link/target missing; host link
+    # unchanged") while the active slot daemon never starts and fresh
+    # `codex resume` clients attach to the stale host home.
+    exp_sock = ""
+    _link_src = _slot_home(act) / "app-server-control" / "app-server-control.sock"
+    try:
+        if _link_src.is_symlink():
+            exp_sock = os.path.realpath(os.readlink(_link_src))
+    except OSError:
+        exp_sock = ""
     live = False
-    if link.is_symlink():
+    if exp_sock and link.is_symlink():
         try:
             target = os.path.realpath(os.readlink(link))
-            live = (target in active) if active is not None else os.path.exists(target)
+            live = target == exp_sock and ((target in active) if active is not None else os.path.exists(target))
         except OSError:
             live = False
     if live:
@@ -3021,6 +3034,18 @@ def _slot_ensure_active_daemon(cfg, st=None, host_home=None):
         except Exception as e:
             log(f"WARN slot ensure host links {act}: {type(e).__name__}: {e}")
             return False
+    # Single-active enforcement: a stray slot daemon (e.g. the previous
+    # slot restarted by a racing ensure during a switch) blocks
+    # slot_start's guard forever; stop it so activation can proceed.
+    for _other in _slot_ids():
+        if _other == act:
+            continue
+        try:
+            if slot_daemon_running(_other, cfg):
+                log(f"ACTION slot ensure: stopping stray slot daemon {_other}")
+                slot_stop(_other, cfg)
+        except Exception as e:
+            log(f"WARN slot ensure stop stray {_other}: {type(e).__name__}: {e}")
     try:
         _slot_cleanup_stale_host_link(host_home=host_home)
     except Exception as e:
@@ -4650,6 +4675,42 @@ def _slot_rollout_mtime_in(src_slot, session_id):
         return None
 
 
+def _slot_rollout_size_in(src_slot, session_id):
+    """Rollout file size for `session_id` in a slot (or "host"), else None."""
+    try:
+        home = (Path.home() / ".codex") if src_slot == "host" else _slot_home(src_slot)
+        db = home / "state_5.sqlite"
+        if db.exists():
+            try:
+                con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+                try:
+                    row = con.execute("SELECT rollout_path FROM threads WHERE id=?",
+                                      (session_id,)).fetchone()
+                finally:
+                    con.close()
+                if row and row[0]:
+                    return Path(row[0]).stat().st_size
+            except Exception:
+                pass
+        files = _slot_rollout_files_for(session_id, home)
+        return files[0][2].stat().st_size if files else None
+    except Exception:
+        return None
+
+def _slot_pick_newest_copy(cands):
+    """Pick (src, mtime); cands=[(src, mtime, size)].
+
+    A much smaller newer copy is a divergent fork page, not a
+    continuation (rollouts only grow along a lineage): restrict to
+    copies at least half the largest size, then take the newest.
+    """
+    if not cands:
+        return (None, None)
+    _maxsz = max((sz or 0 for _s, _m, sz in cands), default=0)
+    _elig = [c for c in cands if not _maxsz or (c[2] or 0) >= 0.5 * _maxsz] or cands
+    _src, _mt, _sz = max(_elig, key=lambda c: c[1] or 0)
+    return (_src, _mt)
+
 def _slot_find_migration_source(session_id, dst_slot, preferred=None):
     """Slot holding the newest copy of a session to migrate.
 
@@ -4664,13 +4725,14 @@ def _slot_find_migration_source(session_id, dst_slot, preferred=None):
     if preferred and preferred != dst_slot:
         if _slot_rollout_mtime_in(preferred, session_id) is not None:
             return preferred
-    best, best_mtime = None, None
+    _cands = []
     for cand in list(_slot_ids()) + ["host"]:
         if cand == dst_slot:
             continue
         mt = _slot_rollout_mtime_in(cand, session_id)
-        if mt is not None and (best_mtime is None or mt > best_mtime):
-            best, best_mtime = cand, mt
+        if mt is not None:
+            _cands.append((cand, mt, _slot_rollout_size_in(cand, session_id)))
+    best, _best_mt = _slot_pick_newest_copy(_cands)
     return best or preferred
 
 
@@ -4825,7 +4887,12 @@ def _slot_syncable_closed_sessions(dst_slot, cfg=None, window_days=None):
         dst_orphans = _slot_orphan_rollouts(dst_home, rows=dst_rows)
     except Exception:
         dst_orphans = {}
-    best = {}
+    # Newest copy wins, but a much SMALLER newer copy is a divergent fork
+    # page (e.g. the stale host-home base page appended by a host-daemon
+    # resume), not a continuation: legit continuations only grow the
+    # rollout. Restrict "newest" to copies at least half the largest
+    # copy's size so a fork page cannot overwrite the flattened history.
+    cands = {}
     for src in ["host"] + list(_slot_ids()):
         if src == dst_slot or not _slot_migration_allowed(src, dst_slot, cfg):
             continue
@@ -4836,17 +4903,27 @@ def _slot_syncable_closed_sessions(dst_slot, cfg=None, window_days=None):
             log(f"WARN slot sync scan src={src}: {type(e).__name__}: {e}")
             continue
         for sid, row in rows.items():
-            upd_ms = int(row[2] or 0)
-            if sid not in best or upd_ms >= int(best[sid][2] or 0):
-                best[sid] = row
+            try:
+                _sz = Path(row[1]).stat().st_size if row[1] else 0
+            except OSError:
+                _sz = 0
+            cands.setdefault(sid, []).append((int(row[2] or 0), _sz, row))
         try:
             orphans = _slot_orphan_rollouts(home, rows=rows)
         except Exception:
             orphans = {}
         for sid, (p, mt_ms) in orphans.items():
             row = (sid, str(p), int(mt_ms), 0)
-            if sid not in best or int(mt_ms) >= int(best[sid][2] or 0):
-                best[sid] = row
+            try:
+                _sz = Path(p).stat().st_size
+            except OSError:
+                _sz = 0
+            cands.setdefault(sid, []).append((int(mt_ms), _sz, row))
+    best = {}
+    for sid, lst in cands.items():
+        _maxsz = max((sz for _u, sz, _r in lst), default=0)
+        _elig = [c for c in lst if not _maxsz or c[1] >= 0.5 * _maxsz] or lst
+        best[sid] = max(_elig, key=lambda c: c[0])[2]
     out = []
     for sid, row in best.items():
         _id, rollout_path, upd_ms, archived = row
@@ -5008,7 +5085,8 @@ def _slot_materialize_thread(dst_slot, session_id, cfg=None):
     if tgt in _rows or tgt in _orph:
         return {"ok": True, "already": True, "resumable_id": tgt,
                 "session_id": sid, "dst": dst}
-    best_src, best_mt, nonshare_hit = None, None, False
+    _cands = []
+    nonshare_hit = False
     for src in ["host"] + list(_slot_ids()):
         if src == dst:
             continue
@@ -5019,10 +5097,10 @@ def _slot_materialize_thread(dst_slot, session_id, cfg=None):
         if mt is None:
             continue
         if _slot_migration_allowed(src, dst, cfg):
-            if best_mt is None or mt > best_mt:
-                best_src, best_mt = src, mt
+            _cands.append((src, mt, _slot_rollout_size_in(src, tgt)))
         else:
             nonshare_hit = True
+    best_src, best_mt = _slot_pick_newest_copy(_cands)
     if not best_src:
         return {"ok": False,
                 "error": ("thread only in non-sharing slot" if nonshare_hit
@@ -5100,7 +5178,18 @@ def _slot_collect_open_sessions(st=None):
     return out
 
 
+_SLOT_ACTIVATE_LOCK = threading.RLock()
+
 def slot_activate(slot_id, cfg=None, st=None, migrate_sessions=(), migrate_closed=False):
+    # Serialize switches vs ensure-driven restarts in this process: a
+    # racing ensure once restarted the OLD slot mid-switch (active pointer
+    # still on it during migration), and both daemons came up.
+    with _SLOT_ACTIVATE_LOCK:
+        return _slot_activate_inner(slot_id, cfg=cfg, st=st,
+                                      migrate_sessions=migrate_sessions,
+                                      migrate_closed=migrate_closed)
+
+def _slot_activate_inner(slot_id, cfg=None, st=None, migrate_sessions=(), migrate_closed=False):
     """Single-active switch: stop old slot -> migrate sessions -> start new slot.
 
     migrate_closed=True additionally syncs the union of closed threads from
@@ -5151,7 +5240,15 @@ def slot_activate(slot_id, cfg=None, st=None, migrate_sessions=(), migrate_close
         except Exception as e:
             log(f"WARN slot migrate session {sid}: {type(e).__name__}: {e}")
     _slot_set_active(slot_id)
-    ok = slot_start(slot_id, cfg)
+    try:
+        ok = slot_start(slot_id, cfg)
+    except Exception as e:
+        # slot_start raises instead of returning False for some failures
+        # (e.g. the single-active guard when a stray daemon survived);
+        # treat it as a failed start so the rollback below still runs
+        # instead of stranding the active pointer on a daemon-less slot.
+        log(f"WARN slot start {slot_id} raised: {type(e).__name__}: {e}")
+        ok = False
     if not ok:
         # Best effort rollback: restore the previously active slot if it was
         # running before this attempt (single-active invariant stays intact).
@@ -22603,10 +22700,16 @@ def cycle(st, cfg, from_start=False):
         low = _pane_screen_text(p["pane"]).lower()
         if "automatic reconnect failed" not in low and "automatic reconnect timed out" not in low:
             continue
-        healthy = daemon_running()
-        if not healthy:
-            log(f"ACTION daemon start before reconnect pane={p['pane']}")
-            healthy = start_daemon_verified()
+        if _is_slot_backend(cfg):
+            # Slot mode: never start the HOST daemon here — panes would
+            # reconnect (Ctrl+R) onto the stale host home and resume
+            # fork-page rollouts instead of the active slot's history.
+            healthy = _slot_ensure_active_daemon(cfg, st)
+        else:
+            healthy = daemon_running()
+            if not healthy:
+                log(f"ACTION daemon start before reconnect pane={p['pane']}")
+                healthy = start_daemon_verified()
         removed = cleanup_stale_daemon_sockets()
         if not healthy:
             log(f"WARN reconnect pane={p['pane']} skipped: daemon not running (stale sockets cleaned={removed})")
