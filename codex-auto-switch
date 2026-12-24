@@ -5349,6 +5349,8 @@ def _slot_activate_inner(slot_id, cfg=None, st=None, migrate_sessions=(), migrat
             _slot_kill_pids(_slot_proc_pids(old), grace=8)
     _batch_backup = (_slot_backup_dir("slot-migrate")
                      if _effective and old != slot_id else None)
+    _explicit_sids = set(migrate_sessions or [])
+    _failed_explicit = []
     for sid in dict.fromkeys(_effective):
         if not sid or old == slot_id:
             continue
@@ -5360,8 +5362,27 @@ def _slot_activate_inner(slot_id, cfg=None, st=None, migrate_sessions=(), migrat
             res = slot_migrate_session(src, slot_id, sid, cfg=cfg,
                                        backup_dir=_batch_backup) if src else {"ok": False, "error": "no active slot"}
             log(f"slot migrate session {sid} src={src}: ok={res.get('ok')} err={res.get('error', '')} backup={res.get('backup_dir')}")
+            # An explicitly requested (open pane/exec) session that was
+            # found but failed to migrate must abort the switch: starting
+            # the new slot anyway would strand that TUI on a thread that
+            # does not exist in the new daemon. (src=None means no copy
+            # exists anywhere — nothing to lose by switching; closed-sync
+            # failures stay best-effort.)
+            if src and not res.get("ok") and sid in _explicit_sids:
+                _failed_explicit.append(sid)
         except Exception as e:
             log(f"WARN slot migrate session {sid}: {type(e).__name__}: {e}")
+            if sid in _explicit_sids:
+                _failed_explicit.append(sid)
+    if _failed_explicit:
+        log(f"ERROR slot migrate failed for {len(_failed_explicit)} explicit session(s) "
+            f"{[str(s)[:8] for s in _failed_explicit[:3]]}: aborting switch to {slot_id}")
+        if old and old != slot_id:
+            try:
+                slot_start(old, cfg)
+            except Exception as e:
+                log(f"WARN slot migrate-abort restart {old} failed: {type(e).__name__}: {e}")
+        return False, f"session migration failed ({len(_failed_explicit)} session(s))"
     try:
         _slot_set_active(slot_id)
     except Exception as e:
@@ -6176,6 +6197,8 @@ def cmd_slot(args):
             print(f"启动失败: {e}", file=sys.stderr)
             return 1
         print(f"slot {pos[0]} running={ok}")
+        if ok and pos[0] != _slot_active():
+            print(f"注意: {pos[0]} 不是激活槽位，daemon 未发布到 host 链接（游离）；watcher 将在周期内停用它，切号请用 slot activate", file=sys.stderr)
         return 0 if ok else 1
     if cmd == "stop":
         if not pos:
@@ -6183,6 +6206,11 @@ def cmd_slot(args):
             return 2
         ok = slot_stop(pos[0], cfg)
         print(f"slot {pos[0]} stopped={ok}")
+        if ok and pos[0] == _slot_active():
+            try:
+                _slot_cleanup_stale_host_link()
+            except Exception:
+                pass
         return 0 if ok else 1
     if cmd == "update":
         if not pos:
@@ -8553,19 +8581,37 @@ def scan_rollouts(st, session_ids, from_start=False):
         if not path or not os.path.exists(path):
             continue
         size = os.path.getsize(path)
-        if sid not in offsets or from_start:
-            offsets[sid] = 0 if from_start else size
+        if from_start:
+            offsets[sid] = [0, path]
             continue
-        off = offsets[sid]
+        if sid not in offsets:
+            offsets[sid] = [size, path]
+            continue
+        # Offsets are [offset, rollout_path] (legacy plain ints tolerated):
+        # a migrated rollout lives at a new path whose backlog was already
+        # scanned in the source slot, and an in-place shrink must never
+        # replay from 0 re-emitting days-old limit events as fresh hits.
+        _entry = offsets[sid]
+        if isinstance(_entry, (list, tuple)) and len(_entry) >= 2:
+            off, _opath = int(_entry[0] or 0), str(_entry[1] or "")
+        else:
+            off, _opath = int(_entry or 0), None
+        if _opath is not None and _opath != path:
+            log(f"rollout offset reset (migrated) session={sid[:8]}: {os.path.basename(_opath)} -> {os.path.basename(path)}")
+            offsets[sid] = [size, path]
+            continue
         if size < off:
-            off = 0
+            log(f"rollout offset reset (shrunk) session={sid[:8]}: off={off} size={size}")
+            offsets[sid] = [size, path]
+            continue
         if size == off:
+            offsets[sid] = [off, path]
             continue
         try:
             with open(path, "rb") as f:
                 f.seek(off)
                 data = f.read()
-            offsets[sid] = size
+            offsets[sid] = [size, path]
         except OSError as e:
             log(f"WARN rollout read {sid[:8]}: {e}")
             continue
@@ -8913,6 +8959,17 @@ def retry_pending_continues(st, cfg):
             or not str(cfg.get("continue_prompt", "continue")).strip()
             or cfg.get("resume_backend", "auto") == "none"):
         return
+    if _non_official_pause_active(cfg):
+        return  # relay pause: panes belong to the relay host daemon; never prompt them here
+    if _is_slot_backend(cfg):
+        # Don't prompt onto a dead/unpublished slot daemon (or mid-switch):
+        # entries keep their 45s throttle and retry next cycle.
+        try:
+            if not _slot_ensure_active_daemon(cfg, st):
+                return
+        except Exception as e:
+            log(f"WARN pending continue slot ensure: {type(e).__name__}: {e}")
+            return
     now = time.time()
     cur_id = current_provider_id()
     cur_name = cur_id or ""
@@ -8954,6 +9011,11 @@ def retry_pending_continues(st, cfg):
                 ent["rollout_size"] = size
                 ent["rollout_path"] = path
                 continue
+        elif sid and _is_slot_backend(cfg):
+            # Thread not in the active slot DB (not migrated / wrong slot):
+            # dispatch would skip every downstream gate and blind-prompt.
+            log(f"pending continue deferred pane={pane} session={sid[:8]}: thread not in active slot DB")
+            continue
         _resume_herdr_panes([pane], candidate, "", cfg, st=st,
                             pane_sessions={pane: sid}, allow_interrupted={sid} if sid else None)
 
@@ -9780,6 +9842,21 @@ def rollback_sessions(backup_dir):
     if codex_client_present():
         print("拒绝回滚：仍有 Codex 客户端在运行，请先关掉全部 Codex 窗口并停 daemon。", file=sys.stderr)
         return 2
+    # The DB restore below copyfiles over the live state DB: a running
+    # daemon (even with no TUI attached) must block it too, in both
+    # backends (slot mode checks the ACTIVE slot's daemon).
+    _daemon_up = False
+    try:
+        if _is_slot_backend():
+            _act_rb = _slot_active()
+            _daemon_up = bool(_act_rb and slot_daemon_running(_act_rb))
+        else:
+            _daemon_up = bool(daemon_running())
+    except Exception:
+        _daemon_up = False
+    if _daemon_up:
+        print("拒绝回滚：app-server daemon 仍在运行，请先停 daemon（如 slot stop / daemon stop）。", file=sys.stderr)
+        return 2
     bdir = Path(backup_dir)
     db_backup = bdir / "state_5-backup.sqlite"
     ledger_file = bdir / "meta-ledger.jsonl"
@@ -10476,6 +10553,14 @@ def _resume_herdr_panes(pane_ids, candidate, previous_email, cfg, st=None,
                                                      or _rollout_turn_active(rollout_path_watch))):
                     log(f"SKIP continue pane={pane} session={sid_for_watch[:8]} last completion code={_last or 'ok'} not resumable")
                     continue
+            else:
+                # No thread row in the active DB: the session was not
+                # migrated (or does not exist here). Sending a blind
+                # continue would write turns into the wrong/divergent
+                # thread; park it in pending_continue for a later retry.
+                log(f"SKIP continue pane={pane} session={sid_for_watch[:8]}: thread not in active DB (not migrated?)")
+                _pending_continue_add(st, pane, sid_for_watch)
+                continue
         log(f"ACTION {'new session + handoff' if fresh_watch else 'continue'} -> pane={pane} prompt={text!r}")
         try:
             # No --wait: blocking here for one pane's whole turn would
@@ -10484,6 +10569,7 @@ def _resume_herdr_panes(pane_ids, candidate, previous_email, cfg, st=None,
                 rn = run(["herdr", "agent", "prompt", pane, "/new"], timeout=60)
                 if rn.returncode != 0:
                     log(f"WARN new session pane={pane} rc={rn.returncode}")
+                    _pending_continue_add(st, pane, sid_for_watch)
                     _notify_resume_failed(st,
                                           f"会话 {_session_label(sid_for_watch, 14)} 新会话启动失败 rc={rn.returncode}\n请检查 pane {pane} 后手动继续")
                     continue
@@ -10548,6 +10634,7 @@ def _resume_herdr_panes(pane_ids, candidate, previous_email, cfg, st=None,
                                   fresh=fresh_watch)
         except Exception as e:
             log(f"WARN continue pane={pane}: {e}")
+            _pending_continue_add(st, pane, (pane_sessions or {}).get(pane, ""))
             _notify_resume_failed(st,
                                   f"会话 {_session_label((pane_sessions or {}).get(pane, ''), 14)} 续跑提示发送异常\n请检查 pane {pane} 后手动继续")
 
@@ -16856,16 +16943,21 @@ def _desktop_chatgpt_cmdline(raw):
 
 
 def codex_client_present():
-    """True if any interactive/exec Codex client (not the app-server daemon) runs."""
+    """True if any interactive Codex TUI (or the desktop app) runs.
+
+    Judged from the real argv (same helper pane resolution trusts):
+    exec/version/login/daemon probes and degrade-check helper runs are
+    NOT interactive clients, so they no longer pin the watcher awake,
+    and a quoted/spacey binary path no longer truncates detection.
+    """
     for raw in _codex_cmdlines():
         if _desktop_chatgpt_cmdline(raw):
             return True
-        m = re.match(r'^"?([^"\s]+)"?', raw.strip())
-        if not m or os.path.basename(m.group(1)) not in ("codex", "codex.exe"):
+        toks = raw.split()
+        if len(toks) > 1 and toks[1] in ("--version", "-V", "--help", "-h"):
             continue
-        if "app-server" in raw or "--managed-daemon" in raw:
-            continue
-        return True
+        if _codex_tui_sid_from_argv(toks) is not None:
+            return True
     return False
 
 def ensure_service_started():
@@ -22187,6 +22279,14 @@ def run_tui():
                     message = s("switch_cancelled", _cfg_now())
                 continue
             if ch == ord("q"):
+                _swt = switch_worker.get("thread") if isinstance(switch_worker, dict) else None
+                if _swt is not None and _swt.is_alive():
+                    # The switch worker is a daemon thread: exiting now
+                    # would kill it mid-transaction (old daemon stopped,
+                    # pointer/daemon inconsistent, sessions half-migrated).
+                    message = s("executing", load_config()).format(
+                        email=switch_worker.get("email") or switch_worker.get("pid") or "")
+                    continue
                 return 0
             if ch == 9:  # Tab: next horizontal tab
                 _set_active_tab((active_tab + 1) % len(TABS))
@@ -22700,7 +22800,7 @@ def cycle(st, cfg, from_start=False):
             _offsets = st.setdefault("rollout_offsets", {})
             for _sid, _path in _paths.items():
                 try:
-                    _offsets[_sid] = os.path.getsize(_path)
+                    _offsets[_sid] = [os.path.getsize(_path), _path]
                 except OSError:
                     pass
         if not st.get("_non_official_paused"):
@@ -23260,7 +23360,10 @@ def main():
         present = codex_client_present()
         if not present and shutil.which("herdr"):
             try:
-                present = bool(registered_codex_panes())
+                # Foreground-process-verified panes only: a stale Herdr
+                # agent binding with no live TUI must not resurrect the
+                # watcher every minute.
+                present = bool(_herdr_tui_panes())
             except Exception:
                 present = False
         if present or slot_need:
