@@ -948,6 +948,17 @@ def _is_overloaded(row):
             or "selected model is at capacity" in blob)
 
 
+def _is_auth_failure(row):
+    """401/403, revoked/invalidated OAuth token or region block: an account
+    access failure, never evidence of model degradation."""
+    if row.get("status") in (401, 403):
+        return True
+    blob = " ".join(str(row.get(k) or "") for k in
+                    ("error_body", "sse_error", "error")).lower()
+    return ("token_revoked" in blob or "invalidated oauth token" in blob
+            or "unsupported_country_region_territory" in blob)
+
+
 def _check_latency(opener, token, account, originator, models, progress=None):
     """Standalone lightweight probe: fallback when no fingerprint responses
     can be reused as connectivity samples (e.g. latency selected alone)."""
@@ -980,6 +991,49 @@ def _summarize_lmfpd(analysis, claimed, luna):
             "claimed": find(claimed), "luna": find(luna)}
 
 
+_LMFPD_WARMED = False
+_BUNX_PROGRESS_RE = re.compile(
+    r"^\s*(Resolving dependencies|Resolved, downloaded and extracted|"
+    r"Installing\b|bun install\b|Adding packages|Lockfile|Checked \d+ packages?)",
+    re.I)
+
+
+def _clean_lmfpd_err(stderr):
+    """Strip bunx dependency-resolution progress lines from lmfpd diagnostics."""
+    lines = [ln.strip() for ln in (stderr or "").splitlines()
+             if ln.strip() and not _BUNX_PROGRESS_RE.match(ln)]
+    return " / ".join(lines)[:200]
+
+
+def _warm_lmfpd(cmd_prefix):
+    """Pre-warm bunx's dependency resolution once so its progress output
+    never contaminates the real lmfpd analysis run."""
+    global _LMFPD_WARMED
+    if _LMFPD_WARMED:
+        return
+    _LMFPD_WARMED = True
+    try:
+        run(cmd_prefix + ["--help"], timeout=300)
+    except Exception:
+        pass
+
+
+def _parse_lmfpd_json(raw):
+    """Extract the official analysis object from stdout, tolerating any
+    non-JSON wrapper lines."""
+    dec = json.JSONDecoder()
+    for m in re.finditer(r"\{", raw or ""):
+        try:
+            obj, _ = dec.raw_decode(raw[m.start():])
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            rounds = obj.get("rounds") or []
+            first = rounds[0] if rounds and isinstance(rounds[0], dict) else {}
+            return first.get("analysis") or obj.get("analysis")
+    return None
+
+
 def _check_fingerprint(opener, token, account, originator, model, runs, count, stamp, luna,
                        progress=None):
     prompt = DUBIAS_PROMPT.format(n=count)
@@ -1006,6 +1060,9 @@ def _check_fingerprint(opener, token, account, originator, model, runs, count, s
                        encoding="utf-8")
     entry = {"model": model, "runs": runs, "samples": samples,
              "input_file": str(in_path), "analysis": None, "analysis_error": None}
+    if samples and all(_is_auth_failure(s) for s in samples):
+        entry["analysis_error"] = "全部采样鉴权失效（401/403 token_revoked），跳过指纹判定"
+        return entry
     bunx = shutil.which("bunx")
     bun = shutil.which("bun")
     if not bunx and not bun:
@@ -1013,26 +1070,23 @@ def _check_fingerprint(opener, token, account, originator, model, runs, count, s
         return entry
     if progress:
         progress(f"指纹判定 {model} (lmfpd)")
-    cmd = ([bunx] if bunx else [bun, "x"]) + [
-        "--bun", "lmfpd@latest", "--input", str(in_path),
-        "-m", model, "--json", "--no-update-check"]
+    cmd_prefix = ([bunx] if bunx else [bun, "x"]) + ["--bun", "lmfpd@latest"]
+    _warm_lmfpd(cmd_prefix)
+    cmd = cmd_prefix + ["--input", str(in_path),
+                        "-m", model, "--json", "--no-update-check"]
     try:
         r = run(cmd, timeout=600)
         raw = r.stdout or ""
         out_path = CHECKS_DIR / f"{stamp}-dubias-out-{model}.json"
         out_path.write_text(raw, encoding="utf-8")
         entry["output_file"] = str(out_path)
-        analysis = None
-        jstart = raw.find("{")
-        if jstart >= 0:
-            d = json.loads(raw[jstart:])
-            rounds = d.get("rounds") or []
-            analysis = (rounds[0].get("analysis") if rounds else None) or d.get("analysis")
+        analysis = _parse_lmfpd_json(raw)
         if analysis:
             entry["analysis"] = _summarize_lmfpd(analysis, model, luna)
         else:
-            entry["analysis_error"] = (f"lmfpd 输出无法解析 rc={r.returncode} "
-                                       f"err={((r.stderr or '')[:200])}")
+            err_txt = _clean_lmfpd_err(r.stderr)
+            entry["analysis_error"] = (f"lmfpd 输出无法解析 rc={r.returncode}"
+                                       + (f" err={err_txt}" if err_txt else ""))
     except Exception as e:
         entry["analysis_error"] = f"lmfpd 调用失败: {type(e).__name__}: {e}"
     return entry
@@ -1082,16 +1136,18 @@ def _check_capability(opener, token, account, originator, models, progress=None)
             r = _codex_probe(opener, token, account, originator, m, prompt,
                              effort=effort, max_out=1024, timeout=240)
             oc = _capability_outcome(r)
-            per[qid] = {"pass": _capability_pass(kind, param, r.get("text") or ""),
+            per[qid] = {"pass": (None if oc == "auth"
+                                 else _capability_pass(kind, param, r.get("text") or "")),
                         "status": r.get("status"), "ms": r.get("ms"),
                         "answer": (r.get("text") or "")[:120]}
-            if oc in ("capacity", "unsupported"):
+            if oc in ("capacity", "unsupported", "auth"):
                 outcome = oc
-                per[qid]["pass"] = False
+                if oc != "auth":
+                    per[qid]["pass"] = False
                 err_body = (r.get("error_body") or r.get("sse_error")
                             or r.get("error") or "")
                 per[qid]["error"] = str(err_body)[:200]
-                break  # effort rejected / account flagged: further probes are pointless
+                break  # effort rejected / flagged / auth revoked: further probes are pointless
             if oc == "inconclusive" and outcome == "ok":
                 outcome = "inconclusive"
         entry = {"score": sum(1 for v in per.values() if v["pass"]),
@@ -1130,6 +1186,8 @@ def _capability_outcome(row):
     # is flagged (Codex shows the capacity wording for server_is_overloaded).
     if _is_overloaded(row):
         return "capacity"
+    if _is_auth_failure(row):
+        return "auth"
     body = " ".join(str(row.get(k) or "") for k in
                     ("error_body", "sse_error", "error")).lower()
     status = row.get("status")
@@ -1315,6 +1373,21 @@ def _fingerprint_verdict(entries, luna):
     return flagged, notes, control_ok
 
 
+def _iter_probe_rows(ev):
+    """Yield every probe/sample/question row recorded across all layers."""
+    layers = ev.get("layers") or {}
+    for r in (layers.get("audio") or {}).get("rows") or []:
+        yield r
+    for r in (layers.get("latency") or {}).get("rows") or []:
+        yield r
+    for e in ((layers.get("fingerprint") or {}).get("entries") or {}).values():
+        for s in (e or {}).get("samples") or []:
+            yield s
+    for e in ((layers.get("capability") or {}).get("per_model") or {}).values():
+        for q in ((e or {}).get("questions") or {}).values():
+            yield q
+
+
 def _capability_match(cap, luna):
     """Returns (models matching luna's wrong set, models rejecting the
     persistent effort / at capacity, notes)."""
@@ -1333,20 +1406,29 @@ def _capability_match(cap, luna):
             err = re.sub(r"\s+", " ", str(e.get("error_body") or ""))[:160]
             notes.append(f"能力层 {m}: reasoning.effort={eff}（persistent 强度）被拒绝"
                          f"（该强度不可用）—— 已降级到不支持该强度的模型, 判降智 [{err}]")
+        elif oc == "auth":
+            err = re.sub(r"\s+", " ", str(e.get("error_body") or e.get("error") or ""))[:160]
+            notes.append(f"能力层 {m}: 鉴权失效（401/403 token_revoked），"
+                         f"本次无有效回答，不计入降智判定 [{err}]")
     if luna not in (cap or {}) or not isinstance(cap[luna], dict):
         notes.append(f"能力层: 无 {luna} 对照, 无法差分")
         return matched, bad, notes
+    if cap[luna].get("outcome") == "auth":
+        notes.append(f"能力层: 对照 {luna} 鉴权失效（401/403），差分无效")
+        return matched, bad, notes
     luna_qs = cap[luna].get("questions") or {}
-    luna_wrong = {q for q, v in luna_qs.items() if not v.get("pass")}
+    luna_wrong = {q for q, v in luna_qs.items()
+                  if v.get("pass") is not True and v.get("pass") is not None}
     luna_score = cap[luna].get("score")
     notes.append(f"能力层: {luna} 得分 {luna_score}/6, 错题 {sorted(luna_wrong) or '无'}")
     for m, e in (cap or {}).items():
         if m == luna or not isinstance(e, dict):
             continue
-        if e.get("outcome") in ("capacity", "unsupported"):
+        if e.get("outcome") in ("capacity", "unsupported", "auth"):
             continue
         qs = e.get("questions") or {}
-        wrong = {q for q, v in qs.items() if not v.get("pass")}
+        wrong = {q for q, v in qs.items()
+                 if v.get("pass") is not True and v.get("pass") is not None}
         if wrong and wrong == luna_wrong:
             matched.add(m)
             notes.append(f"能力层: {m} 与 luna 同题同错 {sorted(wrong)} —— 与指纹互相印证")
@@ -1572,9 +1654,17 @@ def run_degrade_check(kind="full", models=None, source="codex", runs=2, count=25
     effective_flagged = flagged if control_ok is not False else set()
     if control_ok is False and flagged:
         reasons.append("综合: 指纹对照组未判自身, 指纹证据作废")
+    probe_rows = list(_iter_probe_rows(ev))
+    all_auth_failed = (
+        not any(r.get("status") == 200 or r.get("pass") is True for r in probe_rows)
+        and any(_is_auth_failure(r) for r in probe_rows))
     if cbad:
         verdict = "degraded"
         reasons.append(f"综合: 能力层 persistent 强度（effort={CAPABILITY_EFFORT}）不可用, 判降智")
+    elif all_auth_failed:
+        verdict = "error"
+        reasons.append("综合: 鉴权失效（401/403 token_revoked），全部请求无有效响应，"
+                       "本次检测无效（需重新登录或检查出口区域）")
     elif lat_v == "degraded" and any("过载体" in r for r in reasons):
         verdict = "degraded"
     elif effective_flagged & matched:
@@ -1738,15 +1828,18 @@ def _print_check_report(ev, path):
         print(f"── 能力层（对照={cap.get('luna')}，强度={'/'.join(effs)}）──")
         luna_m = cap.get("luna")
         luna_wrong = {q for q, v in ((per.get(luna_m) or {}).get("questions") or {}).items()
-                      if not v.get("pass")}
+                      if v.get("pass") is not True and v.get("pass") is not None}
         for m, e in per.items():
             if not isinstance(e, dict):
                 continue
             score = e.get("score")
             oc = e.get("outcome")
             eff = e.get("effort") or "?"
-            wrong = {q for q, v in (e.get("questions") or {}).items() if not v.get("pass")}
-            if oc == "capacity":
+            wrong = {q for q, v in (e.get("questions") or {}).items()
+                     if v.get("pass") is not True and v.get("pass") is not None}
+            if oc == "auth":
+                mi, mc = "!", "33"
+            elif oc == "capacity":
                 mi, mc = "✕", "1;31"
             elif oc == "unsupported":
                 mi, mc = "✕", "1;31"
@@ -1759,22 +1852,28 @@ def _print_check_report(ev, path):
             else:
                 mi, mc = "▲", "33"
             print(f"  {c(mc, mi)} {m} (effort={eff}): {score}/6"
-                  + ("（at capacity，判降智）" if oc == "capacity"
+                  + ("（鉴权失效，不计入判定）" if oc == "auth"
+                     else "（at capacity，判降智）" if oc == "capacity"
                      else "（persistent 强度被拒绝，判降智）" if oc == "unsupported"
                      else "（与 luna 同题同错）" if mi == "✕" else ""))
-            if oc in ("unsupported", "capacity"):
+            if oc in ("unsupported", "capacity", "auth"):
                 err = re.sub(r"\s+", " ", str(e.get("error_body") or ""))[:160]
                 if err:
                     print("      " + err)
             qs = e.get("questions") or {}
             for qid, qv in qs.items():
                 lab = _QUESTION_LABELS.get(qid, (qid, qid))[0]
-                mark = "✓" if qv.get("pass") else "✗"
+                if qv.get("pass") is None:
+                    mark, col = "—", "33"
+                elif qv.get("pass"):
+                    mark, col = "✓", "32"
+                else:
+                    mark, col = "✗", "31"
                 line = f"      {mark} {lab}"
-                if not qv.get("pass") and qv.get("answer"):
+                if qv.get("pass") is False and qv.get("answer"):
                     ans = re.sub(r"\s+", " ", str(qv["answer"])).strip()[:80]
                     line += f"  (答: {ans!r})"
-                print(c("32" if qv.get("pass") else "31", line) if color else line)
+                print(c(col, line) if color else line)
     if path:
         print(f"证据: {path}")
     print(c("2", "边界: 单次快照, 测不出间歇性/概率性替换; 指纹样本 <3 为 partial, 无置信分。"))

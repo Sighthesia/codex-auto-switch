@@ -31,6 +31,14 @@ deg = _load("deg_conc", ROOT / "tools" / "degrade-check.py")
 cas.log = lambda *a, **k: None
 cas.DRY_RUN = False
 
+# Keep slot_init from copying multi-GB host runtime releases into /tmp tmpfs.
+import atexit
+import shutil
+_seed_rt = cas.STATE_DIR / "runtime" / "releases" / "0.0.0-testseed"
+_seed_rt.mkdir(parents=True, exist_ok=True)
+(_seed_rt / "placeholder").write_text("seed", encoding="utf-8")
+atexit.register(lambda: shutil.rmtree(_tmp, ignore_errors=True))
+
 # ---- 1. main gate: different slots concurrent, same slot single-flight ----
 cfg = {"degrade_check_min_interval_sec": 0, "degrade_check_max_concurrent": 2}
 g1, skip1 = cas._degrade_gate_acquire(cfg, "t1", key="slot-01")

@@ -108,6 +108,7 @@ DEFAULT_CONFIG = {
     "auto_switch_on_capacity": True,  # switch away when the account is flagged (at capacity)
     "auto_switch_on_degraded": False,  # degraded verdict: mark+disable only; switch only when true
     "pause_on_non_official": True,  # current provider not official (e.g. third-party relay): pause watcher
+    "resume_on_relay_via": "relay",  # manual resume on non-official card: relay (host CODEX_HOME) | slot (GPT account)
     "degrade_check_level": "full",  # legacy preset: latency | audio | fingerprint | full
     "degrade_check_layers": ["audio", "latency", "fingerprint", "capability"],
     "degrade_check_models": [],  # ticked target models; [] = auto newest flagship + luna control
@@ -137,6 +138,10 @@ DEFAULT_CONFIG = {
     # `slot update <id> --no-share-sessions`), after which switches to/from it
     # never copy raw sessions (the destination keeps its own conversations).
     "slot_share_sessions_default": True,
+    # Global single-copy session store: slots with share_sessions=true symlink
+    # codex-home/{sessions,archived_sessions} to shared/ and only insert local
+    # threads rows pointing at one canonical self-contained rollout per thread.
+    "slot_global_session_store": True,
     # Also migrate recently closed threads into the destination on a sharing
     # switch (dest-newer copies win). 0 = no window (all closed threads).
     "slot_migrate_closed_on_switch": True,
@@ -159,7 +164,8 @@ BOOL_KEYS = ("auto_switch", "auto_continue", "restart_daemon", "exit_when_idle",
              "auto_switch_on_limit", "auto_switch_on_capacity",
              "auto_switch_on_degraded", "pause_on_non_official",
              "relogin_no_restart_gui", "slot_migrate_sessions_on_switch",
-             "slot_share_sessions_default", "slot_migrate_closed_on_switch")
+             "slot_share_sessions_default", "slot_global_session_store",
+             "slot_migrate_closed_on_switch")
 DEGRADE_LEVELS = ("latency", "audio", "fingerprint", "full")  # legacy single-choice presets
 # Canonical execution order: audio is the primary (fast, early-stopping)
 # judgment layer, followed by the slower corroborating layers.
@@ -546,6 +552,8 @@ def _valid_value(key, value):
                 or isinstance(value, str))
     if key == "account_backend":
         return value in ("cc-switch", "slot")
+    if key == "resume_on_relay_via":
+        return value in ("relay", "slot")
     if key == "selection":
         return value in SELECTIONS
     if key == "resume_backend":
@@ -689,6 +697,9 @@ _STR = {
         "pol_auto_switch_capacity": "capacity标记时切号",
         "pol_auto_switch_degraded": "降智时切号",
         "pol_pause_non_official": "非官方当前号时暂停",
+        "pol_resume_on_relay_via": "中转时恢复方式",
+        "resume_via_relay": "中转站",
+        "resume_via_slot": "账号槽位",
         "pol_restart_daemon": "重启daemon", "pol_notify": "通知",
         "pol_selection": "选择策略", "pol_resume_backend": "续跑后端", "pol_quota_refresh": "额度刷新模式",
         "pol_tui_live_refresh": "当前账号实时刷新(s)",
@@ -766,9 +777,13 @@ _STR = {
         "archive_reason_legacy": "旧版导入", "archive_reason_manual": "手动归档",
         "archive_reason_tui": "手动归档",
         "archive_note": "静置/归档优先显示静置时间，否则归档/导入时间；已静置为距今时长",
-        "keys_overlay_archive": [("Tab/←→", "切页"), ("↑↓/jk", "滚动"),
+        "keys_overlay_shelved": [("Tab/←→", "切页"), ("↑↓/jk", "选择"),
                                  ("PgUp/PgDn", "翻页"), ("Home/End", "首尾"),
                                  ("Esc/q", "返回")],
+        "keys_overlay_archive": [("Tab/←→", "切页"), ("↑↓/jk", "选择"),
+                                 ("Enter", "放回选中"), ("PgUp/PgDn", "翻页"),
+                                 ("Home/End", "首尾"), ("Esc/q", "返回")],
+        "confirm_unarchive": "放回 {email}？（恢复显示在账号列表，保留原有启用状态） [y/N]",
         "add_hint": "按 Enter 粘贴凭据",
         "add_prompt": "新增账号（邮箱---密码---2FA密钥）: ",
         "add_running": "正在新增账号…（如遇人工验证请在浏览器窗口完成）",
@@ -792,6 +807,7 @@ _STR = {
         "archive_done": "已归档账号：{email}（可用 pool archived 查看 / pool unarchive 恢复）",
         "archive_current": "该账号正在使用中，请先切换到其他账号再归档",
         "archive_undone": "已取消归档：{email}",
+        "archive_restore_failed": "放回失败: {err}",
         "purge_confirm_hint": "真删除需输入完整邮箱确认：{email}",
         "check_now": "按 Enter 检查", "running": "运行中", "stopped": "已停止",
         "scheme_ondemand": "按需(timer)", "scheme_always": "常驻(service)", "scheme_manual": "手动",
@@ -1103,6 +1119,9 @@ _STR = {
         "pol_auto_switch_capacity": "Switch when capacity-flagged",
         "pol_auto_switch_degraded": "Switch when degraded",
         "pol_pause_non_official": "Pause on non-official current",
+        "pol_resume_on_relay_via": "Resume on relay via",
+        "resume_via_relay": "Relay",
+        "resume_via_slot": "Account slot",
         "pol_restart_daemon": "Restart daemon", "pol_notify": "Notify",
         "pol_selection": "Selection", "pol_resume_backend": "Resume backend", "pol_quota_refresh": "Quota refresh",
         "pol_tui_live_refresh": "Live refresh (s)",
@@ -1180,9 +1199,13 @@ _STR = {
         "archive_reason_legacy": "legacy", "archive_reason_manual": "manual",
         "archive_reason_tui": "manual",
         "archive_note": "shelved/archived uses shelve time when set, else archive/import time; idle = age",
-        "keys_overlay_archive": [("Tab/←→", "page"), ("↑↓/jk", "scroll"),
+        "keys_overlay_shelved": [("Tab/←→", "page"), ("↑↓/jk", "select"),
                                  ("PgUp/PgDn", "page"), ("Home/End", "top/bottom"),
                                  ("Esc/q", "back")],
+        "keys_overlay_archive": [("Tab/←→", "page"), ("↑↓/jk", "select"),
+                                 ("Enter", "restore selected"), ("PgUp/PgDn", "page"),
+                                 ("Home/End", "top/bottom"), ("Esc/q", "back")],
+        "confirm_unarchive": "Restore {email}? (shows in the account list again; keeps its enabled state) [y/N]",
         "add_hint": "Enter credential",
         "add_prompt": "Add account (email---password---2FA): ",
         "add_running": "Adding account… (finish any verification in the browser)",
@@ -1206,6 +1229,7 @@ _STR = {
         "archive_done": "Archived: {email} (see pool archived / restore with pool unarchive)",
         "archive_current": "Account in use — switch to another account first",
         "archive_undone": "Unarchived: {email}",
+        "archive_restore_failed": "Restore failed: {err}",
         "purge_confirm_hint": "Type the full email to confirm real deletion: {email}",
         "check_now": "Press Enter to check", "running": "Running", "stopped": "Stopped",
         "scheme_ondemand": "On-demand (timer)", "scheme_always": "Always-on (service)", "scheme_manual": "Manual",
@@ -2085,6 +2109,17 @@ def slot_init(slot_id, email="", account_id="", label="", hostname="", tz="UTC",
         _provision_runtime_releases(_slot_home(slot_id))
     except Exception as e:
         log(f"WARN slot init runtime provision {slot_id}: {type(e).__name__}: {e}")
+    if meta.get("share_sessions"):
+        try:
+            _slot_auto_link_global_sessions(slot_id, CFG if isinstance(CFG, dict) and CFG else load_config())
+        except Exception as e:
+            log(f"WARN slot init global sessions link {slot_id}: {type(e).__name__}: {e}")
+    try:
+        _slot_global_quarantine_stale_rollouts(CFG if isinstance(CFG, dict) and CFG else load_config())
+    except Exception as e:
+        log(f"WARN slot init rollout hygiene {slot_id}: {type(e).__name__}: {e}")
+    if not _slot_home(slot_id).joinpath("sessions").is_symlink():
+        _slot_ensure_dir(_slot_home(slot_id) / "sessions", 0o700)
     return meta
 
 def _slot_allocate_for_email(email):
@@ -2469,7 +2504,9 @@ def _slot_update_meta(slot_id, patch):
         if errs:
             raise ValueError("invalid slot metadata: " + "; ".join(errs))
         _save_slot_meta(slot_id, meta)
-        return meta
+    if isinstance(patch, dict) and patch.get("share_sessions") is False:
+        _slot_unlink_global_sessions(slot_id)
+    return meta
 
 def _slot_share_sessions(slot_id, cfg=None):
     """Effective conversation-sharing flag for a slot.
@@ -2504,6 +2541,1181 @@ def _slot_migration_allowed(src_slot, dst_slot, cfg=None):
     if src_slot in (None, "host"):
         return True
     return _slot_share_sessions(src_slot, cfg)
+
+# ---- Global shared session store (one physical rollout per logical thread) ----
+
+def _shared_sessions_root():
+    return _slots_root() / "shared"
+
+
+def _shared_sessions_dir():
+    return _shared_sessions_root() / "sessions"
+
+
+def _shared_archived_sessions_dir():
+    return _shared_sessions_root() / "archived_sessions"
+
+
+def _shared_dir_for_sub(sub):
+    return (_shared_archived_sessions_dir() if sub == "archived_sessions"
+            else _shared_sessions_dir())
+
+
+def _home_uses_shared_sessions(home):
+    """True when `home/sessions` is a symlink into the shared session store."""
+    sp = Path(home) / "sessions"
+    if not sp.is_symlink():
+        return False
+    try:
+        return os.path.realpath(str(sp)) == os.path.realpath(str(_shared_sessions_dir()))
+    except OSError:
+        return False
+
+
+def _slot_global_store_enabled(slot_id, cfg=None):
+    cfg = cfg if isinstance(cfg, dict) else (CFG or {})
+    if slot_id in (None, "host") or not cfg.get("slot_global_session_store", True):
+        return False
+    return _slot_share_sessions(slot_id, cfg)
+
+
+def _slot_uses_global_store(slot_id, cfg=None):
+    """True when dst slot's sessions can resolve into the shared store cleanly
+    without merging a non-empty private real directory (that is done by the
+    explicit `slot global-sessions --apply` migration)."""
+    if not _slot_global_store_enabled(slot_id, cfg):
+        return False
+    sp = _slot_home(slot_id) / "sessions"
+    if sp.is_symlink():
+        try:
+            return os.path.realpath(str(sp)) == os.path.realpath(str(_shared_sessions_dir()))
+        except OSError:
+            return False
+    if not sp.exists():
+        return True
+    if not sp.is_dir():
+        return False
+    try:
+        return not any(sp.iterdir())
+    except OSError:
+        return False
+
+
+def _slot_link_global_sessions(slot_id, merge=False, stats=None, superseded=None):
+    """Link slot codex-home/{sessions,archived_sessions} to the shared store.
+
+    Non-destructive by default: a non-empty real directory is left untouched
+    unless merge=True (which moves its files into the shared store first).
+    `superseded` is an optional set of resolved source file paths whose
+    canonical replacement is already present in the shared store; those
+    originals are unlinked rather than treated as name conflicts.
+    Returns True when both entries are symlinks to the shared directories.
+    """
+    shome = _slot_home(slot_id)
+    _slot_ensure_dir(shome, 0o700)
+    ok = True
+    for sub in ("sessions", "archived_sessions"):
+        target = _shared_dir_for_sub(sub)
+        _slot_ensure_dir(target, 0o700)
+        p = shome / sub
+        if p.is_symlink():
+            try:
+                if os.path.realpath(str(p)) == os.path.realpath(str(target)):
+                    continue
+            except OSError:
+                pass
+            p.unlink()
+        elif p.exists() or p.is_symlink():
+            if not p.is_dir():
+                bk = _shared_sessions_root() / "replaced-non-dir" / f"{slot_id}-{sub}-{int(time.time())}"
+                _slot_ensure_dir(bk.parent, 0o700)
+                os.replace(str(p), str(bk))
+            else:
+                has_entries = any(p.iterdir())
+                if has_entries:
+                    if not merge:
+                        ok = False
+                        continue
+                    _move_tree_files_into(p, target, slot_id, sub, stats=stats, superseded=superseded)
+                # os.walk(topdown=False) yields deepest dirs first; never sort ascending.
+                for dp, dns, fns in os.walk(str(p), topdown=False):
+                    for name in list(dns) + list(fns):
+                        fp = os.path.join(dp, name)
+                        if os.path.islink(fp):
+                            with contextlib.suppress(OSError):
+                                os.unlink(fp)
+                    for d in dns:
+                        with contextlib.suppress(OSError):
+                            os.rmdir(os.path.join(dp, d))
+                with contextlib.suppress(OSError):
+                    p.rmdir()
+                if p.exists() or p.is_symlink():
+                    ok = False
+                    continue
+        os.symlink(str(target), str(p))
+    return ok
+
+
+def _slot_auto_link_global_sessions(slot_id, cfg=None):
+    if not _slot_global_store_enabled(slot_id, cfg):
+        return False
+    if not _slot_uses_global_store(slot_id, cfg):
+        return False
+    try:
+        return _slot_link_global_sessions(slot_id, merge=False)
+    except Exception as e:
+        log(f"WARN global sessions link {slot_id}: {type(e).__name__}: {e}")
+        return False
+
+
+@contextlib.contextmanager
+def _slot_shared_canon_lock():
+    root = _shared_sessions_root()
+    _slot_ensure_dir(root, 0o700)
+    if fcntl is None:
+        yield
+        return
+    with open(root / "canon.lock", "a+") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def _slot_global_head_clean(path, tid):
+    try:
+        pay = _first_session_meta_payload(path)
+    except OSError:
+        return False
+    if not pay:
+        return False
+    if pay.get("history_base"):
+        return False
+    if str(pay.get("id") or "") != str(tid):
+        return False
+    if any(k in pay for k in SLOT_CREATOR_KEYS):
+        return False
+    return True
+
+
+def _slot_rel_under(home, path):
+    home = Path(home)
+    p = Path(path)
+    try:
+        rp = p.resolve()
+    except OSError:
+        rp = p
+    for sub in ("sessions", "archived_sessions"):
+        try:
+            return sub, rp.relative_to((home / sub).resolve())
+        except Exception:
+            continue
+    # Shared-store path fallback: match against shared dirs directly.
+    for sub in ("sessions", "archived_sessions"):
+        try:
+            return sub, rp.relative_to(_shared_dir_for_sub(sub).resolve())
+        except Exception:
+            continue
+    return "sessions", Path("migrated") / p.name
+
+
+def _slot_global_canon_index_path():
+    return _shared_sessions_root() / "canonical-index.json"
+
+
+def _slot_global_canon_index_load():
+    p = _slot_global_canon_index_path()
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8"))
+        return doc if isinstance(doc, dict) else {}
+    except Exception:
+        return {}
+
+
+def _slot_global_canon_index_save(idx):
+    try:
+        _slot_atomic_write(_slot_global_canon_index_path(),
+                           json.dumps(idx, ensure_ascii=False), 0o600)
+    except Exception as e:
+        log(f"WARN canonical index save: {e}")
+
+
+def _slot_global_rollout_index(src_home):
+    """(rid_idx, head_id_idx) across a source home and the shared store."""
+    idx = {}
+    head_idx = {}
+    roots = []
+    for sub in ("sessions", "archived_sessions"):
+        roots.append(Path(src_home) / sub)
+        roots.append(_shared_dir_for_sub(sub))
+    seen_paths = set()
+    for root in roots:
+        try:
+            rkey = str(root.resolve())
+        except OSError:
+            continue
+        if rkey in seen_paths or not root.exists():
+            continue
+        seen_paths.add(rkey)
+        seen_files = set()
+        for p in root.glob("**/*.jsonl"):
+            rp_f = str(p.resolve())
+            if rp_f in seen_files:
+                continue
+            seen_files.add(rp_f)
+            _t, rid = _rollout_file_ids(p)
+            if rid:
+                idx.setdefault(rid, []).append(p)
+            else:
+                try:
+                    hid = _first_session_meta_payload(p).get("id")
+                except Exception:
+                    hid = None
+                key = str(hid or p.stem)
+                if key:
+                    head_idx.setdefault(key, []).append(p)
+    return idx, head_idx
+
+
+def _slot_global_chain_ranges(src_home, start_path, src_db=None):
+    """Resolve a rollout's history_base lineage into pure read ranges.
+
+    Mirrors the flatten cutoff rules (ordinal first, byte-offset fallback)
+    without writing staging files or touching slot directories. Supports both
+    rollout-id `history_base.thread_id` refs and legacy parent-thread-id refs.
+    Returns list of (path, start_line, end_line_exclusive) root-first.
+    """
+    idx, head_idx = _slot_global_rollout_index(src_home)
+    thread_rows = {}
+    db_p = Path(src_db) if src_db else (Path(src_home) / "state_5.sqlite")
+    if db_p.exists():
+        try:
+            con = sqlite3.connect(f"file:{db_p}?mode=ro", uri=True, timeout=15)
+            try:
+                for r_id, r_rp in con.execute("SELECT id, rollout_path FROM threads").fetchall():
+                    if r_id and r_rp:
+                        thread_rows[str(r_id)] = Path(r_rp)
+            finally:
+                con.close()
+        except Exception:
+            pass
+
+    def _line_count(p):
+        n = 0
+        with open(p, "rb") as fh:
+            for _raw in fh:
+                n += 1
+        return n
+
+    def _lines_within_bytes(p, byte_limit):
+        pos = 0
+        n = 0
+        with open(p, "rb") as fh:
+            for raw in fh:
+                if pos + len(raw) > byte_limit:
+                    raise ValueError("history_base offset not at a line boundary")
+                pos += len(raw)
+                n += 1
+                if pos == byte_limit:
+                    break
+        return n
+
+    ranges = []
+    seen = set()
+
+    def _collect(path, ord_limit, byte_limit):
+        rp = os.path.realpath(str(path))
+        if rp in seen:
+            raise ValueError("lineage cycle")
+        seen.add(rp)
+        m = _first_session_meta_payload(path)
+        h = m.get("history_base") if isinstance(m.get("history_base"), dict) else {}
+        total = _line_count(path)
+        if h and str(h.get("thread_id") or ""):
+            ref = str(h["thread_id"])
+            parents = idx.get(ref) or head_idx.get(ref) or []
+            if not parents and ref in thread_rows:
+                tpath = thread_rows[ref]
+                if not tpath.is_absolute():
+                    tpath = Path(src_home) / tpath
+                if tpath.exists():
+                    parents = [tpath]
+            if not parents:
+                raise ValueError(f"lineage parent missing: {h['thread_id']}")
+            p_ord = h.get("end_ordinal_exclusive")
+            p_byte = h.get("end_byte_offset")
+            parent = _pick_rollout_candidate(
+                parents, cutoff=p_byte if isinstance(p_byte, int) else None)
+            _collect(parent,
+                     p_ord if isinstance(p_ord, int) else None,
+                     p_byte if isinstance(p_byte, int) else None)
+            if ord_limit is not None and isinstance(p_ord, int):
+                take = ord_limit - int(p_ord)
+            elif byte_limit is not None:
+                take = _lines_within_bytes(path, int(byte_limit))
+            else:
+                take = total
+        elif ord_limit is not None:
+            take = int(ord_limit)
+        elif byte_limit is not None:
+            take = _lines_within_bytes(path, int(byte_limit))
+        else:
+            take = total
+        if take < 0 or take > total:
+            raise ValueError(f"lineage segment out of range: take={take} lines={total}")
+        ranges.append((path, 0, take))
+
+    _collect(Path(start_path), None, None)
+    return ranges
+
+
+def _slot_global_write_canonical(src_home, src_path, tid, sub, rel, cfg=None, src_db=None):
+    """Build (once, under caller's canon lock) the canonical self-contained
+    rollout for `tid` in the shared store and return its Path."""
+    src_path = Path(src_path)
+    src_real = src_path.resolve()
+    canon_name = re.sub(r"_[0-9a-fA-F-]{36}(\.jsonl)$", r"\1", src_path.name)
+    if tid not in canon_name:
+        ts = re.match(r"^rollout-(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2})-", src_path.name)
+        ts_tok = ts.group(1) if ts else time.strftime("%Y-%m-%dT%H-%M-%S")
+        canon_name = f"rollout-{ts_tok}-{tid}.jsonl"
+    shared_root = _shared_dir_for_sub(sub)
+    canon_path = shared_root / rel.parent / canon_name
+    rel_canon = canon_path.relative_to(shared_root)
+    key = f"{sub}:{rel_canon.as_posix()}"
+    st = src_path.stat()
+    manifest = _slot_global_canon_index_load()
+    ent = manifest.get(str(tid))
+    if (isinstance(ent, dict)
+            and ent.get("key") == key
+            and ent.get("src_real") == str(src_real)
+            and ent.get("src_mtime_ns") == st.st_mtime_ns
+            and ent.get("src_size") == st.st_size
+            and canon_path.exists()
+            and canon_path.stat().st_size == ent.get("canon_size")
+            and _slot_global_head_clean(canon_path, tid)):
+        return canon_path
+
+    # Fast path: already a clean canonical file in the shared store at its
+    # canonical name -> reuse in place (zero copy, zero rewrite).
+    try:
+        already_shared = (src_real == canon_path.resolve()
+                          or src_real.is_relative_to(_shared_sessions_dir().resolve())
+                          or src_real.is_relative_to(_shared_archived_sessions_dir().resolve()))
+    except Exception:
+        already_shared = False
+    if already_shared and _slot_global_head_clean(src_path, tid):
+        canon_path = src_real
+        rel_canon = canon_path.relative_to(_shared_dir_for_sub(sub))
+
+    else:
+        ranges = _slot_global_chain_ranges(src_home, src_path, src_db=src_db)
+        _slot_ensure_dir(canon_path.parent, 0o700)
+        tmp = canon_path.with_name(f".{canon_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        total_bytes = 0
+        first_bytes = None
+        try:
+            with open(tmp, "wb") as out:
+                for seg_i, (path, start, end) in enumerate(ranges):
+                    eff_start = start if seg_i == 0 else start + 1
+                    with open(path, "rb") as fh:
+                        idx_line = 0
+                        while True:
+                            raw = fh.readline()
+                            if not raw:
+                                break
+                            i = idx_line
+                            idx_line += 1
+                            if i < start:
+                                continue
+                            if i >= end:
+                                break
+                            if not (eff_start <= i < end):
+                                continue
+                            if seg_i == 0 and i == 0:
+                                obj = json.loads(raw.decode("utf-8"), strict=False)
+                                pay = obj.setdefault("payload", {})
+                                pay["id"] = str(tid)
+                                for k in SLOT_CREATOR_KEYS:
+                                    pay.pop(k, None)
+                                pay.pop("history_base", None)
+                                raw = (json.dumps(obj, ensure_ascii=False,
+                                                  separators=(",", ":")) + "\n").encode("utf-8")
+                                first_bytes = raw
+                            else:
+                                try:
+                                    json.loads(raw.decode("utf-8"))
+                                except ValueError:
+                                    # Rare raw control chars inside strings:
+                                    # tolerate via strict=False and re-serialize.
+                                    # A single truncated/corrupt line (never
+                                    # parseable) is skipped, matching Codex's
+                                    # per-line rollout recovery behavior.
+                                    try:
+                                        obj = json.loads(raw.decode("utf-8"), strict=False)
+                                    except ValueError:
+                                        continue
+                                    raw = (json.dumps(obj, ensure_ascii=False,
+                                                      separators=(",", ":")) + "\n").encode("utf-8")
+                            out.write(raw)
+                            total_bytes += len(raw)
+                out.flush()
+                os.fsync(out.fileno())
+            if not first_bytes or total_bytes == 0:
+                raise ValueError("canonical rollout empty")
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, canon_path)
+        except Exception:
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+            raise
+
+    try:
+        cst = canon_path.stat()
+        manifest[str(tid)] = {
+            "key": key, "src_real": str(src_real),
+            "src_mtime_ns": st.st_mtime_ns, "src_size": st.st_size,
+            "canon_size": cst.st_size, "updated_at": int(time.time()),
+        }
+        _slot_global_canon_index_save(manifest)
+    except Exception:
+        pass
+    return canon_path
+
+
+def _slot_global_superset_host_copy(src_home, rp, sub, rel, tid):
+    """(host_path, host_row) when the host-home copy at the same relative
+    rollout path is a strict byte-prefix superset of `rp`, else None.
+
+    A slot-side copy can lag the host (parent thread continued on the
+    host during a relay era); canonicalizing from the slot copy would
+    silently truncate that later history. Prefix equality makes the host
+    copy a strict extension, so preferring it can never lose slot-side
+    turns. Only consulted when the host copy is strictly larger."""
+    try:
+        host_home = Path.home() / ".codex"
+        if str(src_home) == str(host_home):
+            return None
+        hp = host_home / sub / rel
+        if not hp.is_file() or hp.resolve() == Path(rp).resolve():
+            return None
+        if hp.stat().st_size <= Path(rp).stat().st_size:
+            return None
+        with open(rp, "rb") as a, open(hp, "rb") as b:
+            while True:
+                ca = a.read(1 << 20)
+                if not ca:
+                    break
+                if b.read(len(ca)) != ca:
+                    return None
+        hdb = host_home / "state_5.sqlite"
+        if not hdb.exists():
+            return None
+        con = sqlite3.connect(f"file:{hdb}?mode=ro", uri=True, timeout=15)
+        con.row_factory = sqlite3.Row
+        try:
+            hrow = con.execute("SELECT * FROM threads WHERE id=?", (tid,)).fetchone()
+        finally:
+            con.close()
+        if hrow is None:
+            return None
+        return hp, hrow
+    except Exception:
+        return None
+
+def _slot_global_canonical_for_row(src_home, src_db, row, cfg=None):
+    """Canonicalize one source threads row into the shared store.
+    Returns (canon_path, sub, rel_canon)."""
+    tid = str(row["id"])
+    rp = Path(row["rollout_path"])
+    if not rp.is_absolute():
+        rp = Path(src_home) / rp
+    if not rp.exists():
+        raise FileNotFoundError(f"rollout file missing: {rp}")
+    sub = "sessions"
+    if "archived" in row.keys() and row["archived"]:
+        sub = "archived_sessions"
+    _s2, rel = _slot_rel_under(src_home, rp)
+    if _s2 == "archived_sessions":
+        sub = "archived_sessions"
+    _sup = _slot_global_superset_host_copy(src_home, rp, sub, rel, tid)
+    if _sup is not None:
+        rp, row = _sup
+        src_home = Path.home() / ".codex"
+        src_db = src_home / "state_5.sqlite"
+        log(f"slot global canonical {tid[:8]}: host copy is a superset of the slot copy; canonicalizing from host")
+    with _slot_shared_canon_lock():
+        canon_path = _slot_global_write_canonical(src_home, rp, tid, sub, rel, cfg=cfg, src_db=src_db)
+    shared_root = _shared_dir_for_sub(sub)
+    canon_rel = canon_path.relative_to(shared_root)
+    return canon_path, sub, canon_rel
+
+
+def _slot_global_upsert_db_row(db_path, src_row, rollout_path, reset_home=None, reset_proj=True):
+    db_path = Path(db_path)
+    rec = dict(src_row)
+    con0 = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=30)
+    try:
+        cols = [r[1] for r in con0.execute("PRAGMA table_info(threads)").fetchall()]
+    finally:
+        con0.close()
+    rec["rollout_path"] = str(rollout_path)
+    for k in SLOT_CREATOR_KEYS:
+        if k in cols:
+            rec[k] = None
+    keys = [k for k in rec.keys() if k in cols]
+    placeholders = ",".join("?" for _ in keys)
+    con = sqlite3.connect(str(db_path), timeout=30)
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        con.execute(f"INSERT OR REPLACE INTO threads ({','.join(keys)}) VALUES ({placeholders})",
+                    [rec[k] for k in keys])
+        con.commit()
+    except Exception:
+        con.rollback()
+        raise
+    finally:
+        con.close()
+    if reset_proj and reset_home is not None:
+        _slot_reset_thread_projection(Path(reset_home), str(rec["id"]))
+
+
+def _slot_global_converge_other_slots(tid, sub, canon_rel, exclude, cfg=None):
+    """Point other linked slots' existing rows for `tid` at the canonical file."""
+    for other in _slot_ids():
+        if other == exclude or not _slot_global_store_enabled(other, cfg):
+            continue
+        o_home = _slot_home(other)
+        if not _home_uses_shared_sessions(o_home):
+            continue
+        o_db = o_home / "state_5.sqlite"
+        if not o_db.exists():
+            continue
+        try:
+            new_rp = str(o_home / sub / canon_rel)
+            con = sqlite3.connect(str(o_db), timeout=15)
+            try:
+                row = con.execute("SELECT rollout_path FROM threads WHERE id=?", (tid,)).fetchone()
+                if not row:
+                    con.commit()
+                    continue
+                try:
+                    con.execute(
+                        "UPDATE threads SET rollout_path=?, creator_account_id=NULL, "
+                        "creator_user_id=NULL, account_scoped=NULL WHERE id=?",
+                        (new_rp, tid))
+                except sqlite3.OperationalError:
+                    con.execute("UPDATE threads SET rollout_path=? WHERE id=?", (new_rp, tid))
+                con.commit()
+                if row[0] != new_rp:
+                    _slot_reset_thread_projection(o_home, tid)
+            except Exception:
+                con.rollback()
+            finally:
+                con.close()
+        except Exception as e:
+            log(f"WARN global converge {other} {str(tid)[:8]}: {e}")
+
+
+def _slot_global_backup_once(backup_dir, src_db, dst_db, src_slot, dst_slot):
+    if backup_dir is None:
+        backup_dir = _slot_backup_dir("slot-migrate")
+    backup_dir = Path(backup_dir)
+    _slot_ensure_dir(backup_dir, 0o700)
+    marker = backup_dir / f".global-db-backup-{src_slot}-{dst_slot}.done"
+    if not marker.exists():
+        _slot_sqlite_backup(src_db, backup_dir / f"{src_slot}-state_5.sqlite")
+        if dst_db and Path(dst_db).exists():
+            _slot_sqlite_backup(dst_db, backup_dir / f"{dst_slot}-state_5.sqlite")
+        with contextlib.suppress(OSError):
+            marker.write_text("1", encoding="utf-8")
+    return backup_dir
+
+
+def _slot_migrate_session_global(src_slot, dst_slot, session_id, cfg=None, backup_dir=None):
+    """Global-store cross-slot session index: build/reuse one canonical rollout
+    in the shared store and insert only a local threads index row in dst."""
+    cfg = cfg if isinstance(cfg, dict) else (CFG or {})
+    src_home = (Path.home() / ".codex") if src_slot == "host" else _slot_home(src_slot)
+    dst_home = _slot_home(dst_slot)
+    src_db = src_home / "state_5.sqlite"
+    dst_db = dst_home / "state_5.sqlite"
+    result = {"ok": False, "session_id": session_id, "src": src_slot, "dst": dst_slot,
+              "backup_dir": None, "creator_lines_cleaned": 0, "migrated_ids": [],
+              "migrated_rollouts": [], "global_store": True, "orphan": False,
+              "orphan_ids": [], "flattened": {}, "flatten_failed": [],
+              "projection_reset": [], "deduped_rollouts": []}
+    if not src_db.exists():
+        result["error"] = "source state_5.sqlite missing"
+        return result
+    if not dst_db.exists():
+        try:
+            _slot_ensure_state_schema(src_db, dst_db)
+        except Exception as e:
+            result["error"] = f"dst state schema init failed: {e}"
+            return result
+    # Ensure dst resolves into shared store (non-destructive for real dirs).
+    _slot_auto_link_global_sessions(dst_slot, cfg)
+    backup_dir = _slot_global_backup_once(backup_dir, src_db, dst_db, src_slot, dst_slot)
+    result["backup_dir"] = str(backup_dir)
+
+    src_row = None
+    con = sqlite3.connect(f"file:{src_db}?mode=ro", uri=True, timeout=30)
+    con.row_factory = sqlite3.Row
+    try:
+        src_row = con.execute("SELECT * FROM threads WHERE id=?", (session_id,)).fetchone()
+        if src_row is None and src_slot != dst_slot:
+            pass
+    finally:
+        con.close()
+
+    if src_row is None:
+        # Orphan rollout (no source threads row): shared file is already visible
+        # to every linked slot; for an unlinked dst place one CoW copy in shared.
+        found = None
+        root = src_home / "sessions"
+        if root.exists():
+            for p in root.glob(f"**/rollout-*{session_id}*.jsonl"):
+                _t, _r = _rollout_file_ids(p)
+                if _t == session_id or session_id in p.name:
+                    found = p
+                    break
+        if found is None:
+            result["error"] = "session not found in source slot"
+            return result
+        sub = "sessions"
+        rel = found.resolve().relative_to((src_home / "sessions").resolve()) if found.resolve().is_relative_to((src_home / "sessions").resolve()) else Path("migrated") / found.name
+        canon_path = _shared_sessions_dir() / rel
+        with _slot_shared_canon_lock():
+            if not canon_path.exists():
+                smart_copy(found, canon_path)
+        dst_view = (dst_home / sub / canon_path.relative_to(_shared_sessions_dir())) if _home_uses_shared_sessions(dst_home) else canon_path
+        result["orphan"] = True
+        result["orphan_ids"].append(str(session_id))
+        result["migrated_ids"].append(str(session_id))
+        result["rollout_dst"] = str(dst_view)
+        result["ok"] = True
+        return result
+
+    try:
+        canon_path, sub, canon_rel = _slot_global_canonical_for_row(src_home, src_db, src_row, cfg=cfg)
+    except Exception as e:
+        # Fallback: retry source resolution via shared store in case lineage
+        # segments were moved into shared store earlier.
+        result["error"] = f"canonical rollout failed: {type(e).__name__}: {e}"
+        log(f"WARN slot global migrate {src_slot}->{dst_slot} {str(session_id)[:8]}: {result['error']}")
+        return result
+
+    if _home_uses_shared_sessions(dst_home):
+        roll_view = dst_home / sub / canon_rel
+    else:
+        roll_view = canon_path
+    try:
+        upsert_row = src_row
+        if src_slot == "host" and dst_slot != "host":
+            # A relay-era host row carries the relay provider (e.g. custom);
+            # slot threads must resolve to the slot's official provider.
+            rec = dict(src_row)
+            if "model_provider" in rec:
+                rec["model_provider"] = "openai"
+            upsert_row = rec
+        _slot_global_upsert_db_row(dst_db, upsert_row, roll_view, reset_home=dst_home, reset_proj=True)
+    except Exception as e:
+        result["error"] = f"state db import failed: {type(e).__name__}: {e}"
+        return result
+
+    if src_slot != dst_slot and (src_slot == "host" or _slot_global_store_enabled(src_slot, cfg)):
+        _slot_global_converge_other_slots(session_id, sub, canon_rel, exclude=dst_slot, cfg=cfg)
+    result["migrated_ids"].append(str(session_id))
+    result["rollout_dst"] = str(roll_view)
+    result["ok"] = True
+    with contextlib.suppress(OSError):
+        with open(backup_dir / "ledger.jsonl", "a", encoding="utf-8") as lf:
+            lf.write(json.dumps(result, ensure_ascii=False) + "\n")
+    return result
+
+
+def _slot_global_quarantine_stale_rollouts(cfg=None):
+    """Move non-canonical rollout files for indexed threads out of the shared
+    sessions store into shared/quarantine-rollouts/.
+
+    Codex's state DB backfill scans every rollout file and picks one per
+    thread id; a history_base page or an older same-id copy makes it index a
+    truncated conversation (symptom: resume shows only old/partial history).
+    The canonical self-contained file stays in place; unindexed threads (e.g.
+    active side chats) and their files are left untouched. Returns moved count.
+    """
+    idx = _slot_global_canon_index_load()
+    if not isinstance(idx, dict) or not idx:
+        return 0
+    targets = {}
+    for tid, e in idx.items():
+        try:
+            sub, rel = str((e or {}).get("key") or "").split(":", 1)
+            root = _shared_dir_for_sub(sub)
+            t = (root / rel).resolve()
+            if t.exists():
+                targets[str(tid)] = t
+        except Exception:
+            continue
+    if not targets:
+        return 0
+    stale = []
+    for sub in ("sessions", "archived_sessions"):
+        root = _shared_dir_for_sub(sub)
+        if not root.exists():
+            continue
+        for dp, dns, fns in os.walk(root):
+            dns[:] = [d for d in dns if not d.startswith(".")]
+            for fn in fns:
+                if not fn.endswith(".jsonl"):
+                    continue
+                p = Path(dp) / fn
+                try:
+                    with open(p, "rb") as fh:
+                        line = fh.readline(500000)
+                    obj = json.loads(line)
+                    pl = obj.get("payload") or {}
+                    tid = pl.get("id") or pl.get("session_id")
+                    if not tid:
+                        continue
+                    tid = str(tid)
+                    if tid in targets and p.resolve() != targets[tid]:
+                        stale.append((sub, p, tid))
+                except Exception:
+                    continue
+    if not stale:
+        return 0
+    qbase = _shared_sessions_root() / "quarantine-rollouts" / time.strftime("%Y%m%d-%H%M%S")
+    qroot = qbase
+    n = 1
+    while qroot.exists():
+        qroot = Path(str(qbase) + f"-{n}")
+        n += 1
+    manifest = []
+    for sub, p, tid in stale:
+        try:
+            rel = p.relative_to(_shared_dir_for_sub(sub))
+            dst = qroot / sub / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            sz = p.stat().st_size
+            os.replace(p, dst)
+            manifest.append({"tid": tid, "from": str(p), "to": str(dst), "size": sz})
+        except Exception as e:
+            log(f"WARN shared rollout quarantine {p}: {type(e).__name__}: {e}")
+    if not manifest:
+        return 0
+    try:
+        (qroot / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=1),
+                                             encoding="utf-8")
+    except OSError:
+        pass
+    log(f"shared rollout hygiene: moved {len(manifest)} non-canonical duplicate(s) to {qroot}")
+    return len(manifest)
+
+
+def _slot_reconcile_global_rows(slot_id, cfg=None):
+    """Point this slot's threads rows at their canonical shared rollout when
+    a corrupt/stale page or old duplicate path is recorded. Copies the newest
+    healthy row metadata from another slot when available. Returns fixed count."""
+    cfg = cfg if isinstance(cfg, dict) else (CFG or {})
+    if slot_id == "host" or not _slot_uses_global_store(slot_id, cfg):
+        return 0
+    home = _slot_home(slot_id)
+    db = home / "state_5.sqlite"
+    if not db.exists():
+        return 0
+    idx = _slot_global_canon_index_load()
+    if not isinstance(idx, dict) or not idx:
+        return 0
+    targets = {}
+    for tid, e in idx.items():
+        try:
+            sub, rel = str((e or {}).get("key") or "").split(":", 1)
+            t = (_shared_dir_for_sub(sub) / rel).resolve()
+            if t.exists():
+                targets[str(tid)] = (sub, rel, t)
+        except Exception:
+            continue
+    if not targets:
+        return 0
+    try:
+        con = sqlite3.connect(str(db), timeout=20)
+        cols = [r[1] for r in con.execute("PRAGMA table_info(threads)").fetchall()]
+        rows = con.execute("SELECT id, rollout_path FROM threads").fetchall()
+        con.close()
+    except Exception as e:
+        log(f"WARN slot row reconcile {slot_id}: {type(e).__name__}: {e}")
+        return 0
+    bad = []
+    for tid, rp in rows:
+        tid = str(tid)
+        tgt = targets.get(tid)
+        if not tgt:
+            continue
+        try:
+            same = bool(rp) and Path(rp).resolve() == tgt[2]
+        except OSError:
+            same = False
+        if not same:
+            bad.append(tid)
+    if not bad:
+        return 0
+    other_dbs = []
+    for other in _slot_ids():
+        if other == slot_id:
+            continue
+        odb = _slot_home(other) / "state_5.sqlite"
+        if odb.exists():
+            other_dbs.append(odb)
+    fixed = 0
+    for tid in bad:
+        sub, rel, tgt = targets[tid]
+        best = None
+        for odb in other_dbs:
+            try:
+                c2 = sqlite3.connect(f"file:{odb}?mode=ro", uri=True, timeout=10)
+                c2.row_factory = sqlite3.Row
+                r2 = c2.execute("SELECT * FROM threads WHERE id=?", (tid,)).fetchone()
+                c2.close()
+            except Exception:
+                continue
+            if not r2:
+                continue
+            d = dict(r2)
+            rp = d.get("rollout_path") or ""
+            try:
+                if not rp or Path(rp).resolve() != tgt:
+                    continue
+            except OSError:
+                continue
+            if best is None or float(d.get("updated_at_ms") or 0) > float(best.get("updated_at_ms") or 0):
+                best = d
+        new_rp = str(home / sub / rel)
+        if best:
+            rec = {k: best.get(k) for k in cols if k in best}
+            rec["rollout_path"] = new_rp
+            for k in ("creator_account_id", "creator_user_id", "account_scoped"):
+                if k in rec:
+                    rec[k] = None
+        else:
+            try:
+                con = sqlite3.connect(str(db), timeout=20)
+                con.row_factory = sqlite3.Row
+                r0 = con.execute("SELECT * FROM threads WHERE id=?", (tid,)).fetchone()
+                con.close()
+            except Exception:
+                r0 = None
+            if not r0:
+                continue
+            rec = dict(r0)
+            rec["rollout_path"] = new_rp
+        try:
+            _slot_global_upsert_db_row(db, rec, new_rp, reset_home=home, reset_proj=True)
+            fixed += 1
+            log(f"slot {slot_id} row repaired {tid[:8]}: rollout -> {rel}")
+        except Exception as e:
+            log(f"WARN slot row repair {slot_id} {tid[:8]}: {type(e).__name__}: {e}")
+    return fixed
+
+
+def _slot_unlink_global_sessions(slot_id):
+    """Replace shared-store symlinks with fresh empty private directories."""
+    shome = _slot_home(slot_id)
+    for sub in ("sessions", "archived_sessions"):
+        p = shome / sub
+        if p.is_symlink():
+            try:
+                target_real = os.path.realpath(str(p))
+                if target_real.startswith(os.path.realpath(str(_shared_sessions_root())) + os.sep):
+                    p.unlink()
+                    _slot_ensure_dir(p, 0o700)
+            except OSError:
+                pass
+
+
+def _move_tree_files_into(src_root, target_root, owner_label, sub, stats=None, superseded=None):
+    """Move all files from a real `src_root` dir into shared `target_root`.
+
+    Same-filesystem files are renamed atomically (zero data copy). Identical
+    duplicates (sha256 match) or `superseded` originals (canonical copy already
+    in shared) are unlinked once present in the shared store; differing
+    same-name files are preserved under shared/dedupe-conflicts/ rather than
+    overwritten. Never follows directory symlinks.
+    Returns (moved_count, moved_bytes, conflict_count).
+    """
+    src_root = Path(src_root)
+    target_root = Path(target_root)
+    _slot_ensure_dir(target_root, 0o700)
+    moved = bytes_moved = conflicts = 0
+    superseded = superseded or set()
+
+    def _sha(p):
+        h = hashlib.sha256()
+        with open(p, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest()
+
+    for dp, dns, fns in os.walk(str(src_root)):
+        dns[:] = [d for d in dns if not os.path.islink(os.path.join(dp, d))]
+        for fn in fns:
+            f = Path(dp) / fn
+            if f.is_symlink():
+                with contextlib.suppress(OSError):
+                    f.unlink()
+                continue
+            if not f.is_file():
+                continue
+            try:
+                sz = f.stat().st_size
+            except OSError:
+                continue
+            if str(f.resolve()) in superseded:
+                with contextlib.suppress(OSError):
+                    f.unlink()
+                    moved += 1
+                    bytes_moved += sz
+                continue
+            rel = f.relative_to(src_root)
+            dst = target_root / rel
+            _slot_ensure_dir(dst.parent, 0o700)
+            if dst.exists():
+                same = False
+                try:
+                    if dst.stat().st_size == sz:
+                        same = (_sha(dst) == _sha(f))
+                except OSError:
+                    same = False
+                if same:
+                    with contextlib.suppress(OSError):
+                        f.unlink()
+                    moved += 1
+                    bytes_moved += sz
+                    continue
+                cpath = (_shared_sessions_root() / "dedupe-conflicts"
+                         / str(owner_label) / sub / rel)
+                _slot_ensure_dir(cpath.parent, 0o700)
+                try:
+                    os.replace(str(f), str(cpath))
+                except OSError:
+                    shutil.move(str(f), str(cpath))
+                conflicts += 1
+                continue
+            try:
+                os.replace(str(f), str(dst))
+            except OSError:
+                shutil.move(str(f), str(dst))
+            moved += 1
+            bytes_moved += sz
+    if stats is not None:
+        stats["files_moved"] = stats.get("files_moved", 0) + moved
+        stats["bytes_moved"] = stats.get("bytes_moved", 0) + bytes_moved
+        stats["conflicts"] = stats.get("conflicts", 0) + conflicts
+    return moved, bytes_moved, conflicts
+
+
+def _slot_set_threads_rollout_map(db_path, path_map):
+    """Bulk-update threads.rollout_path (+ clear creator cols) in one txn.
+    Returns list of thread ids whose rollout_path actually changed."""
+    if not path_map:
+        return []
+    db_path = Path(db_path)
+    con = sqlite3.connect(str(db_path), timeout=30)
+    try:
+        cols = {r[1] for r in con.execute("PRAGMA table_info(threads)").fetchall()}
+        sets = ["rollout_path=?"]
+        for k in SLOT_CREATOR_KEYS:
+            if k in cols:
+                sets.append(f"{k}=NULL")
+        creator_cols = [k for k in SLOT_CREATOR_KEYS if k in cols]
+        sel_cols = ", ".join(["rollout_path"] + creator_cols)
+        changed = []
+        con.execute("BEGIN IMMEDIATE")
+        for tid, new_rp in path_map.items():
+            row = con.execute(f"SELECT {sel_cols} FROM threads WHERE id=?", (tid,)).fetchone()
+            if row is None:
+                continue
+            dirty = row[0] != str(new_rp) or any(v is not None for v in row[1:])
+            if dirty:
+                con.execute(f"UPDATE threads SET {', '.join(sets)} WHERE id=?",
+                            [str(new_rp), tid])
+                if row[0] != str(new_rp):
+                    changed.append(str(tid))
+        con.commit()
+        return changed
+    except Exception:
+        con.rollback()
+        raise
+    finally:
+        con.close()
+
+
+def slot_global_sessions_plan(cfg=None, slot_filter=None):
+    cfg = cfg if isinstance(cfg, dict) else (CFG or {})
+    out = {"global_store_config": bool(cfg.get("slot_global_session_store", True)),
+           "linked_slots": [], "unlinked_slots": [], "slots": []}
+    for s in _slot_ids():
+        shome = _slot_home(s)
+        share = _slot_share_sessions(s, cfg)
+        linked = _home_uses_shared_sessions(shome)
+        sp = shome / "sessions"
+        files_n = nbytes = 0
+        if sp.is_dir() and not linked:
+            for dp, dns, fns in os.walk(str(sp)):
+                dns[:] = [d for d in dns if not d.startswith(".")]
+                for fn in fns:
+                    if fn.startswith("."):
+                        continue
+                    try:
+                        nbytes += (Path(dp) / fn).stat().st_size
+                        files_n += 1
+                    except OSError:
+                        pass
+        rows = {}
+        try:
+            rows = _slot_thread_rows(shome)
+        except Exception:
+            pass
+        item = {"slot_id": s, "share_sessions": share, "linked": linked,
+                "threads": len(rows), "unlinked_files": files_n,
+                "unlinked_bytes": nbytes}
+        out["slots"].append(item)
+        if share and cfg.get("slot_global_session_store", True):
+            (out["linked_slots"] if linked else out["unlinked_slots"]).append(s)
+    return out
+
+
+def slot_enable_global_sessions(cfg=None, slot_filter=None):
+    """One-shot conversion of existing sharing slots to the global store.
+
+    Stops running slot daemons during conversion and restarts only those that
+    were running beforehand. Never touches share_sessions=False slots or host.
+    """
+    cfg = cfg if isinstance(cfg, dict) else (CFG or load_config())
+    if not cfg.get("slot_global_session_store", True):
+        return {"ok": False, "error": "slot_global_session_store disabled in config"}
+    targets = [s for s in _slot_ids()
+               if _slot_global_store_enabled(s, cfg)
+               and (not slot_filter or s in slot_filter)]
+    summary = {"ok": True, "targets": targets, "converted": [], "threads_indexed": 0,
+               "files_moved": 0, "bytes_moved": 0, "conflicts": 0, "errors": [],
+               "restarted_daemons": []}
+    if not targets:
+        return summary
+    was_running = []
+    for s in _slot_ids():
+        try:
+            if slot_daemon_running(s, cfg) or _slot_proc_pids(s):
+                was_running.append(s)
+        except Exception:
+            pass
+    for s in was_running:
+        try:
+            slot_stop(s, cfg)
+        except Exception as e:
+            summary["errors"].append(f"stop {s}: {e}")
+        if _slot_proc_pids(s):
+            summary["errors"].append(f"slot {s} daemon still running; abort conversion")
+            summary["ok"] = False
+            for rs in was_running:
+                if rs != s:
+                    try:
+                        slot_start(rs, cfg)
+                    except Exception:
+                        pass
+            return summary
+
+    global_tids = set()
+    bulk_backup = None
+    try:
+        for s in targets:
+            s_home = _slot_home(s)
+            s_db = s_home / "state_5.sqlite"
+            try:
+                already_linked = _home_uses_shared_sessions(s_home)
+                rows_list = []
+                if s_db.exists():
+                    if bulk_backup is None:
+                        bulk_backup = _slot_backup_dir("slot-migrate")
+                        summary["backup_dir"] = str(bulk_backup)
+                    _slot_sqlite_backup(s_db, bulk_backup / f"{s}-state_5.sqlite")
+                    con = sqlite3.connect(f"file:{s_db}?mode=ro", uri=True, timeout=30)
+                    con.row_factory = sqlite3.Row
+                    try:
+                        rows_list = [dict(r) for r in con.execute("SELECT * FROM threads").fetchall()]
+                    finally:
+                        con.close()
+                path_map = {}
+                superseded = set()
+                for row in rows_list:
+                    tid = str(row.get("id") or "")
+                    rp_raw = row.get("rollout_path")
+                    if not tid or not rp_raw:
+                        continue
+                    rp = Path(rp_raw)
+                    if not rp.is_absolute():
+                        rp = s_home / rp
+                    try:
+                        # Fast path: already linked and row already resolves to
+                        # a clean self-contained file inside the shared store.
+                        if (already_linked and rp.exists()
+                                and rp.resolve().is_relative_to(_shared_sessions_root().resolve())
+                                and _slot_global_head_clean(rp, tid)):
+                            sub = ("archived_sessions"
+                                   if rp.resolve().is_relative_to(_shared_archived_sessions_dir().resolve())
+                                   else "sessions")
+                            canon_rel = rp.resolve().relative_to(_shared_dir_for_sub(sub).resolve())
+                        else:
+                            canon_path, sub, canon_rel = _slot_global_canonical_for_row(
+                                s_home, s_db, row, cfg=cfg)
+                            if rp.exists():
+                                try:
+                                    if rp.resolve() != canon_path.resolve():
+                                        superseded.add(str(rp.resolve()))
+                                except OSError:
+                                    pass
+                        path_map[tid] = (sub, canon_rel)
+                    except Exception as e:
+                        # Fallback: raw file will be moved into shared store in
+                        # the merge step below; keep its relative path there.
+                        sub, rel = _slot_rel_under(s_home, rp)
+                        path_map[tid] = (sub, rel)
+                        summary["errors"].append(f"{s} {tid[:8]} canon: {e}")
+                # Move remaining raw dirs into shared store and create symlinks.
+                linked_now = _slot_link_global_sessions(s, merge=True, stats=summary, superseded=superseded)
+                global_tids.update(path_map.keys())
+                if not linked_now:
+                    summary["ok"] = False
+                    summary["errors"].append(f"{s}: sessions dir could not be linked cleanly")
+                    continue
+                # Build per-slot rollout_path strings and commit in one txn.
+                rp_map = {}
+                for tid, (sub, canon_rel) in path_map.items():
+                    if linked_now:
+                        rp_map[tid] = str(s_home / sub / canon_rel)
+                    else:
+                        rp_map[tid] = str(_shared_dir_for_sub(sub) / canon_rel)
+                if s_db.exists():
+                    changed = _slot_set_threads_rollout_map(s_db, rp_map)
+                    for tid in changed:
+                        _slot_reset_thread_projection(s_home, tid)
+                summary["threads_indexed"] += len(path_map)
+                summary["converted"].append(s)
+            except Exception as e:
+                summary["ok"] = False
+                summary["errors"].append(f"{s}: {type(e).__name__}: {e}")
+    finally:
+        for rs in was_running:
+            try:
+                if slot_start(rs, cfg):
+                    summary["restarted_daemons"].append(rs)
+            except Exception as e:
+                summary["ok"] = False
+                summary["errors"].append(f"restart {rs}: {type(e).__name__}: {e}")
+    return summary
+
 
 # ---- Slot proxy policy (fail-closed) ----
 
@@ -2573,8 +3785,13 @@ def _slot_bwrap_argv(slot_id, inner_cmd, cfg=None):
     if not mid.exists() or not dbus_dir.exists():
         raise RuntimeError(f"slot {slot_id} machine-id files missing")
     # Keep the persistent slot home writable across restarts.
+    if not _slot_global_store_enabled(slot_id, cfg):
+        _slot_unlink_global_sessions(slot_id)
+    elif not shome.joinpath("sessions").is_symlink():
+        _slot_auto_link_global_sessions(slot_id, cfg)
     for sub in ("sessions",):
-        _slot_ensure_dir(shome / sub, 0o700)
+        if not (shome / sub).is_symlink():
+            _slot_ensure_dir(shome / sub, 0o700)
     env = slot_env(slot_id, cfg)
     argv = [bwrap,
             "--ro-bind", "/", "/",
@@ -2899,7 +4116,7 @@ def _slot_kill_pids(pids, grace=10):
     time.sleep(0.3)
     return not any(_pid_alive(p) for p in pids)
 
-def slot_stop(slot_id, cfg=None, timeout=45):
+def slot_stop(slot_id, cfg=None, timeout=20):
     """Stop this slot's app-server daemon and verify no slot process remains."""
     try:
         _slot_run(slot_id, ["codex", "app-server", "daemon", "stop"], cfg=cfg, timeout=timeout)
@@ -2934,6 +4151,10 @@ def slot_start(slot_id, cfg=None, timeout=60):
     if not (_slot_home(slot_id) / "installation_id").exists():
         _slot_atomic_write(_slot_home(slot_id) / "installation_id", str(uuid.uuid4()) + "\n", 0o600)
     _slot_sync_config(slot_id)
+    if not _slot_global_store_enabled(slot_id, cfg):
+        _slot_unlink_global_sessions(slot_id)
+    elif not (_slot_home(slot_id) / "sessions").is_symlink():
+        _slot_auto_link_global_sessions(slot_id, cfg)
     if slot_daemon_running(slot_id, cfg):
         if _slot_active() == slot_id:
             _slot_publish_host_control(slot_id)
@@ -2962,6 +4183,11 @@ def slot_start(slot_id, cfg=None, timeout=60):
         _provision_runtime_releases(_slot_home(slot_id))
     except Exception as e:
         log(f"WARN slot runtime releases prep {slot_id}: {type(e).__name__}: {e}")
+    try:
+        _slot_global_quarantine_stale_rollouts(cfg)
+        _slot_reconcile_global_rows(slot_id, cfg)
+    except Exception as e:
+        log(f"WARN slot rollout hygiene {slot_id}: {type(e).__name__}: {e}")
     log(f"ACTION slot start {slot_id}")
     _rc = 0
     try:
@@ -3689,14 +4915,60 @@ def _smart_copy_tree(src_dir, dst_dir):
         shutil.rmtree(stage)
     try:
         for f in src_dir.rglob("*"):
-            if f.is_file():
-                smart_copy(f, stage / f.relative_to(src_dir))
+            rel = f.relative_to(src_dir)
+            if f.is_symlink():
+                out = stage / rel
+                out.parent.mkdir(parents=True, exist_ok=True)
+                os.symlink(os.readlink(f), out)
+            elif f.is_file():
+                smart_copy(f, stage / rel)
         stage.mkdir(parents=True, exist_ok=True)
         os.replace(stage, dst_dir)
         return True
     except Exception:
         shutil.rmtree(stage, ignore_errors=True)
         raise
+
+
+def _mirror_tree_symlinks(src_dir, dst_dir):
+    """Mirror symlinks from src_dir into dst_dir, replacing regular files
+    left by older tree copies that dereferenced symlinks. Returns count."""
+    src_dir, dst_dir = Path(src_dir), Path(dst_dir)
+    if not src_dir.is_dir() or not dst_dir.is_dir():
+        return 0
+    fixed = 0
+    try:
+        walker = os.walk(src_dir, followlinks=False)
+        for root, dirs, files in walker:
+            for name in list(dirs) + list(files):
+                sp = Path(root) / name
+                if not sp.is_symlink():
+                    continue
+                rel = sp.relative_to(src_dir)
+                dp = dst_dir / rel
+                try:
+                    target = os.readlink(sp)
+                except OSError:
+                    continue
+                if dp.is_symlink():
+                    try:
+                        if os.readlink(dp) == target:
+                            continue
+                    except OSError:
+                        pass
+                elif dp.is_dir():
+                    continue
+                try:
+                    dp.parent.mkdir(parents=True, exist_ok=True)
+                    if dp.exists() or dp.is_symlink():
+                        dp.unlink()
+                    os.symlink(target, dp)
+                    fixed += 1
+                except OSError as e:
+                    log(f"WARN mirror symlink {dp}: {type(e).__name__}: {e}")
+    except OSError as e:
+        log(f"WARN mirror symlinks {src_dir}: {type(e).__name__}: {e}")
+    return fixed
 
 def _register_runtime_releases(home):
     """Clone any slot-local release versions into the shared runtime repo.
@@ -3710,7 +4982,7 @@ def _register_runtime_releases(home):
     if not src_root.exists():
         return []
     registered = []
-    for ver_dir in sorted(p for p in src_root.iterdir() if p.is_dir()):
+    for ver_dir in sorted(p for p in src_root.iterdir() if p.is_dir() and not p.name.startswith(".")):
         dst_ver = repo / ver_dir.name
         if dst_ver.exists():
             continue
@@ -3723,27 +4995,40 @@ def _register_runtime_releases(home):
 
 def _seed_runtime_repo_from_host():
     repo = _runtime_releases_dir()
+    host_root = _slot_releases_root(Path.home() / ".codex")
     try:
-        if repo.exists() and any(repo.iterdir()):
-            return []
+        if not (repo.exists() and any(repo.iterdir())):
+            return _register_runtime_releases(Path.home() / ".codex")
     except OSError:
         pass
+    # Existing repo: still mirror host symlinks (repairs older tree copies
+    # that dereferenced release symlinks such as `codex -> bin/codex`).
     try:
-        return _register_runtime_releases(Path.home() / ".codex")
+        if host_root.exists():
+            for ver_dir in sorted(p for p in host_root.iterdir()
+                                  if p.is_dir() and not p.name.startswith(".")):
+                dst_ver = repo / ver_dir.name
+                if dst_ver.exists():
+                    _mirror_tree_symlinks(ver_dir, dst_ver)
     except Exception as e:
-        log(f"WARN runtime seed from host: {type(e).__name__}: {e}")
-        return []
+        log(f"WARN runtime symlink repair: {type(e).__name__}: {e}")
+    return []
 
 def _provision_runtime_releases(home):
-    """Clone any runtime-repo release versions missing in this home."""
+    """Clone any runtime-repo release versions missing in this home and
+    repair dereferenced symlinks in already-provisioned releases."""
     repo = _runtime_releases_dir()
     dst_root = _slot_releases_root(home)
     if not repo.exists():
         return []
     provisioned = []
-    for ver_dir in sorted(p for p in repo.iterdir() if p.is_dir()):
+    for ver_dir in sorted(p for p in repo.iterdir() if p.is_dir() and not p.name.startswith(".")):
         dst_ver = dst_root / ver_dir.name
         if dst_ver.exists():
+            try:
+                _mirror_tree_symlinks(ver_dir, dst_ver)
+            except Exception as e:
+                log(f"WARN runtime symlink repair {ver_dir.name}: {type(e).__name__}: {e}")
             continue
         try:
             _smart_copy_tree(ver_dir, dst_ver)
@@ -3829,6 +5114,10 @@ def _slot_strip_creator_rollout(src_path, dst_path, parent_delta=0):
     (changed_lines, byte_delta).
     """
     src_path, dst_path = Path(src_path), Path(dst_path)
+    if os.path.realpath(str(src_path)) == os.path.realpath(str(dst_path)):
+        # Never truncate source when src and dst resolve to the same file
+        # (e.g. both are inside the shared session store via symlinks).
+        return 0, 0
     dst_path.parent.mkdir(parents=True, exist_ok=True)
     changed = 0
     delta_bytes = 0
@@ -3895,7 +5184,7 @@ def _first_session_meta_payload(path):
             if idx >= 5:
                 break
             try:
-                obj = json.loads(raw.decode("utf-8", "ignore"))
+                obj = json.loads(raw.decode("utf-8", "ignore"), strict=False)
             except Exception:
                 break
             if obj.get("type") == "session_meta":
@@ -3979,6 +5268,8 @@ def _slot_quarantine_duplicate_rollouts(home, thread_id, keep=None):
     """
     home = Path(home)
     tid = str(thread_id)
+    if _home_uses_shared_sessions(home):
+        return None, []
     files = []
     for sub in ("sessions", "archived_sessions"):
         root = home / sub
@@ -4103,6 +5394,10 @@ def _slot_flatten_fork_rollout(home, thread_id):
             con.close()
     except Exception as e:
         return False, None, f"state read: {type(e).__name__}: {e}"
+    if _home_uses_shared_sessions(home):
+        # Canonical rollouts in the shared store are produced once via the
+        # pure canonical builder; never mutate shared files here.
+        return True, None, ""
     if not row or not row[0]:
         return False, None, "thread row missing"
     final = Path(row[0])
@@ -4317,6 +5612,8 @@ def _slot_repair_flat_meta_id(home, thread_id):
             con.close()
     except Exception as e:
         return False, False, f"state read: {type(e).__name__}: {e}"
+    if _home_uses_shared_sessions(home):
+        return True, False, ""
     if not row or not row[0]:
         return False, False, "thread row missing"
     path = Path(row[0])
@@ -4359,18 +5656,23 @@ def _slot_repair_flat_meta_id(home, thread_id):
 def slot_migrate_session(src_slot, dst_slot, session_id, cfg=None, backup_dir=None):
     """Copy one closed session (rollout + threads row) into the destination slot.
 
-    Never shares sessions/ or the whole state DB; only the requested session's
+    Global-store destination slots instead only register one canonical shared
+    rollout in their local threads index (no per-slot file copy or rewrite).
+    Legacy non-global destinations never share sessions/ or the whole state DB;
+    only the requested session's
     rollout, its paginated history lineage files (session_meta.history_base
     references a rollout id, i.e. the `_<rollout_id>` filename suffix or the
     thread id for base rollouts) and, for legacy forks, parent threads rows
     are exported with creator_* stripped and history_base byte offsets
     corrected. Lineage ancestor rollout files are copied file-only (no
     threads row), matching Codex's file-based lineage resolution. Returns a
-    result dict. src_slot may be "host" to import from the host ~/.codex
-    (pre-slot era sessions) instead of another slot.
+    result dict. src_slot or dst_slot may be "host" for the host ~/.codex.
     """
+    if dst_slot != "host" and _slot_uses_global_store(dst_slot, cfg):
+        return _slot_migrate_session_global(src_slot, dst_slot, session_id,
+                                            cfg=cfg, backup_dir=backup_dir)
     src_home = (Path.home() / ".codex") if src_slot == "host" else _slot_home(src_slot)
-    dst_home = _slot_home(dst_slot)
+    dst_home = (Path.home() / ".codex") if dst_slot == "host" else _slot_home(dst_slot)
     src_db = src_home / "state_5.sqlite"
     dst_db = dst_home / "state_5.sqlite"
     result = {"ok": False, "session_id": session_id, "src": src_slot,
@@ -5031,7 +6333,11 @@ def _slot_session_catalog(dst_slot=None, cfg=None):
         try:
             _arows = _slot_thread_rows(_ah)
             active_ids |= set(_arows)
-            active_ids |= set(_slot_orphan_rollouts(_ah, rows=_arows))
+            # Only count rowless files as already-active when dst has its own
+            # private sessions dir; in a shared store a rowless file is visible
+            # on disk but absent from dst's `codex resume` DB list until indexed.
+            if not _home_uses_shared_sessions(_ah):
+                active_ids |= set(_slot_orphan_rollouts(_ah, rows=_arows))
         except Exception:
             pass
     best = {}
@@ -5152,9 +6458,10 @@ def _slot_materialize_thread(dst_slot, session_id, cfg=None):
         _orph = _slot_orphan_rollouts(_home, rows=_rows)
     except Exception:
         _rows, _orph = {}, {}
-    if tgt in _rows or tgt in _orph:
-        return {"ok": True, "already": True, "resumable_id": tgt,
-                "session_id": sid, "dst": dst}
+    _row_has_file = bool(tgt in _rows and _rows[tgt][1]
+                         and Path(_rows[tgt][1]).exists())
+    _orph_only = (tgt not in _rows and tgt in _orph
+                  and not _slot_uses_global_store(dst, cfg))
     _cands = []
     nonshare_hit = False
     for src in ["host"] + list(_slot_ids()):
@@ -5170,7 +6477,29 @@ def _slot_materialize_thread(dst_slot, session_id, cfg=None):
             _cands.append((src, mt, _slot_rollout_size_in(src, tgt)))
         else:
             nonshare_hit = True
-    best_src, best_mt = _slot_pick_newest_copy(_cands)
+    # Newest mtime wins: a newer continuation may be a smaller paged segment
+    # (history_base chain) than the destination's already-flattened canonical
+    # file, so the fork-page size heuristic must not apply here.
+    if _cands:
+        _best = max(_cands, key=lambda c: ((c[1] or 0), (c[2] or 0)))
+        best_src, best_mt = _best[0], _best[1]
+    else:
+        best_src, best_mt = None, None
+    if _orph_only:
+        return {"ok": True, "already": True, "resumable_id": tgt,
+                "session_id": sid, "dst": dst}
+    if _row_has_file:
+        # Refresh an existing local index row when a newer allowed source copy
+        # exists (e.g. relay-era host progress written after the slot's copy).
+        _dst_mt = None
+        try:
+            _dst_mt = Path(_rows[tgt][1]).resolve().stat().st_mtime
+        except OSError:
+            _dst_mt = None
+        if (not best_src or best_mt is None or _dst_mt is None
+                or float(best_mt) <= float(_dst_mt) + 0.001):
+            return {"ok": True, "already": True, "resumable_id": tgt,
+                    "session_id": sid, "dst": dst}
     if not best_src:
         return {"ok": False,
                 "error": ("thread only in non-sharing slot" if nonshare_hit
@@ -5597,7 +6926,7 @@ def cmd_slot(args):
     cfg = load_config()
     CFG = cfg
     if not args:
-        print("用法: codex-auto-switch slot init|add|resume|import-host|import-legacy|list|inspect|verify|start|stop|activate|update|sync|prune-backups|dedupe ...", file=sys.stderr)
+        print("用法: codex-auto-switch slot init|add|resume|import-host|import-legacy|list|inspect|verify|start|stop|activate|update|sync|prune-backups|dedupe|global-sessions ...", file=sys.stderr)
         return 2
     cmd = args[0]
     rest = args[1:]
@@ -6022,6 +7351,38 @@ def cmd_slot(args):
                           "deduped_repair": len(_deduped_repair),
                           "failed": _failed}, ensure_ascii=False, indent=1))
         return 0 if not _failed else 1
+    if cmd == "global-sessions":
+        _one = _opt("--slot")
+        _flt = [_one] if _one else None
+        _dry = not _flag("--apply") or _flag("--dry-run")
+        if _dry:
+            _plan = slot_global_sessions_plan(cfg, slot_filter=_flt)
+            _plan["dry_run"] = True
+            if _flag("--json"):
+                print(json.dumps(_plan, ensure_ascii=False, indent=1))
+            else:
+                print(f"全局单份会话库: 配置={'开' if _plan['global_store_config'] else '关'} · "
+                      f"已接入 {len(_plan['linked_slots'])} 槽位 · 待接入 {len(_plan['unlinked_slots'])} 槽位")
+                for _it in _plan["slots"]:
+                    _st = "已接入共享" if _it["linked"] else ("独立(不共享)" if not _it["share_sessions"] else "待转换")
+                    print(f"  {_it['slot_id']:8} {_st:10} 会话索引 {_it['threads']:5} 条 · "
+                          f"本地独立文件 {_it['unlinked_files']} 个 ({_it['unlinked_bytes']/1024**3:.2f} GiB)")
+                if _plan["unlinked_slots"]:
+                    print("（dry-run：加 --apply 执行合并迁移，迁移前会自动停槽位 daemon 并在完成后恢复）")
+            return 0
+        _res = slot_enable_global_sessions(cfg, slot_filter=_flt)
+        if _flag("--json"):
+            print(json.dumps(_res, ensure_ascii=False, indent=1))
+        else:
+            print(f"全局单份会话库迁移: 目标 {len(_res['targets'])} 个 · 已转换 {len(_res['converted'])} 个 · "
+                  f"登记索引 {len(_res['targets'])} 槽位共 {_res['threads_indexed']} 行次 · "
+                  f"文件入共享库 {_res['files_moved']} 个（{_res['bytes_moved']/1024**3:.2f} GiB）· "
+                  f"同名不同内容保全 {_res['conflicts']} 个")
+            if _res["restarted_daemons"]:
+                print("已恢复运行守护进程: " + ", ".join(_res["restarted_daemons"]))
+            for _err in _res["errors"][:10]:
+                print(f"  警告: {_err}")
+        return 0 if _res.get("ok") else 1
     if cmd == "dedupe":
         # Reclaim duplicate bytes: identical large files (rollouts, runtime
         # releases) across homes are replaced by smart_copy clones of one
@@ -6052,7 +7413,9 @@ def cmd_slot(args):
             _roots = [_home / "sessions",
                       _home / "packages" / "app-server-daemon" / "releases"]
             for _r in _roots:
-                if not _r.exists():
+                # A symlinked sessions dir is the shared store, already stored
+                # once physically — never replace shared files via per-slot dedupe.
+                if _r.is_symlink() or not _r.exists():
                     continue
                 for _p in _r.rglob("*"):
                     if not _p.is_file():
@@ -6236,6 +7599,8 @@ def cmd_slot(args):
             patch["share_sessions"] = False
         try:
             meta = _slot_update_meta(sid, patch)
+            if patch.get("share_sessions") is False:
+                _slot_unlink_global_sessions(sid)
         except Exception as e:
             print(f"更新失败: {e}", file=sys.stderr)
             return 1
@@ -8186,7 +9551,9 @@ def _pane_tui_info(pane):
 def _herdr_tui_panes():
     """{pane_id: info} for every Herdr pane currently running an interactive
     Codex TUI, resolved from the pane's foreground process (not Herdr's
-    possibly stale agent_session binding)."""
+    possibly stale agent_session binding). The binding is retained as
+    `agent_session` for plain `codex` launches whose argv names no session;
+    it is only used when argv carries no sid."""
     out = {}
     try:
         d = herdr_json(["pane", "list"])
@@ -8200,18 +9567,25 @@ def _herdr_tui_panes():
         if not info:
             continue
         info["status"] = p.get("agent_status")
+        info["agent_session"] = (p.get("agent_session") or {}).get("value") or ""
         if not info.get("cwd"):
             info["cwd"] = p.get("cwd") or p.get("foreground_cwd") or ""
         out[pane] = info
     return out
 
 def _herdr_pane_for_sid(sid):
-    """Herdr pane hosting a live interactive `codex resume <sid>` TUI, or None."""
+    """Herdr pane hosting a live interactive Codex TUI for `sid`, or None.
+    Foreground argv wins; the Herdr binding is the fallback only for plain
+    `codex` launches (argv sid empty)."""
     sid = str(sid or "")
     if not sid:
         return None
-    for pane, info in _herdr_tui_panes().items():
+    panes = _herdr_tui_panes()
+    for pane, info in panes.items():
         if info.get("sid") == sid:
+            return pane
+    for pane, info in panes.items():
+        if not info.get("sid") and info.get("agent_session") == sid:
             return pane
     return None
 
@@ -8244,9 +9618,9 @@ def pane_status(pane):
     except Exception:
         return {}
 
-def _pane_screen_text(pane):
+def _pane_read_text(pane, source):
     try:
-        r = run(["herdr", "pane", "read", pane, "--source", "detection"], timeout=20)
+        r = run(["herdr", "pane", "read", pane, "--source", source], timeout=20)
         text = r.stdout
         try:
             parsed = json.loads(text)
@@ -8256,6 +9630,151 @@ def _pane_screen_text(pane):
         return text or ""
     except Exception:
         return ""
+
+
+def _pane_screen_text(pane):
+    return _pane_read_text(pane, "detection")
+
+
+def _pane_visible_text(pane):
+    """Current visible screen only (no scrollback), used to detect transient
+    reconnect screens without matching old transcript text."""
+    return _pane_read_text(pane, "visible")
+
+
+RECONNECT_FAIL_MARKERS = (
+    "automatic reconnect failed",
+    "automatic reconnect timed out",
+    "automatic reconnect could not restore",
+    "couldn't reconnect to the app server",
+    "couldn't reconnect to the server",
+    "couldn't reconnect to server",
+    "could not reconnect to the app server",
+    "could not reconnect to the server",
+    "check that the server is running",
+)
+RECONNECT_PROGRESS_MARKERS = (
+    "reconnecting to server",
+    "reconnecting...",
+    "reconnecting…",
+    "reconnecting:",
+)
+
+
+def _pane_reconnect_phase_text(text):
+    """Return 'failed' for a reconnect failure screen, 'reconnecting' for
+    an in-progress Codex reconnect banner, or '' for a normal screen."""
+    low = (text or "").lower().replace("\u2019", "'")
+    norm = " ".join(low.split())
+    if any(m in norm for m in RECONNECT_FAIL_MARKERS):
+        return "failed"
+    if any(m in norm for m in RECONNECT_PROGRESS_MARKERS):
+        return "reconnecting"
+    return ""
+
+
+def _pane_reconnect_phase(pane):
+    return _pane_reconnect_phase_text(_pane_visible_text(pane))
+
+
+SIDE_CHAT_TEXT_MARKERS = (
+    "ask a follow-up question",
+    "editing previous prompts is unavailable in side conversations",
+)
+
+
+def _pane_side_chat_open_text(text):
+    """True when the visible Codex TUI shows an open side conversation pane.
+
+    Markers: the side-chat composer placeholder, side-conversation notices,
+    or the split-pane vertical divider running down most visible rows.
+    Prompts sent into a pane with an open side chat land in its focused
+    composer instead of the main thread, so callers must defer them.
+    """
+    low = (text or "").lower()
+    if any(m in low for m in SIDE_CHAT_TEXT_MARKERS):
+        return True
+    if "side conversation" in low and "not the main thread" in low:
+        return True
+    lines = text.splitlines()
+    if len(lines) < 8:
+        return False
+    try:
+        import unicodedata as _ud
+    except Exception:
+        _ud = None
+    counts = {}
+    for ln in lines:
+        col = 0
+        seen = set()
+        for ch in ln:
+            if ch in "│┃┆┊" and col >= 24 and col not in seen:
+                counts[col] = counts.get(col, 0) + 1
+                seen.add(col)
+            if _ud is not None:
+                w = _ud.east_asian_width(ch)
+                col += 2 if w in ("W", "F") else (0 if _ud.combining(ch) else 1)
+            else:
+                col += 1
+    if counts and max(counts.values()) >= max(8, int(len(lines) * 0.7)):
+        return True
+    return False
+
+
+def _pane_side_chat_open(pane):
+    return _pane_side_chat_open_text(_pane_visible_text(pane))
+
+
+def _pane_agents_panel_open_text(text):
+    """True when the visible Codex screen is the agents Command Center.
+
+    The panel header is rendered on the first visible line (split view:
+    task list left, selected conversation preview right). Herdr prompts
+    sent while it is open can land in the preview composer or list search
+    instead of this pane's main thread.
+    """
+    for line in (text or "").splitlines()[:6]:
+        if "command center" in line.lower():
+            return True
+    return False
+
+
+def _pane_blocked_composer_phase_text(text):
+    """Return 'agents' for the Command Center, 'side' for an open side
+    conversation, or '' when the Herdr prompt can target the main thread."""
+    if _pane_agents_panel_open_text(text):
+        return "agents"
+    if _pane_side_chat_open_text(text):
+        return "side"
+    return ""
+
+
+def _pane_blocked_composer_phase(pane):
+    return _pane_blocked_composer_phase_text(_pane_visible_text(pane))
+
+
+def _queue_thread_message(sid, text, cfg=None):
+    """Queue a prompt onto a thread through the app server, bypassing TUI
+    focus (side chat / agents Command Center). Returns a result with
+    returncode/stdout/stderr. The caller must have already gated the sid
+    to the active backend (thread_info/remap) and excluded fresh handoffs,
+    which need the interactive /new flow."""
+    cfg = cfg if isinstance(cfg, dict) else (CFG or {})
+    sid = str(sid or "").strip()
+    text = str(text or "")
+    if not sid or not text.strip():
+        return type("R", (), {"returncode": 2, "stdout": "", "stderr": "empty thread/message"})()
+    args = ["codex", "queue", "--thread", sid, "--message", text, "--resume"]
+    try:
+        if _is_slot_backend(cfg):
+            act = _slot_active()
+            if not act:
+                return type("R", (), {"returncode": 2, "stdout": "", "stderr": "no active slot"})()
+            return _slot_run(act, args, cfg=cfg, timeout=60)
+        return run([_real_codex_binary()] + args[1:], timeout=60)
+    except Exception as e:
+        return type("R", (), {"returncode": -1, "stdout": "",
+                              "stderr": f"{type(e).__name__}: {e}"})()
 
 def _active_unix_socket_paths():
     """Paths currently registered in /proc/net/unix (bound or connected).
@@ -8552,6 +10071,79 @@ def pane_marker_hit(pane):
     low = _pane_screen_text(pane).lower()
     return any(m in low for m in PANE_MARKERS)
 
+CODEX_COMPOSER_PLACEHOLDERS = (
+    "ask codex to do anything",
+    "ask codex anything",
+    "ask a follow-up question",
+    "type a message",
+)
+
+
+def _pane_composer_has_input(pane):
+    """True when the Codex TUI's visible main-thread composer holds user text.
+
+    A pane whose user is typing a prompt has no active turn (agent_status
+    idle/done), so status alone cannot distinguish it from a finished pane.
+    Reading the visible screen avoids touching or overwriting the composer.
+    """
+    vis = _pane_visible_text(pane)
+    if not vis or _pane_blocked_composer_phase_text(vis):
+        return False
+    for ln in reversed([x.rstrip() for x in vis.splitlines()][-8:]):
+        m = re.match(r"^\s*›\s*(.*)$", ln)
+        if not m:
+            continue
+        body = m.group(1).strip().lower()
+        if not body or body in CODEX_COMPOSER_PLACEHOLDERS:
+            return False
+        return True
+    return False
+
+
+def _pane_limit_dialog_text(text):
+    low = (text or "").lower()
+    return "request a limit increase" in low and ("enter select" in low or "esc back" in low)
+
+
+def pane_limit_dialog(pane):
+    """Live interactive limit dialog (selection prompt), as opposed to a
+    stale limit banner in scrollback: the dialog header plus the
+    enter-select/esc-back footer only render while it is up."""
+    return _pane_limit_dialog_text(_pane_screen_text(pane))
+
+
+def pane_limit_dialog_visible(pane):
+    """Same live-dialog check against the current visible screen only."""
+    return _pane_limit_dialog_text(_pane_visible_text(pane))
+
+
+def _pane_live_session(pane):
+    """Session id of the Codex TUI actually running in `pane`, or ''."""
+    try:
+        info = _herdr_tui_panes().get(pane) or {}
+        return info.get("sid") or info.get("agent_session") or ""
+    except Exception:
+        return ""
+
+
+def _limit_dialog_overrides_rollout(pane, sid, rollout_path):
+    """Whether a live limit dialog may override the rollout tail's verdict.
+
+    A clean completion or manual interrupt is authoritative when the DB row
+    describes the pane's live thread. Only when the DB row demonstrably points
+    at a different session (stale parent rollout / child thread), or the
+    rollout tail has no terminal event, may the dialog override it.
+    """
+    if not pane_limit_dialog_visible(pane):
+        return False
+    if _last_completion_resumable(rollout_path) is True:
+        return True
+    code = _last_completion_code(rollout_path)
+    if code is None:
+        return True
+    live_sid = _pane_live_session(pane)
+    return bool(live_sid and sid and live_sid != sid)
+
 def pane_capacity_hit(pane):
     low = _pane_screen_text(pane).lower()
     return any(m in low for m in CAPACITY_MARKERS)
@@ -8822,6 +10414,81 @@ def _last_completion_resumable(path):
         return False
     return _error_is_resumable(err)
 
+def _last_abort_ts(path):
+    """Epoch of the last turn_aborted in the rollout tail, or None.
+    Falls back to the file mtime when no timestamp parses."""
+    if not path:
+        return None
+    ts = None
+    try:
+        size = os.path.getsize(path)
+        with open(path, "rb") as f:
+            f.seek(max(0, size - 2_000_000))
+            data = f.read()
+    except OSError:
+        return None
+    for raw in data.splitlines():
+        if b"turn_aborted" not in raw:
+            continue
+        try:
+            obj = json.loads(raw)
+        except Exception:
+            continue
+        if obj.get("type") != "event_msg":
+            continue
+        if (obj.get("payload") or {}).get("type") != "turn_aborted":
+            continue
+        ts_raw = str(obj.get("timestamp") or "")
+        try:
+            from datetime import datetime, timezone
+            dt = datetime.fromisoformat(ts_raw.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            ts = dt.timestamp()
+        except Exception:
+            pass
+    if ts is None:
+        try:
+            ts = os.path.getmtime(path)
+        except OSError:
+            ts = None
+    return ts
+
+
+def _interrupted_by_switch(path, st, window_sec=60):
+    """True when the last turn ended turn_aborted inside a recorded switch
+    window (daemon stopped/migrated/restarted), as opposed to a manual
+    interrupt outside any switch. Such aborts are ours to resume."""
+    if not path or _last_completion_code(path) != "interrupted":
+        return False
+    ats = _last_abort_ts(path)
+    if ats is None:
+        return False
+    for sw in (st or {}).get("switch_times") or []:
+        try:
+            sw = float(sw)
+        except (TypeError, ValueError):
+            continue
+        if sw - 5 <= ats <= sw + window_sec:
+            return True
+    return False
+
+
+def _switch_interrupted_sids(sids, st):
+    """Sids from `sids` whose last turn was aborted inside a switch window."""
+    out = set()
+    for sid in sids or ():
+        if not sid:
+            continue
+        try:
+            ti = thread_info(str(sid))
+        except Exception:
+            ti = None
+        if ti and _interrupted_by_switch(ti[0], st):
+            out.add(str(sid))
+    return out
+
+
 def _rollout_turn_active(path):
     """True when the rollout tail shows the last turn started but not yet
     ended (no task_complete/turn_aborted after the last task_started), i.e.
@@ -8867,7 +10534,7 @@ def _busy_tui_pane_sessions():
     stale agent_session binding."""
     out = {}
     for pane, info in _herdr_tui_panes().items():
-        sid = info.get("sid")
+        sid = info.get("sid") or info.get("agent_session") or ""
         if not sid:
             continue
         ti = thread_info(sid)
@@ -8908,6 +10575,48 @@ def _rollout_completion_error_since(path, offset):
         return e if isinstance(e, dict) else {}
     return None
 
+def _rollout_task_started_since(path, offset, since_epoch=0):
+    """True when a task_started event at/after `since_epoch` (wall-clock
+    seconds) appears in `path` at/after byte `offset`. Distinguishes a
+    queued continue prompt that actually started its own turn from mere
+    rollout growth produced by the pre-existing turn it queued behind."""
+    if not path:
+        return False
+    try:
+        size = os.path.getsize(path)
+        off = int(offset or 0)
+        if size < off:
+            return False
+        with open(path, "rb") as f:
+            f.seek(off)
+            data = f.read()
+    except OSError:
+        return False
+    for raw in data.splitlines():
+        if b"task_started" not in raw:
+            continue
+        try:
+            obj = json.loads(raw)
+        except Exception:
+            continue
+        if obj.get("type") != "event_msg":
+            continue
+        if (obj.get("payload") or {}).get("type") != "task_started":
+            continue
+        if since_epoch:
+            ts_raw = str(obj.get("timestamp") or "")
+            try:
+                from datetime import datetime, timezone
+                ts = datetime.fromisoformat(ts_raw.replace("Z", "+00:00"))
+                if ts.tzinfo is None:
+                    ts = ts.replace(tzinfo=timezone.utc)
+                if ts.timestamp() < float(since_epoch) - 5:
+                    continue
+            except Exception:
+                pass
+        return True
+    return False
+
 def _rollout_completion_since(path, offset):
     """Return None if no new turn-ending event; '' for success or a
     manually interrupted turn, or the codex_error_info code for a failed
@@ -8942,7 +10651,43 @@ def _pending_continue_add(st, pane, sid):
                 ent["rollout_size"] = os.path.getsize(ti[0])
             except OSError:
                 pass
+    # Record the rollout tail fingerprint when the entry is created so a
+    # later manual interrupt or clean completion can supersede the retry.
+    # Never refresh the baseline on re-park: that would hide the new terminal.
+    if prev and prev.get("sid") == ent["sid"]:
+        ent["tail_code"] = prev.get("tail_code")
+        ent["tail_size"] = prev.get("tail_size")
+    else:
+        ent["tail_code"] = None
+        ent["tail_size"] = 0
+        if ent["rollout_path"]:
+            ent["tail_code"] = _last_completion_code(ent["rollout_path"])
+            try:
+                ent["tail_size"] = os.path.getsize(ent["rollout_path"])
+            except OSError:
+                pass
     pend[pane] = ent
+
+
+def _pending_continue_superseded(ent, path, st=None):
+    """True when the rollout tail changed since the continue was parked to a
+    clean completion or a manual interrupt, which supersedes the parked retry.
+    A switch-window abort (our own daemon stop) does not supersede it."""
+    if not isinstance(ent, dict) or not path:
+        return False
+    old_code = ent.get("tail_code")
+    if old_code is None:
+        return False
+    new_code = _last_completion_code(path)
+    if new_code == old_code:
+        off = int(ent.get("tail_size") or 0)
+        return (_rollout_completion_error_since(path, off) == {}
+                and not _interrupted_by_switch(path, st))
+    if new_code == "":
+        return True
+    if new_code == "interrupted" and not _interrupted_by_switch(path, st):
+        return True
+    return False
 
 def _pending_continue_drop(st, pane):
     if st:
@@ -8992,13 +10737,38 @@ def retry_pending_continues(st, cfg):
             continue
         ent["last_try"] = now
         try:
+            if _pane_reconnect_phase(pane):
+                log(f"pending continue deferred pane={pane} session={sid[:8]}: pane is reconnecting")
+                continue
+        except Exception:
+            pass
+        try:
             ti = thread_info(sid) if sid else None
         except Exception:
             ti = None
         if ti:
             path = ti[0]
-            if _last_completion_code(path) == "" and not _rollout_turn_active(path):
+            if _pending_continue_superseded(ent, path, st):
+                log(f"pending continue dropped (turn ended since queued) "
+                    f"pane={pane} session={sid[:8]} code={_last_completion_code(path) or 'ok'}")
+                del pend[pane]
+                continue
+            _last_code = _last_completion_code(path)
+            if (_last_code == "" and not _rollout_turn_active(path)
+                    and not _limit_dialog_overrides_rollout(pane, sid, path)
+                    and not pane_marker_hit(pane)):
+                # Dialog/banner exception: the DB row may point at a stale
+                # parent rollout (last turn ok) while the pane's live
+                # thread was blocked on a limit (dialog since dismissed,
+                # banner still visible); the rollout alone must not drop
+                # the retry then. Entries only exist from an evidenced
+                # dispatch, so this cannot resurrect a casually finished
+                # pane whose banner has scrolled away.
                 log(f"pending continue dropped (turn already completed ok) pane={pane} session={sid[:8]}")
+                del pend[pane]
+                continue
+            if _last_code == "interrupted" and not _interrupted_by_switch(path, st):
+                log(f"pending continue dropped (manually interrupted) pane={pane} session={sid[:8]}")
                 del pend[pane]
                 continue
             try:
@@ -9011,16 +10781,25 @@ def retry_pending_continues(st, cfg):
                 ent["rollout_size"] = size
                 ent["rollout_path"] = path
                 continue
-        elif sid and _is_slot_backend(cfg):
+            # A dangling task_started (daemon killed before flushing an
+            # abort) is not a manual interrupt: allow its parked retry,
+            # while a recorded turn_aborted needs switch-window evidence.
+            _dangling = _rollout_turn_active(path) and _last_code != "interrupted"
+            allow = {sid} if sid and (_interrupted_by_switch(path, st) or _dangling) else None
+        else:
+            allow = None
+        if sid and ti is None and _is_slot_backend(cfg):
             # Thread not in the active slot DB (not migrated / wrong slot):
             # dispatch would skip every downstream gate and blind-prompt.
             log(f"pending continue deferred pane={pane} session={sid[:8]}: thread not in active slot DB")
             continue
         _resume_herdr_panes([pane], candidate, "", cfg, st=st,
-                            pane_sessions={pane: sid}, allow_interrupted={sid} if sid else None)
+                            pane_sessions={pane: sid}, allow_interrupted=allow)
 
 def _add_resume_watch(st, kind, pane, sid, email, seen_busy=False,
-                      rollout_path="", rollout_offset=0, prompt="", fresh=False):
+                      rollout_path="", rollout_offset=0, prompt="", fresh=False,
+                      limit_visible=False, queued_via_backend=False,
+                      limit_override=False):
     key = f"{kind}:{sid or pane}"
     watch = st.setdefault("resume_watch", {})
     watch[key] = {
@@ -9035,6 +10814,12 @@ def _add_resume_watch(st, kind, pane, sid, email, seen_busy=False,
         "seen_activity": False,
         "prompt": prompt or "",
         "fresh": bool(fresh),
+        "limit_visible": bool(limit_visible),
+        "limit_override": bool(limit_override),
+        "queued_behind_busy": bool(seen_busy),
+        "queued_via_backend": bool(queued_via_backend),
+        "last_size": int(rollout_offset or 0),
+        "last_grow_ts": time.time(),
     }
     save_state(st)
     log(f"WATCH resume {kind} key={key} busy={bool(seen_busy)} offset={int(rollout_offset or 0)}")
@@ -9068,17 +10853,55 @@ def check_resume_watch(st, cfg):
     pending = st.get("resume_rehit_pending") or {}
     for pkey, p in list(pending.items()):
         psid = p.get("sid") or ""
+        ppane = p.get("pane") or ""
         resumed = bool(psid) and (
             any(w.get("sid") == psid for w in watch.values())
             or psid in (st.get("exec_running") or {})
             or psid in (st.get("exec_pending") or {}))
+        # A switch + daemon reconnect + pending-retry cycle routinely takes
+        # >90s to materialize a watch. While a pending_continue / reconnect
+        # / waiting entry for this session exists, the resume is still in
+        # flight — alerting at 90s cried failure moments before success.
+        _deferred = False
+        if ppane and ppane in (st.get("reconnect_watch") or {}):
+            _deferred = True
+        if not _deferred:
+            for _pc_pane, _pc_ent in (st.get("pending_continue") or {}).items():
+                if not isinstance(_pc_ent, dict):
+                    continue
+                if _pc_pane == ppane and (not psid or not _pc_ent.get("sid")
+                                          or _pc_ent.get("sid") == psid):
+                    _deferred = True
+                    break
+        if not _deferred:
+            _wsess = ((st.get("waiting") or {}).get("sessions") or {})
+            if ppane in _wsess or (psid and psid in _wsess.values()):
+                _deferred = True
         if resumed:
             log(f"resume limit re-hit superseded by re-resume session={psid[:8]}")
             del pending[pkey]
             changed = True
+        elif _deferred:
+            if not p.get("deferred_logged"):
+                p["deferred_logged"] = True
+                changed = True
+                log(f"resume limit re-hit deferred pane={ppane} session={psid[:8]} (resume in flight)")
         elif now - p.get("ts", now) >= 90:
-            _notify_resume_failed(st,
-                                  f"会话 {_session_label(psid, 14)} 续跑再次触发限额\n未能自动恢复，请检查 pane {p.get('pane', '?')}")
+            # Superseded if the user already handled it: latest completed
+            # turn is clean and no turn is active anymore.
+            _handled = False
+            if psid:
+                try:
+                    _ti_h = thread_info(psid)
+                except Exception:
+                    _ti_h = None
+                if _ti_h and _last_completion_code(_ti_h[0]) == "" and not _rollout_turn_active(_ti_h[0]):
+                    _handled = True
+            if _handled:
+                log(f"resume limit re-hit superseded by completed turn session={psid[:8]}")
+            else:
+                _notify_resume_failed(st,
+                                      f"会话 {_session_label(psid, 14)} 续跑再次触发限额\n未能自动恢复，请检查 pane {ppane or '?'}")
             del pending[pkey]
             changed = True
     if pending:
@@ -9091,13 +10914,30 @@ def check_resume_watch(st, cfg):
             del watch[key]
             changed = True
             continue
+        if _pane_composer_has_input(pane):
+            # User is typing in this pane: pause watch actions (resend,
+            # dialog dismiss, backend queue, failure notice) so nothing
+            # lands on top of their input.
+            continue
         st_info = pane_status(pane)
         status = st_info.get("agent_status")
         busy = status not in ("idle", "done", "blocked", None, "")
         started = w.get("started", now)
+        try:
+            _blocked_phase = _pane_blocked_composer_phase(pane)
+        except Exception:
+            _blocked_phase = ""
         if w.get("fresh"):
             # Fresh-session handoff: there is no migrated thread/rollout to
             # watch. Track only pane busy/idle transitions and retry once.
+            if _blocked_phase:
+                if not w.get("blocked_paused"):
+                    w["blocked_paused"] = True
+                    changed = True
+                    log(f"resume fresh watch paused pane={pane} ({_blocked_phase} panel open)")
+                continue
+            if w.pop("blocked_paused", None) is not None or w.pop("side_chat_paused", None) is not None:
+                changed = True
             if busy and not w.get("seen_busy"):
                 w["seen_busy"] = True
                 changed = True
@@ -9158,11 +10998,53 @@ def check_resume_watch(st, cfg):
                 _msg = str(err.get("message") or "")[:80]
                 _notify_resume_failed(st,
                                       f"会话 {_session_label(w.get('sid'), 14)} 续跑以错误结束（{code or _msg}）\n请检查 pane {pane} 后手动继续")
+            elif (w.get("prompt") and w.get("sid")
+                    and _interrupted_by_switch(rpath, st)):
+                # Our resumed turn was cut by a switch daemon stop
+                # (turn_aborted inside the switch window), not finished:
+                # park for pending-retry instead of reporting done.
+                log(f"WARN resume turn aborted by switch pane={pane} "
+                    f"session={(w.get('sid') or '')[:8]}; parking for retry")
+                _pending_continue_add(st, pane, w.get("sid") or "")
+            elif (w.get("prompt") and w.get("sid")
+                    and not _rollout_task_started_since(rpath, roff, started)):
+                # Clean/aborted completion of the turn our prompt queued
+                # behind, with no new turn ever started: the TUI may have
+                # discarded the queued prompt on daemon reconnect. Park
+                # for pending-retry instead of reporting done (its gate
+                # drops the entry if the session completed ok meanwhile).
+                log(f"WARN resume completion was pre-existing turn pane={pane} "
+                    f"session={(w.get('sid') or '')[:8]}; prompt never started, parking for retry")
+                _pending_continue_add(st, pane, w.get("sid") or "")
             else:
                 _notify_resume_done(w)
             del watch[key]
             changed = True
             continue
+        if _blocked_phase:
+            # Agents Command Center / side chat steals the composer and
+            # Herdr's pane status then reflects the panel/preview, not the
+            # watched main turn: don't resend/settle/expire via the pane.
+            # The rollout completion above still closes the watch. If our
+            # prompt never started a turn, queue it once onto the main
+            # thread through the app server (focus-independent).
+            if (w.get("prompt") and w.get("sid") and not w.get("queued_via_backend")
+                    and not _rollout_task_started_since(rpath, roff, started)):
+                w["queued_via_backend"] = True
+                changed = True
+                if DRY_RUN:
+                    log(f"DRY-RUN would queue resume prompt pane={pane} session={w['sid'][:8]} ({_blocked_phase} panel)")
+                else:
+                    _qr = _queue_thread_message(w.get("sid") or "", w.get("prompt") or "", cfg)
+                    log(f"resume backend queue pane={pane} session={w['sid'][:8]} "
+                        f"rc={getattr(_qr, 'returncode', -1)} ({_blocked_phase} panel)")
+            if not w.get("blocked_paused"):
+                w["blocked_paused"] = True
+                changed = True
+                log(f"resume watch paused pane={pane} session={(w.get('sid') or '')[:8]} ({_blocked_phase} panel open)")
+            continue
+        if w.pop("blocked_paused", None) is not None or w.pop("side_chat_paused", None) is not None:
+            changed = True
         activity = False
         try:
             activity = os.path.getsize(rpath) > roff if rpath else False
@@ -9176,6 +11058,31 @@ def check_resume_watch(st, cfg):
             w["seen_activity"] = True
             changed = True
             log(f"resume activity pane={pane} session={(w.get('sid') or '')[:8]}")
+        try:
+            _cur_size = os.path.getsize(rpath) if rpath else roff
+        except OSError:
+            _cur_size = int(w.get("last_size", roff) or roff)
+        if _cur_size != int(w.get("last_size", roff) or roff):
+            w["last_size"] = _cur_size
+            w["last_grow_ts"] = now
+            changed = True
+        # Wedged queued prompt: sent behind a busy turn that died with the
+        # old daemon, the pane stays "working" but the rollout stops
+        # growing and our turn never starts. Park for pending-retry (its
+        # settle path Escapes the wedged client) instead of waiting out
+        # the 4h timeout. Guarded to prompts queued behind a busy pane
+        # whose own turn never started, so a legitimately running new
+        # turn (task_started since) or long tool call in it is untouched.
+        if (busy and w.get("queued_behind_busy") and w.get("prompt") and w.get("sid")
+                and now - started >= 300
+                and now - float(w.get("last_grow_ts", started)) >= 300
+                and not _rollout_task_started_since(rpath, roff, started)):
+            log(f"WARN resume queued prompt wedged pane={pane} "
+                f"session={(w.get('sid') or '')[:8]} dt={now - started:.0f}s; parking for retry")
+            _pending_continue_add(st, pane, w.get("sid") or "")
+            del watch[key]
+            changed = True
+            continue
         # Idle settle: a resumed turn whose task_complete cannot be read from
         # the watched rollout (transcript moved to a new rollout file after
         # migrate/flatten, compaction, etc.) would otherwise stay "resuming"
@@ -9191,6 +11098,30 @@ def check_resume_watch(st, cfg):
             elif now - float(w["idle_since"]) >= 8:
                 log(f"resume done pane={pane} session={(w.get('sid') or '')[:8]} "
                     f"via idle status={status} dt={now - started:.0f}s")
+                # A prompt merely queued behind the previous turn (busy at
+                # send time) can be discarded by the TUI when it reconnects
+                # to the new daemon: rollout growth/activity then came from
+                # the old turn, not ours. If no new turn ever started, park
+                # the continue for the pending-retry path instead of
+                # silently dropping it here.
+                # Also park when our resumed turn did start but the rollout
+                # tail still shows a dangling task_started with no terminal
+                # event: the daemon was stopped/killed mid-turn (e.g. a
+                # switch rollback), so the pane going idle means the client
+                # lost the turn, not that it completed.
+                _dangling_cut = False
+                if w.get("prompt") and w.get("sid") and rpath:
+                    try:
+                        _dangling_cut = (_rollout_completion_error_since(rpath, roff) is None
+                                         and _rollout_turn_active(rpath))
+                    except Exception:
+                        _dangling_cut = False
+                if (w.get("prompt") and w.get("sid")
+                        and (_dangling_cut
+                             or not _rollout_task_started_since(rpath, roff, started))):
+                    log(f"WARN resume turn cut off pane={pane} "
+                        f"session={(w.get('sid') or '')[:8]} dangling={int(_dangling_cut)}; parking for retry")
+                    _pending_continue_add(st, pane, w.get("sid") or "")
                 del watch[key]
                 changed = True
                 continue
@@ -9200,7 +11131,8 @@ def check_resume_watch(st, cfg):
                 # Final gate before any resend: never continue a session
                 # whose last completed turn is known not to be a usage
                 # limit (e.g. the user resumed and finished it meanwhile).
-                if _last_completion_resumable(rpath) is False:
+                if (_last_completion_resumable(rpath) is False
+                        and not w.get("limit_override", w.get("limit_visible", False))):
                     _last_r = _last_completion_code(rpath) if rpath else None
                     log(f"SKIP resume resend pane={pane} session={(w.get('sid') or '')[:8]} last completion code={_last_r or 'ok'} not resumable")
                     del watch[key]
@@ -9911,8 +11843,341 @@ def rollback_sessions(backup_dir):
     print(f"回滚完成: 恢复 {restored} 个文件、state 库已还原（{backup_dir}）。重启 Codex 后生效。")
     return 0
 
+def _resume_catalog(cfg):
+    """Resume-search rows across all accounts/slots (mirror of TUI Sessions)."""
+    if _is_slot_backend(cfg):
+        try:
+            return _slot_session_catalog(_slot_active(), cfg)
+        except Exception as e:
+            log(f"WARN resume catalog: {type(e).__name__}: {e}")
+            return []
+    return list_sessions(limit=0) or []
+
+
+def _host_model_provider(home=None):
+    """model_provider from host config.toml (default "openai")."""
+    home = Path(home) if home else (Path.home() / ".codex")
+    cfg_path = home / "config.toml"
+    try:
+        import tomllib
+        with open(cfg_path, "rb") as f:
+            data = tomllib.load(f)
+        mp = data.get("model_provider")
+        if isinstance(mp, str) and mp.strip():
+            return mp.strip()
+    except Exception:
+        try:
+            text = cfg_path.read_text(encoding="utf-8", errors="replace")
+            for line in text.splitlines():
+                s = line.strip()
+                if s.startswith("["):
+                    break
+                if s.startswith("model_provider") and "=" in s:
+                    val = s.split("=", 1)[1].strip().strip('"').strip("'")
+                    if val:
+                        return val
+        except Exception:
+            pass
+    return "openai"
+
+
+def _set_thread_model_provider(db_path, session_id, provider):
+    db_path = Path(db_path)
+    if not provider or not db_path.exists():
+        return False
+    con = sqlite3.connect(str(db_path))
+    try:
+        cols = {r[1] for r in con.execute("PRAGMA table_info(threads)")}
+        if "model_provider" not in cols:
+            return False
+        con.execute("UPDATE threads SET model_provider=? WHERE id=?",
+                    (provider, session_id))
+        con.commit()
+        return True
+    finally:
+        con.close()
+
+
+def _slot_materialize_host_thread(session_id, cfg=None):
+    """Materialize freshest complete copy of a thread into host ~/.codex and
+    bind its threads row to the host's current model_provider (Codex refuses
+    changing provider on resume otherwise). Never moves/deletes slot files."""
+    cfg = cfg if isinstance(cfg, dict) else (CFG or load_config())
+    sid = str(session_id or "").strip()
+    home = Path.home() / ".codex"
+    db = home / "state_5.sqlite"
+    provider = _host_model_provider(home)
+    try:
+        tgt = _slot_resumable_target(sid) or sid
+    except Exception:
+        tgt = sid
+    cands = []
+    for src in ["host"] + list(_slot_ids()):
+        try:
+            if src != "host" and not _slot_migration_allowed(src, "host", cfg):
+                continue
+            mt = _slot_rollout_mtime_in(src, tgt)
+            if mt is None and tgt != sid:
+                mt = _slot_rollout_mtime_in(src, sid)
+        except Exception:
+            mt = None
+        if mt is not None:
+            cands.append((src, mt, _slot_rollout_size_in(src, tgt)))
+    best_src, _ = _slot_pick_newest_copy(cands)
+
+    def _host_row_ok():
+        rows = _slot_thread_rows(home)
+        return rows.get(tgt) if rows.get(tgt) and rows.get(tgt)[1] and Path(rows[tgt][1]).exists() else None
+
+    if best_src == "host" and _host_row_ok():
+        _set_thread_model_provider(db, tgt, provider)
+        return {"ok": True, "already": True, "resumable_id": tgt,
+                "rollout_path": str(_host_row_ok()[1]), "provider": provider}
+
+    # Prefer a real slot row when host only has a stale/missing row or rowless file
+    slot_cands = [c for c in cands if c[0] != "host"]
+    src, _ = _slot_pick_newest_copy(slot_cands)
+    if not src:
+        if best_src == "host":
+            # Host file exists (or is best) but no row yet: ensure row binding.
+            if _host_row_ok():
+                _set_thread_model_provider(db, tgt, provider)
+                return {"ok": True, "already": True, "resumable_id": tgt,
+                        "rollout_path": str(_host_row_ok()[1]), "provider": provider}
+        return {"ok": False, "error": "thread not found in any slot",
+                "resumable_id": tgt, "provider": provider}
+    res = slot_migrate_session(src, "host", tgt, cfg=cfg) or {}
+    res = dict(res)
+    res["resumable_id"] = tgt
+    res["provider"] = provider
+    if res.get("ok"):
+        _set_thread_model_provider(db, tgt, provider)
+        rpath = res.get("rollout_dst")
+        if not rpath or not Path(rpath).exists():
+            row = _host_row_ok()
+            rpath = row[1] if row else None
+        res["rollout_path"] = rpath
+        if not rpath:
+            res["ok"] = False
+            res["error"] = "host rollout missing after materialize"
+    return res
+
+
+def _resolve_resume_hit(sel, cfg):
+    """Return unique catalog row for sel (exact id > prefix > title) or None."""
+    sel = str(sel or "").strip()
+    if not sel:
+        return None, []
+    rows = _resume_catalog(cfg)
+    exact = [r for r in rows if r.get("id") == sel]
+    if len(exact) == 1:
+        return exact[0], rows
+    matches = [r for r in rows if str(r.get("id") or "").startswith(sel)
+               or sel.lower() in " ".join(str(r.get(k) or "") for k in (
+                   "title", "display_title", "first_user_message", "cwd")).lower()]
+    if len(matches) == 1:
+        return matches[0], rows
+    return None, matches
+
+
+def _codex_resume_launch(session_id, cfg=None, source_slot=None, via=None, extra=None):
+    """Return (env, argv, origin) to launch `codex resume <session_id>` seamlessly.
+
+    Official mode: materialize into the active slot and run plain `codex resume`
+    against its published daemon. Relay pause (non-official CC Switch card +
+    pause_on_non_official): `via="relay"` (default, config resume_on_relay_via)
+    materializes the thread into host ~/.codex, binds threads.model_provider to
+    the relay provider, and resumes natively on the relay; if that fails or
+    via="slot" (config resume_on_relay_via="slot"), launches directly from the
+    slot with the freshest complete copy using its auth.json and --no-daemon.
+    """
+    cfg = cfg if isinstance(cfg, dict) else (CFG or load_config())
+    sid = str(session_id or "").strip()
+    extra = list(extra or [])
+    if not sid:
+        return {}, ["codex", "resume"] + extra, None
+    if not _is_slot_backend(cfg):
+        return {}, ["codex", "resume", sid] + extra, None
+    try:
+        tgt = _slot_resumable_target(sid) or sid
+    except Exception:
+        tgt = sid
+    if _non_official_pause_active(cfg):
+        mode = via or cfg.get("resume_on_relay_via") or "relay"
+        if mode == "relay":
+            try:
+                res = _slot_materialize_host_thread(tgt, cfg)
+            except Exception as e:
+                res = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+            if res and res.get("ok"):
+                env = dict(os.environ)
+                env["CODEX_HOME"] = str(Path.home() / ".codex")
+                return env, ["codex", "resume", tgt] + extra, f"relay:{res.get('provider') or ''}"
+            log(f"WARN relay resume materialize failed, falling back to slot: "
+                f"{(res or {}).get('error')}")
+        # Slot mode must use a slot's own auth.json (official GPT account),
+        # so prefer slot copies over the host copy (which points at the relay).
+        for known in (list(_slot_ids()), ["host"]):
+            cands = []
+            for _src in known:
+                try:
+                    _mt = _slot_rollout_mtime_in(_src, tgt)
+                    if _mt is None and tgt != sid:
+                        _mt = _slot_rollout_mtime_in(_src, sid)
+                except Exception:
+                    _mt = None
+                if _mt is not None:
+                    cands.append((_src, _mt, _slot_rollout_size_in(_src, tgt)))
+            src, _ = _slot_pick_newest_copy(cands)
+            if not src and source_slot in known:
+                src = source_slot
+            if src:
+                break
+        if src and src != "host":
+            env = dict(os.environ)
+            env["CODEX_HOME"] = str(_slot_home(src))
+            return env, ["codex", "resume", "--no-daemon", tgt] + extra, f"slot:{src}"
+        if src == "host":
+            env = dict(os.environ)
+            env["CODEX_HOME"] = str(Path.home() / ".codex")
+            return env, ["codex", "resume", "--no-daemon", tgt] + extra, "host"
+        return {}, ["codex", "resume", tgt] + extra, None
+    act = _slot_active()
+    if act and cfg.get("slot_migrate_sessions_on_switch", True):
+        try:
+            _slot_materialize_thread(act, tgt, cfg)
+        except Exception as e:
+            log(f"WARN resume materialize: {type(e).__name__}: {e}")
+    return {}, ["codex", "resume", tgt] + extra, act
+
+
+def _real_codex_binary():
+    """Locate the real codex binary, skipping our ~/.local/bin/codex shim."""
+    ov = os.environ.get("CODEX_AUTO_SWITCH_REAL_CODEX")
+    if ov and os.path.isfile(ov) and os.access(ov, os.X_OK):
+        return ov
+    shim = (Path.home() / ".local" / "bin" / "codex").resolve()
+    self_py = Path(__file__).resolve() if "__file__" in globals() else None
+    for d in (os.environ.get("PATH") or "").split(os.pathsep):
+        if not d:
+            continue
+        p = Path(d) / "codex"
+        try:
+            rp = p.resolve()
+            if rp in (shim, self_py):
+                continue
+            if p.is_file() and os.access(p, os.X_OK):
+                return str(p)
+        except OSError:
+            continue
+    for cand in ("/usr/bin/codex", "/usr/local/bin/codex", "/opt/openai-codex/bin/codex"):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return "codex"
+
+
+def _exec_codex_resume(env, argv):
+    real = _real_codex_binary()
+    merged = dict(os.environ)
+    if env:
+        merged.update(env)
+    merged["CODEX_AUTO_SWITCH_SHIM_ACTIVE"] = "1"
+    os.execve(real, [real] + list(argv[1:]), merged)
+
+
+_SHIM_RESUME_OPTS_WITH_VALUE = {
+    "-c", "--config", "--enable", "--disable", "-i", "--image", "-C", "--cd",
+    "--add-dir", "-a", "--ask-for-approval", "--remote", "--remote-auth-token-env",
+    "--env", "-m", "--model",
+}
+
+
+def cmd_codex_shim(args):
+    """Entry behind ~/.local/bin/codex: intercepts only `codex resume <id>` so
+    official-pool threads transparently resume on the current CC Switch relay
+    (default) or a managed slot GPT account; everything else passes through."""
+    real = _real_codex_binary()
+    args = list(args)
+
+    def _passthrough():
+        os.execve(real, [real] + args, dict(os.environ))
+        return 0
+
+    if (os.environ.get("CODEX_AUTO_SWITCH_CODEX_SHIM") == "0"
+            or os.environ.get("CODEX_AUTO_SWITCH_SHIM_ACTIVE") == "1"):
+        return _passthrough()
+    if not args or args[0] != "resume":
+        return _passthrough()
+    tail = args[1:]
+    if "--last" in tail or "--cloud" in tail or "--remote" in tail:
+        return _passthrough()
+    via = None
+    sel = None
+    extra = []
+    i = 0
+    while i < len(tail):
+        a = tail[i]
+        if a == "--via" and i + 1 < len(tail):
+            via = tail[i + 1]
+            i += 2
+            continue
+        if a.startswith("--via="):
+            via = a.split("=", 1)[1]
+            i += 1
+            continue
+        if a in _SHIM_RESUME_OPTS_WITH_VALUE and i + 1 < len(tail):
+            extra.extend([a, tail[i + 1]])
+            i += 2
+            continue
+        if a.startswith("-"):
+            extra.append(a)
+            i += 1
+            continue
+        if sel is None:
+            sel = a
+        else:
+            extra.append(a)
+        i += 1
+    if not sel:
+        return _passthrough()
+    cfg = load_config()
+    hit, matches = _resolve_resume_hit(sel, cfg)
+    if hit is None:
+        # Unknown to slot catalog or ambiguous: leave native codex behavior intact.
+        return _passthrough()
+    tid = hit.get("resumable_id") or hit["id"]
+    env, argv, origin = _codex_resume_launch(tid, cfg, hit.get("source_slot"),
+                                             via=via, extra=extra)
+    if os.environ.get("CODEX_AUTO_SWITCH_SHIM_DRY_RUN") == "1":
+        print(json.dumps({"real": real, "argv": argv, "origin": origin,
+                          "CODEX_HOME": (env or {}).get("CODEX_HOME") or ""},
+                         ensure_ascii=False))
+        return 0
+    merged = dict(os.environ)
+    if env:
+        merged.update(env)
+    merged["CODEX_AUTO_SWITCH_SHIM_ACTIVE"] = "1"
+    os.execve(real, [real] + list(argv[1:]), merged)
+    return 0
+
+
 def cmd_sessions(args):
     cfg = load_config()
+    via = None
+    _clean = []
+    _i = 0
+    while _i < len(args):
+        if args[_i] == "--via" and _i + 1 < len(args):
+            via = args[_i + 1]
+            _i += 2
+            continue
+        if args[_i].startswith("--via="):
+            via = args[_i].split("=", 1)[1]
+            _i += 1
+            continue
+        _clean.append(args[_i])
+        _i += 1
+    args = _clean
     if not args or args[0] == "list" or args[0].startswith("--"):
         search = account = None
         limit = 30
@@ -9945,22 +12210,22 @@ def cmd_sessions(args):
     if args[0] == "resume" and len(args) >= 2:
         sel = args[1]
         dry = "--dry-run" in args
-        rows = list_sessions(limit=0) or []
-        matches = [r for r in rows if r["id"] == sel or r["id"].startswith(sel)
-                   or sel.lower() in (r["title"] or "").lower()]
-        if not matches:
+        hit, matches = _resolve_resume_hit(sel, cfg)
+        if hit is None and not matches:
             print(f"未找到 session: {sel}（先用 sessions list 搜索）", file=sys.stderr)
             return 2
-        if len(matches) > 1:
+        if hit is None:
             print("匹配不唯一，缩小范围:", file=sys.stderr)
             for r in matches[:10]:
-                print(f"  {r['id']}  {(r['title'] or '')[:50]}", file=sys.stderr)
+                print(f"  {r['id']}  {(r.get('display_title') or r.get('title') or '')[:50]}", file=sys.stderr)
             return 2
-        tid = matches[0]["id"]
-        print(f"codex resume {tid}" + ("" if dry else ""))
+        tid = hit.get("resumable_id") or hit["id"]
+        env, argv, origin = _codex_resume_launch(tid, cfg, hit.get("source_slot"), via=via)
+        note = f"  # {origin or ''}" + (f" CODEX_HOME={env['CODEX_HOME']}" if env.get("CODEX_HOME") else "")
+        print(" ".join(argv) + note)
         if dry:
             return 0
-        os.execvp("codex", ["codex", "resume", tid])
+        _exec_codex_resume(env, argv)
         return 0
     if args[0] == "merge":
         dry = "--dry-run" in args
@@ -9972,7 +12237,7 @@ def cmd_sessions(args):
     if args[0] == "rollback" and len(args) >= 2:
         return rollback_sessions(args[1])
     print("用法: codex-auto-switch sessions [list] [--search 文本] [--account 选择器] [--limit N] [--json]\n"
-          "      codex-auto-switch sessions resume <id或标题> [--dry-run]\n"
+          "      codex-auto-switch resume <id或标题> [--via relay|slot] [--dry-run]\n"
           "      codex-auto-switch sessions merge [--dry-run]\n"
           "      codex-auto-switch sessions rollback <备份目录>", file=sys.stderr)
     return 2
@@ -10298,8 +12563,20 @@ def process_exec_pending(st, cfg):
                 del pending[sid]
                 changed = True
                 continue
-            if e.get("attempts", 0) >= 12 or time.time() - (e.get("first_try") or time.time()) > 600:
+            if conflict and e.get("attempts", 0) >= 4:
+                # Thread-store writer is held by the live daemon (thread
+                # loaded), not a dying TUI: retries cannot succeed while
+                # it stays loaded. Drop and suppress requeue for 1h
+                # instead of looping 10+ futile spawns per trigger.
+                log(f"ERROR exec resume dropped (active-writer conflict) session={sid[:8]} attempts={e.get('attempts')} log={e.get('log', '')}")
+                st.setdefault("exec_conflict_until", {})[sid] = time.time() + 3600
+                _notify_resume_failed(st,
+                                      f"会话 {_session_label(sid, 14)} 无头续跑与已加载线程冲突\n已暂停重试，请手动 codex resume {sid[:8]}")
+                del pending[sid]
+            elif e.get("attempts", 0) >= 12 or time.time() - (e.get("first_try") or time.time()) > 600:
                 log(f"ERROR exec resume gave up session={sid[:8]} attempts={e.get('attempts')} log={e.get('log', '')}")
+                if conflict:
+                    st.setdefault("exec_conflict_until", {})[sid] = time.time() + 3600
                 _notify_resume_failed(st,
                                       f"会话 {_session_label(sid, 14)} 自动续跑多次失败\n请手动运行 codex resume {sid[:8]}")
                 del pending[sid]
@@ -10349,6 +12626,13 @@ def exec_resume_session(sid, candidate, previous_email, st, cfg, handoff=None, f
         if _tgt and _tgt != sid:
             log(f"exec resume remap sub-agent session={str(sid)[:8]} -> parent {_tgt[:8]}")
             sid = _tgt
+    if not fresh:
+        _sup_until = (st.get("exec_conflict_until") or {}).get(sid)
+        if _sup_until and time.time() < float(_sup_until):
+            log(f"SKIP exec resume session={sid[:8]}: active-writer conflict suppression until {_sup_until:.0f}")
+            return False
+        if _sup_until:
+            (st.get("exec_conflict_until") or {}).pop(sid, None)
     running = st.setdefault("exec_running", {})
     cur = running.get(sid)
     if cur and _pid_alive(cur.get("pid")):
@@ -10434,6 +12718,33 @@ def _resume_herdr_panes(pane_ids, candidate, previous_email, cfg, st=None,
     """
     prompt_template = cfg.get("continue_prompt", "continue")
     for pane in pane_ids:
+        # Agents Command Center / side conversation owns the pane focus: a
+        # Herdr prompt would land in the panel/preview composer, not this
+        # pane's main thread. Non-fresh continues are queued onto the main
+        # thread through the app server instead (see prompt dispatch
+        # below); fresh /new handoffs still park until the panel closes.
+        _sid0 = (pane_sessions or {}).get(pane, "")
+        _fresh0 = bool(_sid0 and (handoffs or {}).get(_sid0))
+        _blocked_phase = _pane_blocked_composer_phase(pane)
+        if _blocked_phase and _fresh0:
+            log(f"SKIP continue pane={pane} status={_blocked_phase} (deferred fresh handoff)")
+            _pending_continue_add(st, pane, _sid0)
+            continue
+        # A pane still showing a Codex reconnect screen cannot accept a
+        # prompt (and waiting for its status would stall the cycle). Park
+        # the continue; the reconnect sweep restores the client first and
+        # the post-reconnect path resumes the session.
+        if _pane_reconnect_phase(pane):
+            log(f"SKIP continue pane={pane} status=reconnecting (deferred)")
+            _pending_continue_add(st, pane, (pane_sessions or {}).get(pane, ""))
+            continue
+        # A non-empty composer means the user is typing a prompt: never send
+        # `n + enter` to dismiss a dialog or inject `continue` over their text.
+        if _pane_composer_has_input(pane):
+            log(f"SKIP continue pane={pane}: user composer input in progress")
+            _pending_continue_add(st, pane, (pane_sessions or {}).get(pane, ""))
+            continue
+        _backend_only = bool(_blocked_phase and _sid0 and not _fresh0)
         # Pane may transiently report "working" right after daemon restart;
         # wait for it to settle (the usage-limit dialog also needs dismissing).
         _pre_path = ""
@@ -10448,25 +12759,41 @@ def _resume_herdr_panes(pane_ids, candidate, previous_email, cfg, st=None,
             except Exception:
                 pass
         status = None
-        for _ in range(18):
-            _st = pane_status(pane)
-            if not _st:
-                # Pane has no Herdr agent registration (e.g. a codex TUI
-                # running in an unregistered/unknown pane); don't spin 90s.
-                status = None
-                break
-            status = _st.get("agent_status")
-            if status in ("idle", "done", "blocked"):
-                break
-            time.sleep(5)
+        if _backend_only:
+            # Pane status reflects the panel/preview session while an
+            # agents/side panel is open, not this pane's main thread; the
+            # app-server queue below does not need the pane to settle.
+            status = "idle"
+        else:
+            for _ in range(18):
+                _st = pane_status(pane)
+                if not _st:
+                    # Pane has no Herdr agent registration (e.g. a codex TUI
+                    # running in an unregistered/unknown pane); don't spin 90s.
+                    status = None
+                    break
+                status = _st.get("agent_status")
+                if status in ("idle", "done", "blocked"):
+                    break
+                time.sleep(5)
+        _limit_visible = False
+        _limit_override = False
         try:
-            r = run(["herdr", "pane", "read", pane, "--source", "visible"], timeout=20)
-            vis = r.stdout
-            try:
-                vis = json.loads(vis).get("result", {}).get("text", vis)
-            except Exception:
-                pass
-            if "Request a limit increase" in vis or "Usage limit reached" in vis:
+            # Only a live interactive limit dialog on the *current visible
+            # screen* may be dismissed, and only when the session is actually
+            # eligible to continue. Otherwise `n + enter` itself would inject
+            # keys into a finished or manually interrupted pane.
+            _limit_visible = pane_limit_dialog_visible(pane)
+            _dismiss_ok = True
+            if _pre_sid and not (handoffs or {}).get(_pre_sid) and _pre_path:
+                _pre_resumable = _last_completion_resumable(_pre_path)
+                _pre_override = _limit_dialog_overrides_rollout(pane, _pre_sid, _pre_path)
+                _pre_allow = (_pre_sid in (allow_interrupted or set())
+                              and (_last_completion_code(_pre_path) == "interrupted"
+                                   or _rollout_turn_active(_pre_path)))
+                if _pre_resumable is False and not _pre_override and not _pre_allow:
+                    _dismiss_ok = False
+            if not _backend_only and _limit_visible and _dismiss_ok:
                 log(f"ACTION dismiss limit dialog pane={pane} (n + enter = No)")
                 for _key in ("n", "enter"):
                     _rk = run(["herdr", "agent", "send-keys", pane, _key], timeout=20)
@@ -10503,10 +12830,10 @@ def _resume_herdr_panes(pane_ids, candidate, previous_email, cfg, st=None,
                     time.sleep(3)
                     status = pane_status(pane).get("agent_status")
         if status not in ("idle", "done", None):
-            log(f"SKIP continue pane={pane} status={status}")
+            # Transient: parked in pending_continue and retried by later
+            # cycles. A failure popup here precedes many eventual successes.
+            log(f"SKIP continue pane={pane} status={status} (parked for retry)")
             _pending_continue_add(st, pane, (pane_sessions or {}).get(pane, ""))
-            _notify_resume_failed(st,
-                                  f"会话 {_session_label((pane_sessions or {}).get(pane, ''), 14)} 等待后 pane 仍非空闲\n提示未发送，将重试；请检查 pane {pane}")
             continue
         base_text = render_prompt(str(prompt_template), candidate, previous_email, pane)
         sid_for_watch = (pane_sessions or {}).get(pane, "")
@@ -10548,7 +12875,14 @@ def _resume_herdr_panes(pane_ids, candidate, previous_email, cfg, st=None,
                 # last terminal seen is the *previous* turn's) also counts
                 # as interrupted for allow-listed sids: post-switch no
                 # daemon can still be generating it.
-                if _resumable is False and not (sid_for_watch in (allow_interrupted or set())
+                # A live limit dialog on the current visible screen may only
+                # override the rollout tail when the DB row does not describe
+                # the pane's live thread (stale parent rollout / child thread)
+                # or the tail has no terminal event. A known clean completion
+                # or manual interrupt is authoritative and never overridden.
+                _limit_override = _limit_dialog_overrides_rollout(
+                    pane, sid_for_watch, rollout_path_watch)
+                if _resumable is False and not _limit_override and not (sid_for_watch in (allow_interrupted or set())
                                                 and (_last == "interrupted"
                                                      or _rollout_turn_active(rollout_path_watch))):
                     log(f"SKIP continue pane={pane} session={sid_for_watch[:8]} last completion code={_last or 'ok'} not resumable")
@@ -10561,6 +12895,10 @@ def _resume_herdr_panes(pane_ids, candidate, previous_email, cfg, st=None,
                 log(f"SKIP continue pane={pane} session={sid_for_watch[:8]}: thread not in active DB (not migrated?)")
                 _pending_continue_add(st, pane, sid_for_watch)
                 continue
+        if _pane_composer_has_input(pane):
+            log(f"SKIP continue pane={pane}: user composer input in progress")
+            _pending_continue_add(st, pane, sid_for_watch)
+            continue
         log(f"ACTION {'new session + handoff' if fresh_watch else 'continue'} -> pane={pane} prompt={text!r}")
         try:
             # No --wait: blocking here for one pane's whole turn would
@@ -10568,25 +12906,34 @@ def _resume_herdr_panes(pane_ids, candidate, previous_email, cfg, st=None,
             if fresh_watch:
                 rn = run(["herdr", "agent", "prompt", pane, "/new"], timeout=60)
                 if rn.returncode != 0:
-                    log(f"WARN new session pane={pane} rc={rn.returncode}")
+                    log(f"WARN new session pane={pane} rc={rn.returncode} (parked for retry)")
                     _pending_continue_add(st, pane, sid_for_watch)
-                    _notify_resume_failed(st,
-                                          f"会话 {_session_label(sid_for_watch, 14)} 新会话启动失败 rc={rn.returncode}\n请检查 pane {pane} 后手动继续")
                     continue
                 time.sleep(2)
-            r = run(["herdr", "agent", "prompt", pane, text], timeout=60)
-            if r.returncode != 0 and _pane_tui_info(pane):
-                # Herdr has no agent registration for this pane (agent_session
-                # lost/never reported) but a live codex TUI process is in the
-                # foreground: send the prompt through the pane itself.
-                log(f"WARN herdr agent prompt pane={pane} rc={r.returncode}; "
-                    f"falling back to pane run")
-                r = run(["herdr", "pane", "run", pane, text], timeout=60)
+            _send_phase = _pane_blocked_composer_phase(pane) if not fresh_watch else ""
+            sent_via_backend = False
+            if _send_phase and sid_for_watch:
+                # Agents Command Center / side conversation focused: queue
+                # onto the main thread by id through the app server; a
+                # Herdr prompt here would go to the panel/preview composer.
+                r = _queue_thread_message(sid_for_watch, text, cfg)
+                sent_via_backend = (getattr(r, "returncode", -1) == 0)
+                log(f"ACTION continue via app-server queue pane={pane} session={sid_for_watch[:8]} "
+                    f"rc={getattr(r, 'returncode', -1)} ({_send_phase} panel)")
+            elif _send_phase:
+                r = type("R", (), {"returncode": 2, "stdout": "", "stderr": "blocked composer, no sid"})()
+            else:
+                r = run(["herdr", "agent", "prompt", pane, text], timeout=60)
+                if r.returncode != 0 and _pane_tui_info(pane):
+                    # Herdr has no agent registration for this pane (agent_session
+                    # lost/never reported) but a live codex TUI process is in the
+                    # foreground: send the prompt through the pane itself.
+                    log(f"WARN herdr agent prompt pane={pane} rc={r.returncode}; "
+                        f"falling back to pane run")
+                    r = run(["herdr", "pane", "run", pane, text], timeout=60)
             if r.returncode != 0:
-                log(f"WARN continue pane={pane} rc={r.returncode}")
+                log(f"WARN continue pane={pane} rc={r.returncode} (parked for retry)")
                 _pending_continue_add(st, pane, sid_for_watch)
-                _notify_resume_failed(st,
-                                      f"会话 {_session_label(sid_for_watch, 14)} 续跑提示发送失败 rc={r.returncode}\n请检查 pane {pane} 后手动继续")
                 continue
             def _rollout_grew():
                 if not rollout_path_watch:
@@ -10607,8 +12954,8 @@ def _resume_herdr_panes(pane_ids, candidate, previous_email, cfg, st=None,
                 time.sleep(2)
                 _tries += 1
                 st_now = pane_status(pane).get("agent_status")
-            if st_now in ("idle", "done") and (fresh_watch or not _rollout_grew()):
-                if (not fresh_watch
+            if st_now in ("idle", "done") and (fresh_watch or not _rollout_grew()) and not sent_via_backend:
+                if (not fresh_watch and not _limit_override
                         and sid_for_watch not in (allow_interrupted or set())
                         and _last_completion_resumable(rollout_path_watch) is False):
                     _last_r2 = _last_completion_code(rollout_path_watch)
@@ -10622,6 +12969,9 @@ def _resume_herdr_panes(pane_ids, candidate, previous_email, cfg, st=None,
                     time.sleep(2)
                     st_now = pane_status(pane).get("agent_status")
             busy = st_now not in ("idle", "done", "blocked", None, "")
+            if sent_via_backend:
+                busy = bool(_rollout_grew()
+                            or _rollout_task_started_since(rollout_path_watch, rollout_off_watch))
             if busy:
                 log(f"continue pane={pane} queued status={st_now}")
             elif st is not None:
@@ -10631,14 +12981,14 @@ def _resume_herdr_panes(pane_ids, candidate, previous_email, cfg, st=None,
                 _add_resume_watch(st, "herdr", pane, sid_for_watch, email_for_watch,
                                   seen_busy=busy, rollout_path=rollout_path_watch,
                                   rollout_offset=rollout_off_watch, prompt=text,
-                                  fresh=fresh_watch)
+                                  fresh=fresh_watch, limit_visible=_limit_visible,
+                                  limit_override=_limit_override,
+                                  queued_via_backend=sent_via_backend)
         except Exception as e:
-            log(f"WARN continue pane={pane}: {e}")
+            log(f"WARN continue pane={pane}: {e} (parked for retry)")
             _pending_continue_add(st, pane, (pane_sessions or {}).get(pane, ""))
-            _notify_resume_failed(st,
-                                  f"会话 {_session_label((pane_sessions or {}).get(pane, ''), 14)} 续跑提示发送异常\n请检查 pane {pane} 后手动继续")
 
-def handle_resume_only(st, affected, cfg):
+def handle_resume_only(st, affected, cfg, allow_interrupted=None):
     """Current account is healthy because a switch just happened, but
     these panes hit the limit on the previous account: resume them in
     place without switching again. Fixes the multi-pane race where the
@@ -10663,10 +13013,12 @@ def handle_resume_only(st, affected, cfg):
                               f"会话 {labels or '?'} 因提示词为空跳过续跑\n请配置 continue_prompt 或手动继续")
         return False
     pane_sessions = {pane: sid for pane, sid in affected.items() if not pane.startswith("sess:")}
+    _allow = (_degrade_carry_sids(st) or set()) | {str(s) for s in (allow_interrupted or ()) if s}
     _resume_herdr_panes(pane_ids, candidate, "", cfg, st=st, pane_sessions=pane_sessions,
-                        allow_interrupted=_degrade_carry_sids(st) or None)
+                        allow_interrupted=_allow or None)
     for sid in exec_sids:
-        exec_resume_session(sid, candidate, "", st, cfg)
+        exec_resume_session(sid, candidate, "", st, cfg,
+                            force=sid in _allow)
     return True
 
 def _switch_guard_tripped(st, cfg):
@@ -11020,7 +13372,7 @@ def handle_exhausted(st, affected, cfg):
             log(f"busy TUI carry for switch: {_busy}")
         ok = switch_and_resume(cands[0], pane_ids_for_switch, st, cfg, previous_email,
                                exec_sessions=exec_sessions, pane_sessions=pane_sessions,
-                               allow_interrupted_sids=set(_busy.values()))
+                               allow_interrupted_sids=set(_busy.values()) | _switch_interrupted_sids(affected.values(), st))
         if not ok:
             # Switch refused/failed (guard or cc-switch error; both already
             # notified): restore waiting so later cycles retry instead of
@@ -11315,7 +13667,7 @@ def handle_flagged(st, affected, cfg, reason="capacity"):
         log(f"busy TUI carry for flagged switch: {_busy}")
     ok = switch_and_resume(cands[0], pane_ids, st, cfg, previous_email,
                            exec_sessions=exec_sessions, pane_sessions=pane_sessions,
-                           allow_interrupted_sids=set(_busy.values()))
+                           allow_interrupted_sids=set(_busy.values()) | _switch_interrupted_sids(affected.values(), st))
     if ok:
         st.pop("degrade_carry", None)
     save_state(st)
@@ -15635,7 +17987,9 @@ def _reason_ui(reason):
                             "判降智", "persistent 不可用", "已被标记", "at capacity",
                             "音频层命中", "不支持音频输入")):
         return "✕", "err_bold"
-    if any(k in s for k in ("无官方判定", "无法", "作废", "失败", "无模型成功")):
+    if any(k in s for k in ("无官方判定", "无法", "作废", "失败", "无模型成功",
+                            "鉴权失效", "token_revoked", "无成功响应",
+                            "差分无效", "跳过指纹判定", "检测无效")):
         return "▲", "warn"
     if any(k in s for k in ("不判降智", "不符", "混淆", "无 luna 对照")):
         return "•", "muted"
@@ -15930,6 +18284,10 @@ def _clean_reason_text(reason):
 def _reason_is_pass(reason):
     """True for routine 'layer passed' reasons (folded into 1 summary line)."""
     s = _clean_reason_text(reason)
+    if any(k in s for k in ("鉴权失效", "token_revoked", "无成功响应",
+                            "差分无效", "跳过指纹判定", "无官方判定",
+                            "无法确认", "检测无效")):
+        return False
     if "成功响应" in s:
         return ">" not in s and "过载" not in s
     if "音频" in s and ("被接受" in s or "音频输入可用" in s):
@@ -16006,6 +18364,8 @@ def _decisive_check_summary(ev, zh=True):
     if v == "error":
         return "检测失败" if zh else "check failed"
     if v == "inconclusive":
+        if any("鉴权失效" in r or "token_revoked" in r for r in reasons):
+            return "鉴权失效" if zh else "auth revoked"
         return "结果未定" if zh else "inconclusive"
     return str(v or "—")
 
@@ -16301,19 +18661,23 @@ def format_check_evidence_rich(ev, lang="zh", width=96, masked=False):
         section(f"{t('能力层', 'Capability')} · {t('对照', 'control')} {luna_m or '—'}{eff_note}")
         luna_qs = (per.get(luna_m) or {}).get("questions") or {}
         luna_wrong = {qid for qid, v in luna_qs.items()
-                      if not isinstance(v, dict) or not v.get("pass")}
+                      if not isinstance(v, dict)
+                      or (v.get("pass") is not True and v.get("pass") is not None)}
         crows, cinfo = [], []
         for m, e in per.items():
             if not isinstance(e, dict):
                 continue
             qs = e.get("questions") or {}
             wrong = {qid for qid, v in qs.items()
-                     if not isinstance(v, dict) or not v.get("pass")}
+                     if not isinstance(v, dict)
+                     or (v.get("pass") is not True and v.get("pass") is not None)}
             is_ctrl = (m == luna_m)
             oc = e.get("outcome")
             eff = str(e.get("effort") or "—")
             ex = []
-            if oc == "capacity":
+            if oc == "auth":
+                res, rs = t("鉴权失效 · 不计入判定", "auth failure · ignored"), "warn"
+            elif oc == "capacity":
                 res, rs = t("at capacity → 判降智", "at capacity → degraded"), "err_bold"
             elif oc == "unsupported":
                 res, rs = t("persistent 强度被拒 → 判降智",
@@ -16331,7 +18695,7 @@ def format_check_evidence_rich(ev, lang="zh", width=96, masked=False):
                 res, rs = t("未完成", "incomplete"), "warn"
             else:
                 res, rs = t("全部答错", "all wrong"), "warn"
-            if oc in ("capacity", "unsupported") and e.get("error_body"):
+            if oc in ("capacity", "unsupported", "auth") and e.get("error_body"):
                 err = _parse_error_payload(e.get("error_body"))
                 if err:
                     ex.append((t("报错", "error"), _error_inline(err), "err"))
@@ -16345,7 +18709,7 @@ def format_check_evidence_rich(ev, lang="zh", width=96, masked=False):
                 qv = qs.get(qid)
                 if not isinstance(qv, dict):
                     qv = {}
-                if qv.get("pass"):
+                if qv.get("pass") or qv.get("pass") is None:
                     continue
                 lab = _QUESTION_LABELS.get(qid, (qid, qid))[0 if zh else 1]
                 line = lab
@@ -19284,6 +21648,9 @@ def run_tui():
         inactive_archived = []
         inactive_tab = 0
         inactive_scroll = 0
+        inactive_sel = 0
+        inactive_confirm = None
+        inactive_notice = None
         sys_state = {"autostart": autostart_state(), "active": service_active(), "check": None}
         update_worker = {"thread": None, "result": None}
         model_catalog = {"thread": None, "models": None, "ts": 0.0}
@@ -19388,6 +21755,11 @@ def run_tui():
                               ("restart_daemon", "pol_restart_daemon"),
                               ("merge_sessions_on_switch", "pol_merge_sessions")):
                 rows.append({"kind": "bool", "key": key, "label": s(lkey, cfg)})
+            rows.append({"kind": "enum", "key": "resume_on_relay_via",
+                         "label": s("pol_resume_on_relay_via", cfg),
+                         "options": ["relay", "slot"],
+                         "labels": {"relay": s("resume_via_relay", cfg),
+                                    "slot": s("resume_via_slot", cfg)}})
             rows.append({"kind": "enum", "key": "notify", "label": s("pol_notify", cfg),
                          "options": list(NOTIFY_MODES)})
             rows.append({"kind": "enum", "key": "selection", "label": s("pol_selection", cfg), "options": SELECTIONS})
@@ -20905,7 +23277,8 @@ def run_tui():
 
         def _open_inactive_overlay():
             nonlocal inactive_overlay, inactive_shelved, inactive_archived
-            nonlocal inactive_tab, inactive_scroll
+            nonlocal inactive_tab, inactive_scroll, inactive_sel
+            nonlocal inactive_confirm, inactive_notice
             cfg_l = _cfg_now()
             try:
                 _data = _inactive_accounts_data(
@@ -20917,11 +23290,14 @@ def run_tui():
                 inactive_archived = []
             inactive_tab = 0 if inactive_shelved else 1
             inactive_scroll = 0
+            inactive_sel = 0
+            inactive_confirm = None
+            inactive_notice = None
             inactive_overlay = True
             _request_clear()
 
         def draw_inactive_overlay():
-            nonlocal inactive_scroll
+            nonlocal inactive_scroll, inactive_sel
             h, w = stdscr.getmaxyx()
             _apply_clear()
             stdscr.erase()
@@ -20931,6 +23307,11 @@ def run_tui():
             total = len(rows)
             rpad = 2 if total > max(1, h - 5) else 0
             view_h = max(1, h - 5)  # header(0) hline(1) tabs(2) cols(3); keybar h-1
+            inactive_sel = max(0, min(inactive_sel, max(0, total - 1)))
+            if inactive_sel < inactive_scroll:
+                inactive_scroll = inactive_sel
+            elif inactive_sel >= inactive_scroll + view_h:
+                inactive_scroll = inactive_sel - view_h + 1
             inactive_scroll = max(0, min(inactive_scroll, max(0, total - view_h)))
             if total <= view_h:
                 pos = str(total)
@@ -21055,14 +23436,25 @@ def run_tui():
                          else theme.muted),
                         _reason(r),
                     ]
-                cv.segs(4 + i, 0, _table_segs(cells), right_pad=rpad)
+                _seg = _table_segs(cells)
+                if inactive_scroll + i == inactive_sel:
+                    cv.safe(4 + i, 0, " " * max(0, w - rpad), theme.sel_row)
+                    _seg = [(t, a | theme.sel_row) for t, a in _seg]
+                cv.segs(4 + i, 0, _seg, right_pad=rpad)
             cv.clip_bounds = None
             if total == 0:
                 _empty = ("inactive_page_shelved_empty" if tab == 0
                           else "inactive_page_archived_empty")
                 cv.safe(4, 0, "  " + s(_empty, cfg_l), theme.muted)
             cv.scrollbar(4, h - 1, inactive_scroll, view_h, total)
-            cv.keybar(h - 1, s("keys_overlay_archive", cfg_l))
+            if inactive_confirm is not None:
+                cv.safe(h - 2, 0, fit_confirm(
+                    s("confirm_unarchive", cfg_l),
+                    inactive_confirm.get("email") or ""), theme.warn_bold)
+            elif inactive_notice:
+                cv.safe(h - 2, 0, inactive_notice, theme.msg_attr(inactive_notice))
+            cv.keybar(h - 1, s(
+                "keys_overlay_archive" if tab == 1 else "keys_overlay_shelved", cfg_l))
             stdscr.refresh()
 
         def draw_detail_overlay():
@@ -21773,12 +24165,39 @@ def run_tui():
                     _request_clear()
                     continue
                 _hh, _ww = stdscr.getmaxyx()
-                _view = max(1, _hh - 5)
                 _rows = inactive_shelved if inactive_tab == 0 else inactive_archived
-                _maxs = max(0, len(_rows) - _view)
+                _maxsel = max(0, len(_rows) - 1)
                 if ch in (27, ord("q")):
                     inactive_overlay = False
+                    inactive_confirm = None
+                    if inactive_notice:
+                        message = inactive_notice
+                        inactive_notice = None
                     _request_clear()
+                    dirty = True
+                    continue
+                if inactive_confirm is not None:
+                    if ch in (ord("y"), ord("Y")):
+                        _row = inactive_confirm
+                        inactive_confirm = None
+                        try:
+                            _unarchive_account(_row["id"])
+                            _sync_local_view()
+                            _cfg_r = load_config()
+                            _ndata = _inactive_accounts_data(
+                                _cfg_r, results=results, st=load_state())
+                            inactive_shelved = _ndata.get("shelved") or []
+                            inactive_archived = _ndata.get("archived") or []
+                            inactive_sel = max(0, min(inactive_sel, len(inactive_archived) - 1))
+                            inactive_scroll = max(0, min(
+                                inactive_scroll, max(0, len(inactive_archived) - max(1, _hh - 5))))
+                            inactive_notice = s("archive_undone", _cfg_r).format(
+                                email=_row.get("email") or "")
+                        except Exception as _e:
+                            inactive_notice = s("archive_restore_failed", load_config()).format(
+                                err=str(_e))
+                    else:
+                        inactive_confirm = None
                     dirty = True
                     continue
                 if ch in (9, getattr(curses, "KEY_BTAB", -999),
@@ -21786,33 +24205,40 @@ def run_tui():
                           curses.KEY_LEFT, ord("h")):
                     inactive_tab = 1 - inactive_tab
                     inactive_scroll = 0
+                    inactive_sel = 0
                 elif ch == ord("1"):
                     inactive_tab = 0
                     inactive_scroll = 0
+                    inactive_sel = 0
                 elif ch == ord("2"):
                     inactive_tab = 1
                     inactive_scroll = 0
+                    inactive_sel = 0
                 elif ch in (curses.KEY_DOWN, ord("j")):
-                    inactive_scroll = min(_maxs, inactive_scroll + 1)
+                    inactive_sel = min(_maxsel, inactive_sel + 1)
                 elif ch in (curses.KEY_UP, ord("k")):
-                    inactive_scroll = max(0, inactive_scroll - 1)
+                    inactive_sel = max(0, inactive_sel - 1)
                 elif ch == curses.KEY_NPAGE:
-                    inactive_scroll = min(_maxs, inactive_scroll + max(1, _hh - 6))
+                    inactive_sel = min(_maxsel, inactive_sel + max(1, _hh - 6))
                 elif ch == curses.KEY_PPAGE:
-                    inactive_scroll = max(0, inactive_scroll - max(1, _hh - 6))
+                    inactive_sel = max(0, inactive_sel - max(1, _hh - 6))
                 elif ch == curses.KEY_HOME:
-                    inactive_scroll = 0
+                    inactive_sel = 0
                 elif ch == curses.KEY_END:
-                    inactive_scroll = _maxs
+                    inactive_sel = _maxsel
+                elif ch in (curses.KEY_ENTER, 10, 13):
+                    if inactive_tab == 1 and _rows and 0 <= inactive_sel < len(_rows):
+                        inactive_confirm = _rows[inactive_sel]
+                        inactive_notice = None
                 elif ch == curses.KEY_MOUSE:
                     try:
                         _mid, _mx, _my, _mz, _mb = curses.getmouse()
                     except Exception:
                         _mb = 0
                     if _mb & curses.BUTTON4_PRESSED:
-                        inactive_scroll = max(0, inactive_scroll - 3)
+                        inactive_sel = max(0, inactive_sel - 3)
                     elif _mb & curses.BUTTON5_PRESSED:
-                        inactive_scroll = min(_maxs, inactive_scroll + 3)
+                        inactive_sel = min(_maxsel, inactive_sel + 3)
                 dirty = True
                 continue
             if report_overlay:
@@ -22368,7 +24794,8 @@ def run_tui():
                     _row_s = sess_rows[sess_sel]
                     _tgt_s = _row_s.get("resumable_id") or _row_s.get("id")
                     _cfg_s = _cfg_now()
-                    if _is_slot_backend(_cfg_s) and not _row_s.get("_legacy"):
+                    if (_is_slot_backend(_cfg_s) and not _row_s.get("_legacy")
+                            and not _non_official_pause_active(_cfg_s)):
                         try:
                             _res_s = _slot_materialize_thread(_slot_active(), _tgt_s, _cfg_s)
                         except Exception as e:
@@ -22728,7 +25155,11 @@ def run_tui():
     finally:
         _QUIET_LOG = False
     if isinstance(result, tuple) and len(result) == 2 and result[0] == "resume":
-        os.execvp("codex", ["codex", "resume", result[1]])
+        _env_r, _argv_r, _src_r = _codex_resume_launch(result[1], CFG)
+        if _env_r:
+            _exec_codex_resume(_env_r, _argv_r)
+        else:
+            os.execvp(_argv_r[0], _argv_r)
     return 0
 
 # ---------------- Main loop ----------------
@@ -22744,6 +25175,237 @@ def _waiting_due(st, cfg, now):
     if er is not None and now < er.timestamp():
         return False
     return now - st.get("last_wait_scan", 0) >= (cfg.get("wait_poll_sec", WAIT_POLL_SEC) or WAIT_POLL_SEC)
+
+RECONNECT_STATE_MAX_AGE_SEC = 4 * 3600
+RECONNECT_PROGRESS_GRACE_SEC = 15
+RECONNECT_RETRY_MIN_SEC = 10
+RECONNECT_RETRY_MAX_SEC = 60
+RECONNECT_CONTINUE_MAX_AGE_SEC = 4 * 3600
+
+def _reconnect_continue_after(st, cfg, pane, sid):
+    """Auto-continue a pane whose reconnect just recovered.
+
+    Only evidenced resumable work is continued: a parked pending_continue,
+    a recent last completion ending on usage-limit/capacity, or an in-flight
+    turn cut off by the daemon stop (dangling task_started). A cleanly
+    finished or manually interrupted (turn_aborted) session is left alone,
+    and sessions parked in waiting stay parked for the quota-reset path.
+    """
+    if not cfg.get("auto_continue", True):
+        return
+    if not str(cfg.get("continue_prompt", "continue")).strip():
+        return
+    if cfg.get("resume_backend", "auto") == "none":
+        return
+    if _non_official_pause_active(cfg):
+        return
+    pend = st.get("pending_continue") or {}
+    pent = pend.get(pane) if isinstance(pend.get(pane), dict) else None
+    if not pent and sid:
+        for _pv in pend.values():
+            if isinstance(_pv, dict) and _pv.get("sid") == sid:
+                pent = _pv
+                break
+    had_pending = isinstance(pent, dict)
+    if not sid and had_pending:
+        sid = (pent or {}).get("sid") or ""
+    sid = sid or ""
+    waiting = st.get("waiting") or {}
+    ws = waiting.get("sessions") or {}
+    if pane in ws or (sid and sid in ws.values()):
+        log(f"reconnect recovered pane={pane} session={sid[:8]}; waiting for quota reset, not continuing yet")
+        return
+    for _w in (st.get("resume_watch") or {}).values():
+        if not isinstance(_w, dict) or _w.get("kind") != "herdr":
+            continue
+        if _w.get("pane") == pane or (sid and _w.get("sid") == sid):
+            log(f"reconnect recovered pane={pane} session={sid[:8]}; resume watch already active")
+            return
+    if not sid:
+        log(f"reconnect recovered pane={pane}; no session bound, skip auto-continue")
+        return
+    try:
+        ti = thread_info(sid)
+    except Exception:
+        ti = None
+    if not ti:
+        log(f"reconnect recovered pane={pane} session={sid[:8]}; thread not in active DB, deferring continue")
+        if had_pending:
+            _pending_continue_add(st, pane, sid)
+        return
+    path = ti[0]
+    if had_pending and _pending_continue_superseded(pent, path, st):
+        log(f"reconnect recovered pane={pane} session={sid[:8]}; "
+            f"pending continue superseded by completed/interrupted turn")
+        (st.get("pending_continue") or {}).pop(pane, None)
+        return
+    _last_code = _last_completion_code(path)
+    _resumable = _last_completion_resumable(path)
+    _active = _rollout_turn_active(path)
+    _switch_abort = _interrupted_by_switch(path, st)
+    try:
+        _age = time.time() - os.path.getmtime(path)
+    except OSError:
+        _age = RECONNECT_CONTINUE_MAX_AGE_SEC + 1
+    _recent = _age <= RECONNECT_CONTINUE_MAX_AGE_SEC
+    if had_pending and (_resumable is True or _active or _switch_abort):
+        need, allow = True, {sid} if (_active or _switch_abort) else None
+    elif not had_pending and _resumable is True and _recent:
+        need, allow = True, None
+    elif not had_pending and _active and _recent:
+        need, allow = True, {sid}
+    elif not had_pending and _switch_abort:
+        # Abort landed inside a recorded switch window: our daemon stop
+        # cut this turn (missed busy-carry, plain `codex` launch, ...).
+        need, allow = True, {sid}
+    else:
+        log(f"reconnect recovered pane={pane} session={sid[:8]}; "
+            f"last={_last_code or 'ok'} active={int(bool(_active))} resumable={_resumable} "
+            f"age={_age:.0f}s; not auto-continued")
+        return
+    cur_id = current_provider_id()
+    cur_name = cur_id or ""
+    for pid, name in official_providers():
+        if pid == cur_id:
+            cur_name = name
+            break
+    candidate = {"id": cur_id or "", "name": cur_name}
+    log(f"ACTION reconnect continue pane={pane} session={sid[:8]} "
+        f"resumable={_resumable} active={int(bool(_active))} pending={int(had_pending)}")
+    _resume_herdr_panes([pane], candidate, "", cfg, st=st,
+                        pane_sessions={pane: sid},
+                        allow_interrupted=allow)
+
+
+def reconnect_sweep(st, cfg, panes, affected=None, now=None):
+    """Recover Codex TUIs orphaned by a daemon restart and continue them.
+
+    Detects every reconnect screen wording on the pane's visible screen
+    (failure and in-progress, regardless of Herdr agent_status), drives
+    Ctrl+R retries per pane until it recovers, then dispatches a single
+    auto-continue for resumable/pending sessions.
+    """
+    affected = affected or {}
+    now = time.time() if now is None else now
+    rw = st.get("reconnect_watch")
+    if not isinstance(rw, dict):
+        rw = None
+    changed = False
+    phases = {}
+    for p in panes:
+        pane = p.get("pane") if isinstance(p, dict) else None
+        if not pane:
+            continue
+        phases[pane] = (_pane_reconnect_phase(pane), p)
+    active_panes = set(phases)
+    if rw:
+        for pane in list(rw.keys()):
+            ent = rw.get(pane)
+            if (not isinstance(ent, dict)
+                    or now - float(ent.get("first_seen", now) or now) > RECONNECT_STATE_MAX_AGE_SEC):
+                rw.pop(pane, None)
+                changed = True
+            elif pane not in active_panes:
+                rw.pop(pane, None)
+                changed = True
+                log(f"reconnect state dropped pane={pane} (pane gone)")
+    try:
+        cooldown_sec = float(cfg.get("trigger_cooldown_sec", TRIGGER_COOLDOWN_SEC) or 0)
+    except (TypeError, ValueError):
+        cooldown_sec = float(TRIGGER_COOLDOWN_SEC)
+    retry_delay = max(float(RECONNECT_RETRY_MIN_SEC),
+                      min(cooldown_sec if cooldown_sec > 0 else float(RECONNECT_RETRY_MAX_SEC),
+                          float(RECONNECT_RETRY_MAX_SEC)))
+    retries = []
+    recovered = []
+    for pane, (ph, p) in phases.items():
+        ent = rw.get(pane) if rw else None
+        if not isinstance(ent, dict):
+            ent = None
+        if ph:
+            if ent is None:
+                if rw is None:
+                    rw = {}
+                    st["reconnect_watch"] = rw
+                ent = {"sid": p.get("session") or "", "first_seen": now,
+                       "last_try": 0, "next_try": 0, "attempts": 0, "phase": ph}
+                rw[pane] = ent
+                changed = True
+                log(f"EVENT reconnect {ph} pane={pane} sid={(ent['sid'] or '')[:8]}")
+            else:
+                if p.get("session") and not ent.get("sid"):
+                    ent["sid"] = p.get("session") or ""
+                    changed = True
+                if ent.get("phase") != ph:
+                    ent["phase"] = ph
+                    changed = True
+            _first = float(ent.get("first_seen", now) or now)
+            _next = float(ent.get("next_try", 0) or 0)
+            _ready = (ph == "failed") or (now - _first >= RECONNECT_PROGRESS_GRACE_SEC)
+            if _ready and now >= _next:
+                retries.append((pane, p, ent, ph))
+        elif ent is not None and rw:
+            rw.pop(pane, None)
+            changed = True
+            log(f"reconnect recovered pane={pane} sid={(ent.get('sid') or '')[:8]} "
+                f"attempts={ent.get('attempts', 0)}")
+            recovered.append((pane, p, ent))
+    if retries:
+        if _is_slot_backend(cfg):
+            # Slot mode: never start the HOST daemon here — panes would
+            # reconnect (Ctrl+R) onto the stale host home and resume
+            # fork-page rollouts instead of the active slot's history.
+            healthy = _slot_ensure_active_daemon(cfg, st)
+        else:
+            healthy = daemon_running()
+            if not healthy:
+                log(f"ACTION daemon start before reconnect panes={[x[0] for x in retries]}")
+                healthy = start_daemon_verified()
+        _ck_home = None
+        if _is_slot_backend(cfg) and _slot_active():
+            _ck_home = _slot_home(_slot_active())
+        removed = cleanup_stale_daemon_sockets(codex_home=_ck_home)
+        for pane, p, ent, ph in retries:
+            if not healthy:
+                ent["next_try"] = now + 5.0
+                log(f"WARN reconnect pane={pane} deferred: daemon not running (stale sockets cleaned={removed})")
+                changed = True
+                continue
+            ent["attempts"] = int(ent.get("attempts", 0) or 0) + 1
+            ent["last_try"] = now
+            ent["next_try"] = now + retry_delay
+            if DRY_RUN:
+                log(f"DRY-RUN would reconnect pane={pane} attempt={ent['attempts']} phase={ph} (Ctrl+R)")
+                changed = True
+                continue
+            rc = -1
+            try:
+                r = run(["herdr", "agent", "send-keys", pane, "ctrl+r"], timeout=20)
+                rc = getattr(r, "returncode", 0)
+                if rc != 0 and _pane_tui_info(pane):
+                    r = run(["herdr", "pane", "send-keys", pane, "ctrl+r"], timeout=20)
+                    rc = getattr(r, "returncode", 0)
+            except Exception as e:
+                log(f"WARN reconnect send-keys pane={pane}: {e}")
+            if rc == 0:
+                log(f"ACTION reconnect pane={pane} attempt={ent['attempts']} phase={ph} "
+                    f"(stale sockets cleaned={removed}, Ctrl+R)")
+            else:
+                log(f"WARN reconnect send-keys pane={pane} rc={rc} attempt={ent['attempts']} phase={ph}")
+            st.setdefault("trigger_cooldown", {})[f"recon:{pane}"] = now
+            changed = True
+    for pane, p, ent in recovered:
+        sid = p.get("session") or ent.get("sid") or ""
+        if pane in affected:
+            log(f"reconnect recovered pane={pane}; continuation handled by trigger path")
+            continue
+        _reconnect_continue_after(st, cfg, pane, sid)
+    if rw is not None and not rw:
+        st.pop("reconnect_watch", None)
+        changed = True
+    if changed:
+        save_state(st)
+
 
 def cycle(st, cfg, from_start=False):
     cleanup_exec_running(st)
@@ -22807,6 +25469,18 @@ def cycle(st, cfg, from_start=False):
             st["_non_official_paused"] = True
             log(f"EVENT non-official current provider {str(_cur_now)[:8]}: "
                 f"watcher paused (pause_on_non_official=true)")
+            try:
+                _ondemand = autostart_state() == "ondemand"
+            except Exception:
+                _ondemand = False
+            if _ondemand:
+                # Timer/ensure scheme: fully stop the watcher on a relay
+                # card instead of idling paused; --ensure refuses to
+                # restart it while the relay card is current and starts
+                # it again once an official card is selected.
+                st["_relay_exit"] = True
+                log("EVENT relay pause: ondemand scheme, watcher will exit; "
+                    "ensure timer restarts it on an official provider")
             if _is_slot_backend(cfg):
                 # Relay mode: stop hijacking host clients. Unpublish first
                 # (slot_stop cleans the slot's own sockets), then stop the
@@ -22839,6 +25513,7 @@ def cycle(st, cfg, from_start=False):
         return bool(panes)
     if st.pop("_non_official_paused", None):
         log("EVENT back on official provider: watcher resumed")
+        _official_ok = not _is_slot_backend(cfg)
         if _is_slot_backend(cfg):
             # Back on an official card: restart the active slot daemon and
             # republish its socket so interactive clients reattach to the
@@ -22846,13 +25521,79 @@ def cycle(st, cfg, from_start=False):
             _act = _slot_active()
             if _act:
                 try:
+                    # Adopt any relay-era host progress for open panes before
+                    # the slot daemon starts publishing host links again, so
+                    # CC Switch official-card switches do not strand threads
+                    # on stale slot copies or custom-provider rows.
+                    try:
+                        _open_sids = _slot_collect_open_sessions(st)
+                    except Exception as _e:
+                        _open_sids = []
+                        log(f"WARN official resume collect open sessions: {type(_e).__name__}: {_e}")
+                    for _sid in _open_sids:
+                        try:
+                            _mr = _slot_materialize_thread(_act, _sid, cfg)
+                            if not (_mr or {}).get("ok"):
+                                log(f"WARN official resume adopt {str(_sid)[:8]}: "
+                                    f"{(_mr or {}).get('error')}")
+                        except Exception as _e:
+                            log(f"WARN official resume adopt {str(_sid)[:8]}: "
+                                f"{type(_e).__name__}: {_e}")
                     _ok_act, _det_act = slot_activate(
                         _act, cfg, st, migrate_sessions=[])
+                    _official_ok = bool(_ok_act)
                     log(f"EVENT official resume: slot {_act} "
                         f"activated={_ok_act} ({_det_act})")
                 except Exception as _e:
                     log(f"WARN official resume slot activate {_act}: "
                         f"{type(_e).__name__}: {_e}")
+        if _official_ok:
+            # Relay-era turns that ended interrupted (aborted to switch
+            # cards, daemon stopped) or on a limit/capacity error are
+            # stranded: offsets were drained during the pause, so no
+            # later cycle re-fires them, and adoption above only copies
+            # the thread. Continue open panes whose adopted rollout
+            # proves their last turn did not complete normally.
+            if (cfg.get("auto_continue", True)
+                    and str(cfg.get("continue_prompt", "continue")).strip()
+                    and cfg.get("resume_backend", "auto") != "none"):
+                _aff_resume = {}
+                try:
+                    _panes_resume = codex_panes() or []
+                except Exception:
+                    _panes_resume = []
+                for _pp in _panes_resume:
+                    _pane_r, _sid_r = _pp.get("pane"), _pp.get("session")
+                    if not _pane_r or not _sid_r:
+                        continue
+                    try:
+                        _ti_r = thread_info(_sid_r)
+                    except Exception:
+                        _ti_r = None
+                    if not _ti_r:
+                        continue
+                    _path_r = _ti_r[0]
+                    try:
+                        _need = (_last_completion_resumable(_path_r)
+                                 or _last_completion_code(_path_r) == "interrupted"
+                                 or _rollout_turn_active(_path_r))
+                    except Exception:
+                        _need = False
+                    if _need:
+                        _aff_resume[_pane_r] = _sid_r
+                if _aff_resume:
+                    _cur_name_r = ""
+                    for _pid_r, _nm_r in official_providers():
+                        if _pid_r == _cur_now:
+                            _cur_name_r = _nm_r
+                            break
+                    log(f"EVENT official resume: continuing interrupted "
+                        f"panes={sorted(_aff_resume)}")
+                    _resume_herdr_panes(
+                        sorted(_aff_resume),
+                        {"id": _cur_now or "", "name": _cur_name_r}, "",
+                        cfg, st=st, pane_sessions=_aff_resume,
+                        allow_interrupted=set(_aff_resume.values()))
         save_state(st)
     if _is_slot_backend(cfg):
         # Keep fresh host clients logged in and alive: repair host socket/auth
@@ -22946,6 +25687,13 @@ def cycle(st, cfg, from_start=False):
             if _ti_m and _is_usage_limit_code(_last_completion_code(_ti_m[0])):
                 strong_keys.add(p["pane"])
                 log(f"EVENT pane marker promoted strong pane={p['pane']} session={sid[:8]} (last completion usage limit)")
+            elif _limit_dialog_overrides_rollout(p["pane"], sid, _ti_m[0] if _ti_m else ""):
+                # Live dialog on the current visible screen may promote a
+                # marker only when the DB row does not describe the pane's
+                # live thread; a clean completion or manual interrupt stays
+                # authoritative.
+                strong_keys.add(p["pane"])
+                log(f"EVENT pane marker promoted strong pane={p['pane']} session={sid[:8]} (live limit dialog)")
     # "Selected model is at capacity": a working pane showing the explicit
     # retry banner is an active flag (the turn is retrying and never reaches
     # task_complete); an idle/done pane still requires the last completed
@@ -23013,45 +25761,11 @@ def cycle(st, cfg, from_start=False):
                 continue
             log(f"EVENT db-scan capacity-flagged session={sid} pane={_pane_hit or '-'}")
             flagged_affected[key] = sid
-    # Reconnect-failed sweep: idle TUIs orphaned by a daemon restart
-    # recover once the daemon is healthy again: start/restart it if the
-    # server is gone, clean only dead socket files, then send Ctrl+R
-    # (draft intact). Matches both the "failed" and "timed out" banners.
-    for p in panes:
-        if p["pane"] in affected or p.get("status") not in ("idle", "done", "blocked"):
-            continue
-        rkey = f"recon:{p['pane']}"
-        if now - cooldowns.get(rkey, 0) < min(cooldown_sec, 60):
-            continue
-        low = _pane_screen_text(p["pane"]).lower()
-        if "automatic reconnect failed" not in low and "automatic reconnect timed out" not in low:
-            continue
-        if _is_slot_backend(cfg):
-            # Slot mode: never start the HOST daemon here — panes would
-            # reconnect (Ctrl+R) onto the stale host home and resume
-            # fork-page rollouts instead of the active slot's history.
-            healthy = _slot_ensure_active_daemon(cfg, st)
-        else:
-            healthy = daemon_running()
-            if not healthy:
-                log(f"ACTION daemon start before reconnect pane={p['pane']}")
-                healthy = start_daemon_verified()
-        _ck_home = None
-        if _is_slot_backend(cfg) and _slot_active():
-            _ck_home = _slot_home(_slot_active())
-        removed = cleanup_stale_daemon_sockets(codex_home=_ck_home)
-        if not healthy:
-            log(f"WARN reconnect pane={p['pane']} skipped: daemon not running (stale sockets cleaned={removed})")
-        elif DRY_RUN:
-            log(f"DRY-RUN would reconnect pane={p['pane']} (Ctrl+R)")
-        else:
-            log(f"ACTION reconnect pane={p['pane']} (stale sockets cleaned={removed}, Ctrl+R)")
-            try:
-                run(["herdr", "agent", "send-keys", p["pane"], "ctrl+r"], timeout=20)
-            except Exception as e:
-                log(f"WARN reconnect send-keys pane={p['pane']}: {e}")
-        cooldowns[rkey] = now
-        save_state(st)
+    # Reconnect-failed sweep: TUIs orphaned by a daemon restart recover
+    # once the daemon is healthy again (Ctrl+R retries per pane, including
+    # working-status panes on the new "Couldn't reconnect" / in-progress
+    # "Reconnecting to server" screens), then resumable sessions continue.
+    reconnect_sweep(st, cfg, panes, affected, now)
     if flagged_affected:
         for key in flagged_affected:
             cooldowns[f"cap:{key}"] = now
@@ -23099,13 +25813,29 @@ def cycle(st, cfg, from_start=False):
             # markers alone (stale banner on an idle, normally-finished
             # pane) must never trigger a continue.
             strong_affected = {k: v for k, v in affected.items() if k in strong_keys}
-            weak_keys = [k for k in affected if k not in strong_keys]
+            # Turns aborted inside a recorded switch window were cut by our
+            # daemon stop (missed busy-carry), not by the user: resume them
+            # in place even though the interrupted ending alone is not
+            # "resumable" evidence like a usage-limit completion.
+            intr_affected = {}
+            for _k, _v in affected.items():
+                if not _v:
+                    continue
+                try:
+                    _ti_i = thread_info(_v)
+                except Exception:
+                    _ti_i = None
+                if _ti_i and _interrupted_by_switch(_ti_i[0], st):
+                    intr_affected[_k] = _v
+            resume_affected = {**strong_affected, **intr_affected}
+            weak_keys = [k for k in affected if k not in resume_affected]
             if weak_keys:
                 log(f"IGNORE marker-only trigger(s) {weak_keys}: no rollout limit event, quota unconfirmed")
-            if (strong_affected and recent_switch and cfg.get("auto_continue", True)
-                    and cfg.get("resume_backend", "auto") != "none"):
+            if ((strong_affected and recent_switch) or intr_affected) and cfg.get("auto_continue", True) \
+                    and cfg.get("resume_backend", "auto") != "none":
                 log("trigger not confirmed on current account, but a switch happened recently: resume-only (rollout-evidenced sessions only)")
-                handle_resume_only(st, strong_affected, cfg)
+                handle_resume_only(st, resume_affected, cfg,
+                                   allow_interrupted=set(intr_affected.values()) or None)
                 save_state(st)
             else:
                 log("IGNORE trigger: current account quota not exhausted (false marker)")
@@ -23117,9 +25847,9 @@ def cycle(st, cfg, from_start=False):
                 # could fire doomed continues against a lagging quota
                 # reading. Notify (throttled) instead; a later recorded
                 # switch re-enables resume-only via marker promotion.
-                if (strong_affected and cfg.get("auto_continue", True)
+                if (resume_affected and cfg.get("auto_continue", True)
                         and cfg.get("resume_backend", "auto") != "none"):
-                    _labels_su = "、".join(_session_label(s, max_title=10) for s in sorted(set(strong_affected.values())))
+                    _labels_su = "、".join(_session_label(s, max_title=10) for s in sorted(set(resume_affected.values())))
                     if _notify_exhausted(st,
                                          f"会话 {_labels_su or '?'} 因额度不足中断\n当前额度未显耗尽，请检查或手动继续",
                                          key="last_quota_warn", throttle_sec=6 * 3600,
@@ -23292,8 +26022,12 @@ def main():
         return cmd_switch(argv[1:])
     if argv and argv[0] == "config":
         return cmd_config(argv[1:])
+    if argv and argv[0] == "__codex-shim":
+        return cmd_codex_shim(argv[1:])
     if argv and argv[0] == "sessions":
         return cmd_sessions(argv[1:])
+    if argv and argv[0] == "resume":
+        return cmd_sessions(["resume"] + argv[1:])
     if argv and argv[0] == "check":
         return cmd_check(argv[1:])
     if argv and argv[0] == "tui":
@@ -23357,6 +26091,16 @@ def main():
                     slot_need = True
             except Exception as e:
                 log(f"WARN ensure slot check: {type(e).__name__}: {e}")
+        try:
+            _relay_hold = _non_official_pause_active(_ecfg)
+        except Exception:
+            _relay_hold = False
+        if _relay_hold:
+            # Relay card current: the watcher stops itself on entering
+            # the pause (ondemand); never resurrect it here. It starts
+            # again on a later ensure once an official card is selected.
+            log("ensure: non-official (relay) provider current, not starting service")
+            return 0
         present = codex_client_present()
         if not present and shutil.which("herdr"):
             try:
@@ -23416,6 +26160,15 @@ def main():
             CFG = load_config()  # hot-reload: config edits apply next cycle
             present = cycle(st, CFG, from_start=args.from_start) or codex_client_present()
             save_state(st)
+            if st.pop("_relay_exit", None):
+                log("relay pause: exiting watcher (ensure timer restarts it "
+                    "once an official provider is current)")
+                save_state(st)
+                try:
+                    (STATE_DIR / "watch.pid").unlink(missing_ok=True)
+                except OSError:
+                    pass
+                return 0
         except Exception as e:
             log(f"ERROR cycle: {type(e).__name__}: {e}")
             # Persist offsets/throttle keys advanced before the failure so

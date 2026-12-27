@@ -55,6 +55,11 @@ Codex 账号自动添加和验证，限流/降智时自动切号并续跑会话�
 不会，看门狗会自动暂停（默认 `pause_on_non_official: true`）：
 
 - 检测到 CC Switch 当前卡是非官方（中转/自定义）后，整周期暂停：不查额度、不降智检测、不标记、不自动切号，并推进 rollout 偏移避免中转期间的完成事件在切回后误触发；切回官方卡后自动恢复。手动切号（TUI 确认 / `switch`）仍然可用。
+- 暂停期间可直接原样敲 `codex resume <id>`（`~/.local/bin/codex` 轻量 shim，其它子命令与 `--last` 原样透传给 `/usr/bin/codex`，设 `CODEX_AUTO_SWITCH_CODEX_SHIM=0` 可临时关闭）：
+  - 默认 `resume_on_relay_via: "relay"`：把该会话最新完整副本（含 `history_base` 祖先链）同步到宿主 `~/.codex`（只复制不删槽位文件，写库前自动备份），修复宿主 `threads` 行里失效的 `rollout_path`，并把该行 `model_provider` 绑定为当前中转 provider（Codex 本身拒绝跨 provider 恢复，不改会尝试走官方鉴权），随后用宿主 daemon 在中转站直接续聊，不消耗 GPT 账号额度。若物化失败会自动回退槽位路线。
+  - 想改用槽位的官方 GPT 账号续聊：加 `--via slot`（如 `codex resume <id> --via slot`），或 `codex-auto-switch config set resume_on_relay_via slot`（也可在 TUI Settings → 中转时恢复方式 切换）。槽位路线以该槽位 `CODEX_HOME` + `--no-daemon` 拉起，读取槽内 `auth.json`。
+  - 停在官方卡时：走正常 daemon 并自动按需把会话迁移到当前活跃槽位。
+  - 等价入口：`codex-auto-switch resume <id或标题> [--via relay|slot]`（`sessions resume` 别名，支持标题/前缀）及 TUI Sessions 页 Enter。
 - `slot` 后端额外会取消发布宿主 control socket/`auth.json` 软链并停掉当前槽位 daemon，让宿主 Codex 直接使用 CC Switch 写入的中转配置；`cc-switch` 后端只停自动动作（daemon 与 `~/.codex` 配置本就归 CC Switch/Codex 管）。
 - 若设为 `false`，自动切号可能把中转配置覆盖回官方卡，建议保持开启。
 
@@ -92,6 +97,8 @@ codex-auto-switch check [--all-slots]        # 降智检测（单层: check audi
 codex-auto-switch pool list|detail|pin|enable|disable|unflag|shelve|unshelve|archive
 codex-auto-switch pool report [--days 30] [--json]   # 账号体检：废号（含归档）、出口与连带标记相关性
 codex-auto-switch switch <account>
+codex resume <id> [--via relay|slot]          # 经 ~/.local/bin/codex shim 原样无感恢复（默认走当前中转）
+codex-auto-switch resume <id或标题> [--via relay|slot] [--dry-run]  # 等价入口（sessions resume 别名）
 codex-auto-switch sessions [--search 词]     # 跨账号会话：resume <id>|merge
 codex-auto-switch slot init|add|list|verify|activate|sync|import-host|import-legacy
 codex-auto-switch config show|set <key> <value>
@@ -141,6 +148,17 @@ rollout 出现 usage_limit_exceeded / capacity ─┐
 - **会话交接可控**：`share_sessions` 的槽位间默认迁移允许的会话
   （含关闭会话全量同步 `slot sync` 与宿主会话批量导入 `slot import-host`）；
   关闭共享的槽位之间不拷任何会话、也不带摘要，新槽从全新会话开始。
+- **全局单份会话库**（`slot_global_session_store` 默认开）：所有 `share_sessions`
+  槽位的 `codex-home/sessions` 与 `archived_sessions` 软链到同一共享目录
+  （`~/codex-slots/shared/sessions`），每个号仍用自己的 `auth.json`、独立
+  daemon、数据库与代理。普通会话直接复用原文件、零拷贝；带分叉链的会话只在共享库
+  生成一次自包含规范文件（剥离文件头归属字段、保留完整历史），各号只在本地数据库
+  登记索引。跨号切换/恢复不再按槽位复制几十 GB 的会话副本。私密槽位
+  （`--no-share-sessions`）与宿主 `~/.codex/sessions` 保持独立目录；把某槽位改为
+  `--no-share-sessions` 会自动解链回独立空目录（共享数据不动）。查看/合并存量槽位：
+  `codex-auto-switch slot global-sessions`（预览）与
+  `codex-auto-switch slot global-sessions --apply`（迁移，自动停启运行中的 daemon，
+  迁移前备份各槽位数据库）。
 - **原生令牌管理**：槽位 auth 只存槽内 `codex-home/auth.json`，
   额度走 `wham/usage`、刷新走加锁原子写，该路径全程不碰 CC Switch 数据库
   （仅有中转暂停信号与旧数据统计两处只读）。
@@ -167,7 +185,7 @@ Windows `%APPDATA%\codex-auto-switch\config.json`（可用
 | 续跑 | `auto_continue`、`continue_prompt`、`merge_sessions_on_switch`、`resume_backend`（`auto/herdr/exec/none`） | 切后怎么接上原会话 |
 | 检测 | `degrade_check_on_switch`、`degrade_check_layers`、`degrade_check_max_concurrent`（默认 2）、`degrade_check_min_interval_sec`（默认 900s） | 切号后自动降智检测的强度与节流 |
 | 账号池 | `accounts.<账号>.enabled/priority/…`、`pool enable/disable/pin` | 每账号开关、优先级与地板覆盖 |
-| 后端/隔离 | `account_backend`（`cc-switch`/`slot`）、`slot_proxy_mode_default`、`slot_shared_proxy_url`、`slot_share_sessions_default` | slot 模式才生效，细节见隔离节 |
+| 后端/隔离 | `account_backend`（`cc-switch`/`slot`）、`slot_proxy_mode_default`、`slot_shared_proxy_url`、`slot_share_sessions_default`、`slot_global_session_store` | slot 模式才生效，细节见隔离节 |
 | 界面 | `notify`、`language`（`zh`/`en`/自动）、`tui_live_refresh_sec` | 通知与 TUI 语言/刷新 |
 
 加号/重登与降智检测的参数不在主配置里写死，而是工具自己用 `--describe`

@@ -24,6 +24,14 @@ cas.log = lambda *a, **k: None
 cas.DRY_RUN = False
 cas.CFG = cas.load_config()
 
+# Keep slot_init from copying multi-GB host runtime releases into /tmp tmpfs.
+import atexit
+import shutil
+_seed_rt = cas.STATE_DIR / "runtime" / "releases" / "0.0.0-testseed"
+_seed_rt.mkdir(parents=True, exist_ok=True)
+(_seed_rt / "placeholder").write_text("seed", encoding="utf-8")
+atexit.register(lambda: shutil.rmtree(_tmp, ignore_errors=True))
+
 cas.slot_init("slot-01", email="a@example.test")
 cas.slot_init("slot-02", email="b@example.test")
 cas.slot_init("slot-03", email="c@example.test")

@@ -131,10 +131,19 @@ assert h.escapes(), h.cmds
 assert h.prompts(), h.cmds
 
 # ---- 5. wedged forever + allow -> no prompt, but persisted for retry ----
-h = Harness(status="working")
-st = {}
-resume(h, aborted, allow={"sid1"}, st=st)
+# Transient parking must not pop a "resume failed" notice: the pending
+# retry usually succeeds on a later cycle.
+_notify_calls = []
+_orig_notify_failed = cas._notify_resume_failed
+cas._notify_resume_failed = lambda st_, body: _notify_calls.append(body)
+try:
+    h = Harness(status="working")
+    st = {}
+    resume(h, aborted, allow={"sid1"}, st=st)
+finally:
+    cas._notify_resume_failed = _orig_notify_failed
 assert not h.prompts(), h.cmds
+assert _notify_calls == [], _notify_calls
 assert "pane1" in (st.get("pending_continue") or {}), st
 assert st["pending_continue"]["pane1"]["sid"] == "sid1"
 
@@ -168,6 +177,20 @@ h = Harness()
 retry(h, ok_done, st)
 assert not h.prompts(), h.cmds
 assert "pane1" not in (st.get("pending_continue") or {}), st
+
+# ---- 7b. plain `codex` launch (argv sid empty) still busy-carries via the
+# Herdr binding; an argv sid wins over a stale binding ----
+_orig_tui_panes = cas._herdr_tui_panes
+try:
+    cas.thread_info = lambda sid: {"sid1": (dangling, "/tmp/proj"),
+                                   "sid-other": (ok_done, "/tmp/proj")}.get(sid)
+    cas._herdr_tui_panes = lambda: {"pane1": {"sid": "", "agent_session": "sid1"}}
+    assert cas._busy_tui_pane_sessions() == {"pane1": "sid1"}
+    cas._herdr_tui_panes = lambda: {"pane1": {"sid": "sid-other", "agent_session": "sid1"}}
+    assert cas._busy_tui_pane_sessions() == {}, "argv sid (finished) must win over stale binding"
+finally:
+    cas._herdr_tui_panes = _orig_tui_panes
+    cas.thread_info = orig["thread_info"]
 
 # ---- 8. handle_flagged carries other busy TUIs into the switch ----
 saved = {k: getattr(cas, k) for k in (

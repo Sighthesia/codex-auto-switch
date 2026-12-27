@@ -123,6 +123,45 @@ try:
                             {"continue_prompt": "continue"}, st=None,
                             pane_sessions={"pane1": "sid1"})
     assert [c for c in prompts if c[:3] == ["herdr", "agent", "prompt"]], prompts
+
+    # A stale usage-limit banner in scrollback must not override a clean
+    # completion; nor may a live dialog when the DB row describes the pane's
+    # live thread (a clean completion or manual interrupt is authoritative).
+    screen_text = ["You've hit your usage limit. Try again later.\nordinary transcript"]
+    def _screen_run(cmd, timeout=60, **k):
+        prompts.append(list(cmd))
+        if cmd[:3] == ["herdr", "pane", "read"]:
+            return _R(0, screen_text[0])
+        return _R()
+    cas.run = _screen_run
+    prompts.clear()
+    cas.thread_info = lambda sid: (clean, "/tmp/proj")
+    cas._resume_herdr_panes(["pane1"], {"id": "acc2", "name": "Next"}, "",
+                            {"continue_prompt": "continue"}, st=None,
+                            pane_sessions={"pane1": "sid1"})
+    assert not [c for c in prompts if c[:3] == ["herdr", "agent", "prompt"]], prompts
+
+    screen_text[0] = ("Request a limit increase\n"
+                      "enter select · esc back")
+    prompts.clear()
+    cas._resume_herdr_panes(["pane1"], {"id": "acc2", "name": "Next"}, "",
+                            {"continue_prompt": "continue"}, st=None,
+                            pane_sessions={"pane1": "sid1"})
+    assert not [c for c in prompts if c[:3] == ["herdr", "agent", "prompt"]], prompts
+    assert not [c for c in prompts if "send-keys" in c], prompts
+
+    # A live dialog may only override when the DB row points at a stale
+    # parent rollout (the pane's live thread is a different session).
+    _orig_live = cas._pane_live_session
+    cas._pane_live_session = lambda pane: "child-session"
+    try:
+        prompts.clear()
+        cas._resume_herdr_panes(["pane1"], {"id": "acc2", "name": "Next"}, "",
+                                {"continue_prompt": "continue"}, st=None,
+                                pane_sessions={"pane1": "sid1"})
+        assert [c for c in prompts if c[:3] == ["herdr", "agent", "prompt"]], prompts
+    finally:
+        cas._pane_live_session = _orig_live
 finally:
     cas.run, cas.pane_status, cas.time.sleep = orig_run, orig_status, orig_sleep
 

@@ -34,8 +34,17 @@ def _load(name, path):
 cas = _load("cas_lineage", ROOT / "codex-auto-switch")
 cas.log = lambda *a, **k: None
 cas.DRY_RUN = False
+
+# Keep slot_init from copying multi-GB host runtime releases into /tmp tmpfs.
+import atexit
+import shutil
+_seed_rt = cas.STATE_DIR / "runtime" / "releases" / "0.0.0-testseed"
+_seed_rt.mkdir(parents=True, exist_ok=True)
+(_seed_rt / "placeholder").write_text("seed", encoding="utf-8")
+atexit.register(lambda: shutil.rmtree(_tmp, ignore_errors=True))
 cas.CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
-cas.CONFIG_FILE.write_text(json.dumps({"account_backend": "slot"}), encoding="utf-8")
+cas.CONFIG_FILE.write_text(json.dumps({"account_backend": "slot",
+                                     "slot_global_session_store": False}), encoding="utf-8")
 cas.CFG = cas.load_config()
 
 

@@ -68,6 +68,11 @@ independently in its own isolated environment, and account shelving.
 No conflict — the watcher pauses itself (`pause_on_non_official: true` by default):
 
 - When CC Switch's current card is non-official (relay/custom), the whole cycle pauses: no quota queries, degrade checks, marking or automatic switching, and rollout offsets advance so relay-era events cannot fire stale triggers after switching back; it resumes automatically once an official card is current again. Manual switches (TUI confirm / `switch`) still work.
+- During the pause you can run plain `codex resume <id>` directly (a lightweight `~/.local/bin/codex` shim; all other subcommands and `--last` pass straight through to `/usr/bin/codex`, and `CODEX_AUTO_SWITCH_CODEX_SHIM=0` disables it):
+  - Default `resume_on_relay_via: "relay"`: copies the freshest complete thread lineage into host `~/.codex` (never deletes slot files; backs up the DB first), repairs a stale `threads.rollout_path`, and binds that row's `model_provider` to the current relay provider (Codex itself refuses cross-provider resume and would otherwise try official auth), then resumes natively on the relay without consuming GPT account quota. Falls back to the slot path automatically if host materialization fails.
+  - To resume with a slot's official GPT account instead: pass `--via slot` (e.g. `codex resume <id> --via slot`) or run `codex-auto-switch config set resume_on_relay_via slot` (also in TUI Settings). Slot mode launches with that slot's `CODEX_HOME` + `--no-daemon` and its `auth.json`.
+  - On an official card it uses the normal daemon and materializes the thread into the active slot on demand.
+  - Equivalent entries: `codex-auto-switch resume <id or title> [--via relay|slot]` (alias of `sessions resume`, supports prefixes/titles) and Enter in the TUI Sessions tab.
 - The `slot` backend additionally unpublishes the host control socket/`auth.json` symlinks and stops the active slot daemon so host Codex uses the relay config CC Switch wrote; the `cc-switch` backend only stops automatic actions (daemon/`~/.codex` config are owned by CC Switch/Codex anyway).
 - With `false`, automatic switching could overwrite the relay config back to an official card, so keep it enabled.
 
@@ -107,6 +112,8 @@ codex-auto-switch check [--all-slots]        # degrade check (per layer: check a
 codex-auto-switch pool list|detail|pin|enable|disable|unflag|shelve|unshelve|archive
 codex-auto-switch pool report [--days 30] [--json]   # audit: dead accounts (incl. archived), egress + collateral-mark correlation
 codex-auto-switch switch <account>
+codex resume <id> [--via relay|slot]           # native resume via ~/.local/bin/codex shim (defaults to current relay)
+codex-auto-switch resume <id or title> [--via relay|slot] [--dry-run]  # equivalent entry (alias of sessions resume)
 codex-auto-switch sessions [--search term]   # cross-account sessions: resume <id>|merge
 codex-auto-switch slot init|add|list|verify|activate|sync|import-host|import-legacy
 codex-auto-switch config show|set <key> <value>
@@ -162,6 +169,20 @@ Switching back to `cc-switch` never touches slot data; slots are Linux-only
   sessions migrate on switch (plus full closed-session sync via `slot sync`
   and bulk host import via `slot import-host`). Between non-sharing slots
   nothing is copied and no summary is carried — the new slot starts fresh.
+- **Global single session store** (`slot_global_session_store`, default on):
+  sharing slots symlink `codex-home/sessions` and `archived_sessions` into
+  one shared directory (`~/codex-slots/shared/sessions`), while each slot
+  keeps its own `auth.json`, daemon, state DB and proxy. Plain rollouts are
+  referenced in place (zero copy); fork chains are flattened once into a
+  single self-contained canonical rollout in the shared store, and slots only
+  register local `threads` index rows. Switching accounts no longer
+  duplicates tens of GB of rollout copies per slot. Private slots
+  (`--no-share-sessions`) and host `~/.codex/sessions` stay separate
+  directories; setting `--no-share-sessions` on a linked slot detaches it to
+  a fresh empty private directory without touching shared data. Inspect or
+  convert existing slots with `codex-auto-switch slot global-sessions`
+  (dry-run) and `codex-auto-switch slot global-sessions --apply` (stops and
+  restarts running slot daemons; backs up slot DBs first).
 - **Native token handling**: slot auth lives only in the slot's
   `codex-home/auth.json`; quota uses `wham/usage` and refresh uses locked
   atomic writes — the CC Switch DB is never touched on this path (only
@@ -190,7 +211,7 @@ and defaults: `config show` or the TUI Settings tab):
 | Resume | `auto_continue`, `continue_prompt`, `merge_sessions_on_switch`, `resume_backend` (`auto/herdr/exec/none`) | how sessions reconnect after a switch |
 | Detection | `degrade_check_on_switch`, `degrade_check_layers`, `degrade_check_max_concurrent` (default 2), `degrade_check_min_interval_sec` (900 s) | strength and throttling of post-switch degrade checks |
 | Account pool | `accounts.<account>.enabled/priority/…`, `pool enable/disable/pin` | per-account enable, priority and floor overrides |
-| Backend/isolation | `account_backend` (`cc-switch`/`slot`), `slot_proxy_mode_default`, `slot_shared_proxy_url`, `slot_share_sessions_default` | slot mode only; see the isolation section |
+| Backend/isolation | `account_backend` (`cc-switch`/`slot`), `slot_proxy_mode_default`, `slot_shared_proxy_url`, `slot_share_sessions_default`, `slot_global_session_store` | slot mode only; see the isolation section |
 | UI | `notify`, `language` (`zh`/`en`/auto), `tui_live_refresh_sec` | notifications and TUI language/refresh |
 
 Onboarding/re-login and degrade-check parameters are not hardcoded in the

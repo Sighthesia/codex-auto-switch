@@ -36,6 +36,14 @@ cas = _load("cas_archive", ROOT / "codex-auto-switch")
 cas.log = lambda *a, **k: None
 cas.DRY_RUN = False
 
+# Keep slot_init from copying multi-GB host runtime releases into /tmp tmpfs.
+import atexit
+import shutil
+_seed_rt = cas.STATE_DIR / "runtime" / "releases" / "0.0.0-testseed"
+_seed_rt.mkdir(parents=True, exist_ok=True)
+(_seed_rt / "placeholder").write_text("seed", encoding="utf-8")
+atexit.register(lambda: shutil.rmtree(_tmp, ignore_errors=True))
+
 
 def write_cfg(data):
     cas.CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -130,5 +138,45 @@ assert not cas.is_archived(qc, cfg)
 
 # ---- 6. unknown config has no archived field (backwards compatible) -----
 assert not cas.is_archived({"id": "nope", "name": "nope@x.test"}, {"accounts": {}})
+
+# ---- 7. TUI inactive overlay: select an archived row and restore it ------
+write_cfg({"account_backend": "slot", "accounts": {}})
+make_slot("slot-10", "ten@example.test")
+make_slot("slot-11", "eleven@example.test")
+cas._slot_set_active("slot-10")
+cas._archive_account("slot-10", "manual")
+cas._archive_account("slot-11", "manual")
+cas.save_account_cfg("slot-11", {"enabled": False, "disabled_reason": "degraded"})
+_results = [
+    {"id": "slot-10", "name": "ten@example.test", "email": "ten@example.test"},
+    {"id": "slot-11", "name": "eleven@example.test", "email": "eleven@example.test"},
+]
+_arch_rows = cas._inactive_accounts_data(cas.load_config(), results=_results)["archived"]
+assert len(_arch_rows) == 2, _arch_rows
+_chosen = next(r for r in _arch_rows if r["email"] == "eleven@example.test")
+_auth_before = cas._slot_auth_path("slot-11").read_text(encoding="utf-8")
+cas._unarchive_account(_chosen["id"])
+_arch_after = cas._inactive_accounts_data(cas.load_config(), results=_results)["archived"]
+assert len(_arch_after) == 1 and _arch_after[0]["id"] == "slot-10", _arch_after
+_q11 = {"id": "slot-11", "name": "eleven@example.test", "email": "eleven@example.test"}
+_cfg_r = cas.load_config()
+assert not cas.is_archived(_q11, _cfg_r)
+assert cas.account_cfg_for(_q11, _cfg_r).get("enabled") is False
+assert not cas.usable({"id": "slot-11", "name": "eleven@example.test", "ok": True,
+                       "five": 50, "seven": 60}, _cfg_r)
+assert cas._slot_auth_path("slot-11").read_text(encoding="utf-8") == _auth_before
+cas._enable_account("slot-11")
+assert cas.usable({"id": "slot-11", "name": "eleven@example.test", "ok": True,
+                   "five": 50, "seven": 60}, cas.load_config())
+rc, out = run_pool(["archived"])
+assert rc == 0 and "ten@example.test" in out and "eleven@example.test" not in out, out
+
+# TUI overlay labels are available in both languages
+for _key in ("keys_overlay_shelved", "keys_overlay_archive",
+             "confirm_unarchive", "archive_restore_failed"):
+    _zh = cas.s(_key, {"language": "zh"})
+    _en = cas.s(_key, {"language": "en"})
+    assert _zh != _key and _en != _key and _zh != _en, (_key, _zh, _en)
+assert any(k == "Enter" for k, _lbl in cas.s("keys_overlay_archive", {"language": "zh"}))
 
 print("ALL ACCOUNT ARCHIVE TESTS PASSED")

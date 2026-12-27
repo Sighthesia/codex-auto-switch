@@ -50,6 +50,9 @@ def jl(obj):
 _seed = cas.STATE_DIR / "runtime" / "releases" / "0.0.0-testseed"
 _seed.mkdir(parents=True, exist_ok=True)
 (_seed / "placeholder").write_text("seed", encoding="utf-8")
+import atexit
+import shutil
+atexit.register(lambda: shutil.rmtree(_tmp, ignore_errors=True))
 
 write_cfg({"account_backend": "slot"})
 
@@ -111,6 +114,7 @@ cas.slot_init("slot-01", email="a@example.test")
 cas.slot_init("slot-02", email="b@example.test")
 cas.slot_init("slot-03", email="c@example.test")
 cas._slot_update_meta("slot-03", {"share_sessions": False})
+cas._slot_unlink_global_sessions("slot-03")
 h1 = cas._slot_home("slot-01")
 rel_bin = h1 / "packages" / "app-server-daemon" / "releases" / "9.9.9-test" / "bin" / "codex"
 rel_bin.parent.mkdir(parents=True, exist_ok=True)
@@ -127,6 +131,14 @@ assert clone_bin.read_bytes() == rel_bin.read_bytes()
 with clone_bin.open("ab") as fh:
     fh.write(b"X")
 assert repo_bin.stat().st_size == rel_bin.stat().st_size
+# hidden staging dirs (e.g. interrupted installer .*.tmp) are never registered/provisioned
+_stage = h1 / "packages" / "app-server-daemon" / "releases" / ".9.9.9-test.1234.tmp"
+_stage.mkdir(parents=True, exist_ok=True)
+(_stage / "partial").write_bytes(b"PARTIAL")
+assert cas._register_runtime_releases(h1) == []
+assert not (cas.STATE_DIR / "runtime" / "releases" / _stage.name).exists()
+assert cas._provision_runtime_releases(h2) == []
+assert not (cas._slot_releases_root(h2) / _stage.name).exists()
 print("runtime releases OK")
 
 # ---- fabricate fork chain + subagent + private + orphan threads ----
@@ -139,13 +151,26 @@ def _db_backup(src, dst):
 _real_db = Path.home() / "codex-slots" / "slot-10" / "codex-home" / "state_5.sqlite"
 for _h in (h1, h2, cas._slot_home("slot-03")):
     if _real_db.exists():
-        _db_backup(_real_db, _h / "state_5.sqlite")
+        _dst_db = _h / "state_5.sqlite"
+        _db_backup(_real_db, _dst_db)
+        # Strip real user threads from the schema donor so pre-existing rows
+        # pointing at real rollout files cannot short-circuit slot sync.
+        _c = sqlite3.connect(str(_dst_db))
+        _first_id = _c.execute("SELECT id FROM threads LIMIT 1").fetchone()[0]
+        _c.execute("UPDATE threads SET rollout_path='', title='template' WHERE id=?", (_first_id,))
+        _c.execute("DELETE FROM threads WHERE id<>?", (_first_id,))
+        for _tbl in ("thread_spawn_edges", "thread_dynamic_tools", "session_model_ids"):
+            _c.execute(f"DELETE FROM {_tbl}")
+        _c.commit()
+        _c.close()
 
-PARENT = "01a26ec8-f768-7c73-9b69-de5a4fd298ee"
-CHILD = "01a26edb-3293-7d11-a13b-1823759f7655"
-SUBAG = "01a28ded-ea93-7d22-a790-a2d409e77b51"
-PRIVATE = "01a29000-0000-7000-8000-000000000003"
-ORPHAN = "01a29c99-023d-79c2-ac88-09504f4cee6a"
+# Synthetic UUIDs that do not exist in any real slot DB/rollout so cross-slot
+# source lookup cannot accidentally match real on-disk sessions.
+PARENT = "019c1101-0000-7000-8000-000000000001"
+CHILD = "019c1102-0000-7000-8000-000000000002"
+SUBAG = "019c1103-0000-7000-8000-000000000003"
+PRIVATE = "019c1104-0000-7000-8000-000000000004"
+ORPHAN = "019c1105-0000-7000-8000-000000000005"
 sess1 = h1 / "sessions" / "2026" / "01" / "02"
 sess1.mkdir(parents=True, exist_ok=True)
 base_lines = [
@@ -162,7 +187,7 @@ fork_lines = [
     {"type": "event_msg", "payload": {"type": "thread_settings_applied"}},
     {"type": "response_item", "payload": {"type": "message", "role": "user", "content": "child"}},
 ]
-fork_path = sess1 / f"rollout-2026-01-02T01-00-00-{CHILD}_01a29999-0000-7000-8000-000000000009.jsonl"
+fork_path = sess1 / f"rollout-2026-01-02T01-00-00-{CHILD}_019c1109-0000-7000-8000-000000000009.jsonl"
 fork_path.write_bytes(b"".join(jl(x) for x in fork_lines))
 sub_path = sess1 / f"rollout-2026-01-02T02-00-00-{SUBAG}.jsonl"
 sub_path.write_bytes(jl({"type": "session_meta", "payload": {"id": SUBAG, "session_id": PARENT, "cwd": "/tmp/proj"}}))

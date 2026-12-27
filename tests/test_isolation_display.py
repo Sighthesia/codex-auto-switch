@@ -21,6 +21,15 @@ loader.exec_module(cas)
 cas.log = lambda *a, **k: None
 cas.DRY_RUN = False
 
+# Keep slot_init from copying multi-GB host runtime releases into /tmp tmpfs.
+import atexit
+import shutil
+from pathlib import Path
+_seed_rt = Path(cas.STATE_DIR) / "runtime" / "releases" / "0.0.0-testseed"
+_seed_rt.mkdir(parents=True, exist_ok=True)
+(_seed_rt / "placeholder").write_text("seed", encoding="utf-8")
+atexit.register(lambda: shutil.rmtree(_tmp, ignore_errors=True))
+
 TMP = tmp = _tmp
 cas.CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
 

@@ -140,7 +140,7 @@ assert deg._capability_outcome({
                   '"message":"Unsupported value: \'disabled\' is not supported with this model."}}',
 }) == "unsupported"
 assert deg._capability_outcome({"status": 400, "error_body": "server_is_overloaded"}) == "capacity"
-assert deg._capability_outcome({"status": 401, "error_body": "token_revoked"}) == "inconclusive"
+assert deg._capability_outcome({"status": 401, "error_body": "token_revoked"}) == "auth"
 
 _orig_questions = deg.CAPABILITY_QUESTIONS
 _cap_seen = []

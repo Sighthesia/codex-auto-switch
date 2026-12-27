@@ -240,7 +240,13 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   account/added/shelved date/idle duration) and 归档 (archived:
   account/added/archived date/archived age/colored reason only — archived
   rows never fall back to shelved_at or show 静置/已静置);
-  Tab/←→/1/2 switch pages, scroll keys + Esc/q close. Degraded and archive
+  Tab/←→/1/2 switch pages, ↑↓/jk/PgUp/PgDn/Home/End move the selected row,
+  scroll keys + Esc/q close. On the 归档 page Enter prompts
+  (`confirm_unarchive`) and y/Y restores the selected account via
+  `_unarchive_account` (same as `pool unarchive`: clears only the archive
+  fields, keeps its enabled state and all data, refreshes the overlay and
+  local candidate view); the 静置 page is read-only here (unshelve via z on
+  the Accounts tab or `pool unshelve`). Degraded and archive
   are kept separate there (no status-class column); the archived-at-archive
   classification 降智/标记/普通 (`_archive_class_counts`: degraded marks or
   a pre-archive degraded check; any capacity/flagged mark; no mark
@@ -284,6 +290,34 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   id), without copying raw rollout/state or terminating the old TUI holder.
   Never share `sessions/`, `state_5.sqlite`, `logs_2.sqlite` or
   `installation_id` between slots.
+- Global single session store (`slot_global_session_store`, default true):
+  slots with effective `share_sessions` link `codex-home/sessions` and
+  `archived_sessions` to `~/codex-slots/shared/{sessions,archived_sessions}`
+  (bwrap sandboxes can resolve these symlinks because `~/codex-slots/shared`
+  is not masked). `slot_migrate_session` into a linked slot
+  (`_slot_uses_global_store`) takes `_slot_migrate_session_global`: plain
+  clean rollouts are reused in place; `history_base` fork chains are written
+  once per thread as one self-contained canonical rollout (creator_* and
+  `history_base` stripped from head). `_slot_global_quarantine_stale_rollouts`
+  (run before daemon start in `slot_start`, and in `slot_init`) moves every
+  non-canonical page/old-duplicate `.jsonl` for an indexed thread out of
+  `shared/sessions` into `shared/quarantine-rollouts/<ts>/` (manifest kept,
+  unindexed threads/side chats untouched), and `_slot_reconcile_global_rows`
+  repoints stale slot `threads` rows at the canonical path using the newest
+  healthy row metadata from another slot, resetting projections — Codex's
+  state DB backfill otherwise picks a truncated page/old copy and
+  `codex resume` shows only partial history. The canonical copy also sets
+  `threads` creator columns NULL and resets the projection under `canon.lock`
+  + manifest cache. Never run the legacy per-slot
+  quarantine/flatten/copy mutators on a shared-symlink home, and never
+  recurse-remove or `sorted(os.walk(...))` cleanups on one. Private slots
+  (`share_sessions=False`, auto-unlinked via `_slot_update_meta`) and host
+  `~/.codex/sessions` stay real directories (host keeps legacy copy
+  materialization). Bulk-convert existing slots via `slot global-sessions`
+  (dry-run) / `slot global-sessions --apply` (DB backups first, stops running
+  daemons and restarts only those previously running). Tests: legacy
+  multi-copy dedupe tests must pin `slot_global_session_store=False`; cover
+  shared behavior in `tests/test_global_session_store.py`.
 - Per-slot conversation sharing gates all of the above: slot.json
   `share_sessions` (new slots default from `slot_share_sessions_default`,
   true; toggle with `slot update <id> --share-sessions|--no-share-sessions`
@@ -313,17 +347,46 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   to the hosting pane so the TUI is prompted instead of routed to headless
   exec; `exec_resume_session` never terminates a live interactive TUI holder
   (it skips and lets the TUI reconnect to the new slot daemon); busy TUIs
-  with an in-flight turn (`_rollout_turn_active`, `_busy_tui_pane_sessions`)
+  with an in-flight turn (`_rollout_turn_active`, `_busy_tui_pane_sessions`;
+  foreground argv sid wins, Herdr binding is the fallback for plain `codex`
+  launches whose argv names no session)
   join the post-switch continue set with `allow_interrupted_sids` (on every
-  auto-switch path incl. `handle_flagged`); a dangling turn (`task_started`
+  auto-switch path incl. `handle_flagged`); a turn aborted inside a recorded
+  switch window (`_interrupted_by_switch`) is likewise resumed after
+  reconnect / parked by `check_resume_watch` instead of stranded as a
+  manual interrupt; a dangling turn (`task_started`
   with no terminal event — daemon killed before flushing `turn_aborted`)
   counts as interrupted for allow-listed sids, a pane wedged on "working"
   is settled with Escape when the rollout proves the turn is over, and a
   continue that still cannot be sent is persisted in `pending_continue`
   and retried by `retry_pending_continues` each cycle (45 s throttle, 4 h
-  expiry, dropped when a later turn completes ok); and
+  expiry, dropped when a later turn completes ok); `retry_pending_continues`
+  and `_resume_herdr_panes` defer panes currently showing a Codex reconnect
+  screen instead of waiting on them; and
   `_resume_herdr_panes` falls back to `herdr pane run` / `pane send-keys`
-  when a pane has no Herdr agent registration. Sub-agent threads
+  when a pane has no Herdr agent registration. `reconnect_sweep` (called
+  each cycle) reads only the visible screen (`--source visible`), matches
+  every reconnect wording ("Couldn't reconnect to the app server", legacy
+  "automatic reconnect failed/timed out/could not restore", and
+  in-progress "Reconnecting to server…"), tracks `reconnect_watch` per pane
+  regardless of Herdr `agent_status`, retries Ctrl+R until recovery, then
+  auto-continues only evidenced resumable work (recent usage-limit/capacity
+  completion, dangling in-flight turn, or parked `pending_continue`) and
+  never a cleanly finished, manually interrupted, or `waiting` session
+  (`_reconnect_continue_after`); the prompt final gate's limit-dialog
+  exception is strict (`pane_limit_dialog`: header + enter-select/esc-back
+  footer only), so a stale usage-limit banner in scrollback can never
+  resurrect a cleanly finished session. When a pane's visible screen shows the
+  agents Command Center (`_pane_blocked_composer_phase`) or an open side
+  conversation (`_pane_side_chat_open`: "Ask a follow-up question" /
+  side-conversation notices / full-height split divider), Herdr prompts
+  are never sent into the pane (they would land in the panel/preview/side
+  composer): non-fresh continues are queued onto the main thread by id via
+  `codex queue --thread <sid> --message <text> --resume`
+  (`_queue_thread_message`, slot-aware through `_slot_run`), pane-status
+  settle/dialog handling is bypassed for the backend path, fresh `/new`
+  handoffs still park pending, and `check_resume_watch` queues once and
+  pauses pane resend/idle settle until the panel closes. Sub-agent threads
   (`thread_source=subagent`) are never resume targets: collect/dispatch
   remaps them to their root parent (`_slot_resumable_target` via spawn
   edges), because Codex refuses to resume an unloaded multi-agent v2
@@ -332,7 +395,11 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   App-server runtime releases are shared via a local immutable repo
   (`STATE_DIR/runtime/releases/<version>/`): `slot_start`/`slot_init`
   register slot-local versions into it and clone missing versions into the
-  slot with `smart_copy` (reflink where supported); only
+  slot with `smart_copy` (reflink where supported), preserving symlinks
+  (`_smart_copy_tree` / `_mirror_tree_symlinks`, e.g. `codex -> bin/codex`;
+  existing dereferenced copies are repaired on seed/provision so the CLI
+  daemon installer accepts the release contents on a fresh slot's first
+  start); only
   `packages/app-server-daemon/releases/` is shared — the daemon root files
   (`install.lock`, `auto-update-version`, `selection-history`) stay
   per-slot writable. `slot dedupe` offline-replaces identical rollout/
@@ -582,6 +649,11 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   entry when the watched rollout shows a new turn-ending event, when the
   pane retires its fresh-session watch, OR (idle settle) once the pane has
   shown activity (`seen_busy`/`seen_activity`) and stayed idle for ≥8 s.
+  Limit re-hit alerts are deferred while a `pending_continue` /
+  `reconnect_watch` / `waiting` entry for the session is still in flight
+  (switch+reconnect routinely exceeds 90 s) and suppressed when the user
+  meanwhile finished the turn ok; transient parked continues (pane busy,
+  prompt send rc/exception) log only and never pop a resume-failed notice.
   Without the idle fallback a watch whose completion event is unreadable
   (e.g. the transcript moved to a new rollout file after slot
   migrate/flatten) lingered up to 4 h and kept the TUI banner
@@ -606,6 +678,15 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
   `~/.config/codex-auto-switch/config.json` (hot-reloaded each cycle).
 
 ## Verify before committing
+
+Most files in `tests/` are standalone scripts (top-level assertions, no `test_*`
+functions): run them directly with `python3 tests/test_<name>.py` rather than
+`pytest`. Any test calling `slot_init` must pre-seed a tiny
+`cas.STATE_DIR / "runtime" / "releases" / "0.0.0-testseed"` directory before the
+first `slot_init` and register `atexit` cleanup of its temp dir. Without the seed,
+`slot_init` copies ~1GB per slot of real host runtime releases into `/tmp` (an
+8GB tmpfs that cannot CoW-clone from btrfs) and can fill RAM/swap. Also avoid
+hardcoding real session UUIDs in fixtures — cross-slot lookup scans real slots.
 
 ```bash
 python3 -m py_compile codex-auto-switch

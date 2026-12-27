@@ -33,8 +33,18 @@ gw = _load("gw_slot", ROOT / "tools" / "slot-gateway.py")
 cas.log = lambda *a, **k: None
 cas.DRY_RUN = False
 
+# Keep slot_init from copying multi-GB host runtime releases into /tmp tmpfs.
+import atexit
+import shutil
+_seed_rt = cas.STATE_DIR / "runtime" / "releases" / "0.0.0-testseed"
+_seed_rt.mkdir(parents=True, exist_ok=True)
+(_seed_rt / "placeholder").write_text("seed", encoding="utf-8")
+atexit.register(lambda: shutil.rmtree(_tmp, ignore_errors=True))
+
 
 def write_cfg(data):
+    # Legacy per-slot lineage copy / offset assertions run on isolated homes.
+    data = {"slot_global_session_store": False, **data}
     cas.CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
     cas.CONFIG_FILE.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
     cas.CFG = cas.load_config()
