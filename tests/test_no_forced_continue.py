@@ -100,11 +100,19 @@ def sends():
 
 
 # ---- 1. composer input detection ----
+_FOOTER = "  GPT-6.3 Astra medium · Context 32% left\n  ← for agents · ? for shortcuts"
 assert cas._pane_composer_has_input("pane1") is False
-screen["pane1"] = "› Ask Codex to do anything\n  GPT-6.3 Astra · Context 75% left"
+screen["pane1"] = "› Ask Codex to do anything\n\n" + _FOOTER
 assert cas._pane_composer_has_input("pane1") is False
-screen["pane1"] = "› 帮我检查这段电路图\n  GPT-6.3 Astra"
+screen["pane1"] = "› 帮我检查这段电路图\n" + _FOOTER
 assert cas._pane_composer_has_input("pane1") is True
+# Live limit dialog selection rows use the same `›` prefix but no composer footer.
+screen["pane1"] = ("  Usage limit reached\n  Request a limit increase from your owner to continue using codex.\n"
+                   "  1. Yes (y)\n› 2. No (default) (n)\n\n  enter select · esc back")
+assert cas._pane_composer_has_input("pane1") is False
+# Transcript user messages (`› continue`) are not the composer either.
+screen["pane1"] = "› continue\n    ▸ Ran 2 commands\n› Ask Codex to do anything\n\n" + _FOOTER
+assert cas._pane_composer_has_input("pane1") is False
 _agents_screen = ("  Command Center  ^g    │ › preview\n"
                   "   All 14   Needs you 0  │   text\n")
 screen["pane1"] = _agents_screen
@@ -114,7 +122,7 @@ assert cas._pane_composer_has_input("pane1") is False
 
 # A user typing in the composer gets neither `n + enter` nor `continue`.
 screen["pane1"] = ("Request a limit increase\nenter select · esc back\n"
-                   "› 我正在输入新需求")
+                   "› 我正在输入新需求\n" + _FOOTER)
 calls.clear()
 st = {}
 cas._resume_herdr_panes(["pane1"], CAND, "", CFG, st=st,
@@ -123,7 +131,7 @@ assert prompts() == [] and sends() == [], calls
 assert st.get("pending_continue", {}).get("pane1", {}).get("sid") == "sid1", st
 
 # Resume watches pause while the user types (no silence resend / queue).
-screen["pane1"] = "› 我在写一个新 prompt"
+screen["pane1"] = "› 我在写一个新 prompt\n" + _FOOTER
 calls.clear()
 st_w = {"resume_watch": {"herdr:sid1": {
     "kind": "herdr", "pane": "pane1", "sid": "sid1", "email": "a@example.com",

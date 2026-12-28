@@ -10077,6 +10077,14 @@ CODEX_COMPOSER_PLACEHOLDERS = (
     "ask a follow-up question",
     "type a message",
 )
+CODEX_COMPOSER_FOOTER_MARKERS = (
+    "← for agents",
+    "? for shortcuts",
+)
+CODEX_DIALOG_FOOTER_MARKERS = (
+    "enter select",
+    "esc back",
+)
 
 
 def _pane_composer_has_input(pane):
@@ -10085,14 +10093,23 @@ def _pane_composer_has_input(pane):
     A pane whose user is typing a prompt has no active turn (agent_status
     idle/done), so status alone cannot distinguish it from a finished pane.
     Reading the visible screen avoids touching or overwriting the composer.
+    Only the real composer carries Codex's status/shortcut footer just below
+    it; transcript user messages (`› continue`) and modal selection rows
+    (`› 2. No (default) (n)`) also use the `›` prefix but have no such footer.
     """
     vis = _pane_visible_text(pane)
     if not vis or _pane_blocked_composer_phase_text(vis):
         return False
-    for ln in reversed([x.rstrip() for x in vis.splitlines()][-8:]):
-        m = re.match(r"^\s*›\s*(.*)$", ln)
+    lines = [x.rstrip() for x in vis.splitlines()]
+    for idx in range(len(lines) - 1, -1, -1):
+        m = re.match(r"^\s*›\s*(.*)$", lines[idx])
         if not m:
             continue
+        tail = "\n".join(lines[idx + 1:idx + 7]).lower()
+        if any(mk in tail for mk in CODEX_DIALOG_FOOTER_MARKERS):
+            return False
+        if not any(mk in tail for mk in CODEX_COMPOSER_FOOTER_MARKERS):
+            return False
         body = m.group(1).strip().lower()
         if not body or body in CODEX_COMPOSER_PLACEHOLDERS:
             return False
