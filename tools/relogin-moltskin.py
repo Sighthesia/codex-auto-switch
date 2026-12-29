@@ -1096,7 +1096,7 @@ def _select_workspace_and_continue(mk, pid, tid, expected_ws, plan_type):
                  "return ((r.closest('label')?.innerText||r.innerText)||'').replace(/\\s+/g,' ').trim().slice(0,100);})()")
     picked = mk.js(pid, tid, pick_expr)
     time.sleep(0.25)
-    clicked = _click_continue(mk, pid, tid, "continue|继续|allow|授权|authorize|get started|开始使用")
+    clicked = _click_continue(mk, pid, tid, "continue|继续|allow|授权|authorize|get started|开始使用|开始设置")
     return {"value": val, "label": chosen.get("label") or "", "picked": picked, "clicked": clicked}
 
 
@@ -1352,14 +1352,14 @@ def drive_browser_login(mk, pid, url, email, expected_ws, plan_type, timeout=90,
                     _mark_action()
                 else:
                     # Maybe a plain consent page with an Allow/Continue button.
-                    clicked = _click_continue(mk, pid, tid, "continue|继续|allow|授权|authorize|get started|开始使用")
+                    clicked = _click_continue(mk, pid, tid, "continue|继续|allow|授权|authorize|get started|开始使用|开始设置")
                     if clicked != "none":
                         _mark_action()
             time.sleep(0.8)
             continue
         # Generic consent/authorize page
         if "sign-in-with-chatgpt" in u or "authorize" in low or "授权" in text:
-            clicked = _click_continue(mk, pid, tid, "continue|继续|allow|授权|authorize|get started|开始使用")
+            clicked = _click_continue(mk, pid, tid, "continue|继续|allow|授权|authorize|get started|开始使用|开始设置")
             if clicked != "none":
                 time.sleep(0.8)
                 continue
@@ -2467,7 +2467,7 @@ def login_chatgpt_web(mk, pid, email, password, totp_secret, manual_timeout=600,
         # own name/handle/role.
         if "/onboarding" in url and (time.time() - last_action >= 2.0 or url != last_url):
             try:
-                _gs = _click_continue(mk, pid, tid, "^Get started$|^开始使用$|^进入$")
+                _gs = _click_continue(mk, pid, tid, "^Get started$|^开始使用$|^开始设置$|^进入$")
             except Exception:
                 _gs = "none"
             if _gs != "none":
