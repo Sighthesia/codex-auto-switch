@@ -77,6 +77,33 @@ assert (cas._slots_root() / "shared" / "base-config.toml").exists()
 assert (cas._slot_home("slot-01") / "config.toml").exists()
 assert cas._slot_ids() == ["slot-01", "slot-02"]
 
+# ---- 1b. base-config [mcp_servers] propagates from host on sync ----
+_fake_home = _tmp / "fakehome"
+(_fake_home / ".codex").mkdir(parents=True, exist_ok=True)
+(_fake_home / ".codex" / "config.toml").write_text(
+    'model_provider = "host-only-must-not-propagate"\n\n'
+    '[mcp_servers.github]\nurl = "https://api.githubcopilot.com/mcp/"\n\n'
+    '[mcp_servers.github.http_headers]\nAuthorization = "Bearer github_pat_NEWTOKEN"\n\n'
+    '[mcp_servers.lcsc-agent]\nurl = "https://agent.szlcsc.com/mcp"\n\n'
+    '[mcp_servers.node_repl]\ncommand = "/nonexistent/node_repl"\n', encoding="utf-8")
+_old_home = os.environ.get("HOME")
+os.environ["HOME"] = str(_fake_home)
+try:
+    cas._slot_sync_config("slot-01")
+finally:
+    if _old_home is None:
+        os.environ.pop("HOME", None)
+    else:
+        os.environ["HOME"] = _old_home
+_base_text = (cas._slots_root() / "shared" / "base-config.toml").read_text(encoding="utf-8")
+_slot_text = (cas._slot_home("slot-01") / "config.toml").read_text(encoding="utf-8")
+assert "github_pat_NEWTOKEN" in _base_text and "github_pat_NEWTOKEN" in _slot_text
+assert "[mcp_servers.lcsc-agent]" in _slot_text
+assert "node_repl" not in _slot_text, "desktop-internal server must not propagate"
+assert "host-only-must-not-propagate" not in _base_text, "non-MCP host keys must not propagate"
+import tomllib as _tomllib
+_tomllib.loads(_slot_text)
+
 v1 = cas._slot_verify_isolation("slot-01")
 v2 = cas._slot_verify_isolation("slot-02")
 assert v1["ok"] and v2["ok"], (v1, v2)

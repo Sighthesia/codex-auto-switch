@@ -1982,8 +1982,86 @@ def _slot_generate_machine_id():
 def _slot_base_config_path():
     return _slots_root() / "shared" / "base-config.toml"
 
+# Desktop-app-internal MCP servers the host config may carry; never slot material.
+_SLOT_BASE_MCP_DENY = {"node_repl", "cua_repl", "codex_app"}
+
+def _slot_mcp_blocks(text):
+    """Split TOML text into (name, block) per [mcp_servers.<name>(.<sub>)] table."""
+    blocks, name, buf = [], None, []
+    def flush():
+        if name is not None:
+            blocks.append((name, "".join(buf)))
+    for line in text.splitlines(keepends=True):
+        m = re.match(r"\s*\[mcp_servers\.([A-Za-z0-9_-]+)(?:\.[^\]]*)?\]\s*(?:#.*)?$", line)
+        h = re.match(r"\s*\[", line)
+        if m:
+            flush()
+            name, buf = m.group(1), [line]
+        elif h:
+            flush()
+            name, buf = None, []
+        elif name is not None:
+            buf.append(line)
+    flush()
+    merged = {}
+    for n, b in blocks:
+        merged[n] = merged.get(n, "") + b
+    return merged
+
+def _slot_refresh_base_mcp_from_host():
+    """Propagate host [mcp_servers.*] into shared base-config.toml.
+
+    The base is seeded from the host config once (slot_init) and then frozen;
+    without this, host-side MCP additions/token rotations never reach slots
+    (2026-12-28: rotated GitHub PAT + new lcsc-agent entry stayed host-only,
+    slots kept a revoked token). Only mcp_servers propagates — the rest of
+    the base stays as seeded so account-specific host values never leak in.
+    Desktop-internal servers are dropped. Failures keep the old base.
+    """
+    base = _slot_base_config_path()
+    host = Path.home() / ".codex" / "config.toml"
+    try:
+        if not base.exists() or not host.exists() or base.resolve() == host.resolve():
+            return
+        base_text, host_text = base.read_text(encoding="utf-8"), host.read_text(encoding="utf-8")
+    except OSError as e:
+        log(f"WARN slot base mcp refresh read: {e}")
+        return
+    host_blocks = {n: b for n, b in _slot_mcp_blocks(host_text).items()
+                   if n not in _SLOT_BASE_MCP_DENY}
+    if not host_blocks:
+        return
+    base_blocks = _slot_mcp_blocks(base_text)
+    if all(base_blocks.get(n) == b for n, b in host_blocks.items()) \
+            and not {n for n in base_blocks if n not in _SLOT_BASE_MCP_DENY} - set(host_blocks):
+        return
+    lines, out, inserted, skip = base_text.splitlines(keepends=True), [], False, False
+    for line in lines:
+        m = re.match(r"\s*\[mcp_servers\.([A-Za-z0-9_-]+)(?:\.[^\]]*)?\]\s*(?:#.*)?$", line)
+        h = re.match(r"\s*\[", line)
+        if m or h:
+            if m and not inserted:
+                out.append("\n".join(b.rstrip("\n") for b in host_blocks.values()) + "\n")
+                inserted = True
+            skip = bool(m)
+        if not skip:
+            out.append(line)
+    new_text = "".join(out)
+    if not inserted:
+        new_text = new_text.rstrip("\n") + "\n\n" + "\n".join(
+            b.rstrip("\n") for b in host_blocks.values()) + "\n"
+    try:
+        import tomllib
+        tomllib.loads(new_text)
+    except Exception as e:
+        log(f"WARN slot base mcp refresh rejected ({e}); keeping old base")
+        return
+    _slot_atomic_write(base, new_text, 0o600)
+    log("slot base-config.toml: refreshed [mcp_servers] from host config")
+
 def _slot_sync_config(slot_id):
     """Materialize <slot>/codex-home/config.toml from shared/base-config.toml."""
+    _slot_refresh_base_mcp_from_host()
     src = _slot_base_config_path()
     if not src.exists():
         src = Path.home() / ".codex" / "config.toml"

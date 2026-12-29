@@ -149,6 +149,14 @@ Design: `.specs/slot-isolation.md`; baseline/handoff:
 `HANDOFF-slot-isolation.md`. `~/codex-slots/` holds `slots.json`,
 `slots.lock`, `shared/base-config.toml`, `gateway/`, and per-slot
 `slot-XX/{slot.json,machine-id,dbus/machine-id,auth.lock,codex-home/}`.
+The base is seeded from the host `~/.codex/config.toml` once at first
+`slot_init`, but its `[mcp_servers.*]` tables are re-merged from the host
+config on every `_slot_sync_config` (`_slot_refresh_base_mcp_from_host`:
+desktop-internal `node_repl`/`cua_repl`/`codex_app` excluded, all other
+host keys stay out, invalid TOML keeps the old base) — otherwise host-side
+MCP additions and token rotations never reach slots (2026-12-28: a rotated
+GitHub PAT and a new lcsc-agent entry stayed host-only while slots kept a
+revoked token and prompted for authentication).
 `CODEX_SLOTS_DIR` overrides the root for tests. Invariants:
 
 - Single-active: at most one slot has a running `codex app-server` daemon.
