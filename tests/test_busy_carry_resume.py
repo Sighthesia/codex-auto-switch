@@ -192,6 +192,46 @@ finally:
     cas._herdr_tui_panes = _orig_tui_panes
     cas.thread_info = orig["thread_info"]
 
+# ---- 7c. plain `codex` launch with a lost Herdr agent_session is resolved
+# by cwd and carried when its rollout has a fresh in-flight turn ----
+_saved7c = {k: getattr(cas, k) for k in (
+    "_herdr_tui_panes", "thread_info", "resolve_unregistered_session",
+    "report_agent_session")}
+try:
+    reported7c = []
+    cas._herdr_tui_panes = lambda: {
+        "pane1": {"sid": "", "agent_session": "", "cwd": "/tmp/proj"},
+        "pane2": {"sid": "sid-other", "agent_session": "", "cwd": "/tmp/proj"},
+    }
+    cas.thread_info = lambda sid: {"sid1": (dangling, "/tmp/proj"),
+                                   "sid-other": (ok_done, "/tmp/proj")}.get(sid)
+    seen_exclude = []
+    def _resolve(cwd, exclude):
+        seen_exclude.append(set(exclude))
+        return "sid1" if cwd == "/tmp/proj" else None
+    cas.resolve_unregistered_session = _resolve
+    cas.report_agent_session = lambda pane, sid: reported7c.append((pane, sid)) or True
+    assert cas._busy_tui_pane_sessions() == {"pane1": "sid1"}
+    assert reported7c == [("pane1", "sid1")], reported7c
+    assert "sid-other" in seen_exclude[0], seen_exclude
+
+    # A stale dangling rollout (old mtime) must not be carried or rebound.
+    _mtime = os.path.getmtime(dangling)
+    try:
+        os.utime(dangling, (time.time() - cas.UNBOUND_BUSY_MAX_AGE_SEC - 60,) * 2)
+        reported7c.clear()
+        assert cas._busy_tui_pane_sessions() == {}
+        assert reported7c == [], reported7c
+    finally:
+        os.utime(dangling, (_mtime, _mtime))
+
+    # Unresolvable pane stays out of the carry set.
+    cas.resolve_unregistered_session = lambda cwd, exclude: None
+    assert cas._busy_tui_pane_sessions() == {}
+finally:
+    for k, v in _saved7c.items():
+        setattr(cas, k, v)
+
 # ---- 8. handle_flagged carries other busy TUIs into the switch ----
 saved = {k: getattr(cas, k) for k in (
     "_busy_tui_pane_sessions", "switch_and_resume", "_smart_select_candidates",

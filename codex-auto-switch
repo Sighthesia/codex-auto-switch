@@ -10544,19 +10544,52 @@ def _rollout_turn_active(path):
     except OSError:
         return False
 
+UNBOUND_BUSY_MAX_AGE_SEC = 600
+
+
 def _busy_tui_pane_sessions():
     """{pane_id: sid} interactive Codex TUIs whose thread currently has an
     in-flight turn (would be interrupted by the daemon stop during a switch).
     Resolved from the pane's actual foreground process, not Herdr's possibly
-    stale agent_session binding."""
+    stale agent_session binding. A plain `codex` launch with a lost binding
+    falls back to the newest unbound thread in the pane's cwd."""
     out = {}
-    for pane, info in _herdr_tui_panes().items():
+    panes = _herdr_tui_panes()
+    bound = {info.get("sid") or info.get("agent_session") or ""
+             for info in panes.values()
+             if (info.get("sid") or info.get("agent_session"))}
+    for pane, info in panes.items():
         sid = info.get("sid") or info.get("agent_session") or ""
+        resolved = False
+        if not sid:
+            try:
+                sid = resolve_unregistered_session(info.get("cwd") or "", bound) or ""
+            except Exception:
+                sid = ""
+            if sid:
+                bound.add(sid)
+                resolved = True
         if not sid:
             continue
-        ti = thread_info(sid)
-        if ti and _rollout_turn_active(ti[0]):
+        try:
+            ti = thread_info(sid)
+        except Exception:
+            ti = None
+        if not ti:
+            continue
+        if resolved:
+            # A resolved (unbound) pane has no authoritative Herdr binding,
+            # so require a recently written rollout before trusting a
+            # dangling task_started as a live in-flight turn.
+            try:
+                if time.time() - os.path.getmtime(ti[0]) > UNBOUND_BUSY_MAX_AGE_SEC:
+                    continue
+            except OSError:
+                continue
+        if _rollout_turn_active(ti[0]):
             out[pane] = sid
+            if resolved:
+                report_agent_session(pane, sid)
     return out
 
 def _rollout_completion_error_since(path, offset):
@@ -25412,10 +25445,20 @@ def reconnect_sweep(st, cfg, panes, affected=None, now=None):
             st.setdefault("trigger_cooldown", {})[f"recon:{pane}"] = now
             changed = True
     for pane, p, ent in recovered:
-        sid = p.get("session") or ent.get("sid") or ""
         if pane in affected:
             log(f"reconnect recovered pane={pane}; continuation handled by trigger path")
             continue
+        sid = p.get("session") or ent.get("sid") or ""
+        if not sid:
+            # Plain `codex` launch with a lost Herdr agent_session: recover
+            # the session by cwd so a daemon-restart cut turn can continue.
+            _bound_sids = {x.get("session") for x in panes if x.get("session")}
+            try:
+                sid = resolve_unregistered_session(p.get("cwd") or "", _bound_sids) or ""
+            except Exception:
+                sid = ""
+            if sid:
+                report_agent_session(pane, sid)
         _reconnect_continue_after(st, cfg, pane, sid)
     if rw is not None and not rw:
         st.pop("reconnect_watch", None)
