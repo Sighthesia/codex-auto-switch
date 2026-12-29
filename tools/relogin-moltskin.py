@@ -2467,7 +2467,7 @@ def login_chatgpt_web(mk, pid, email, password, totp_secret, manual_timeout=600,
         # own name/handle/role.
         if "/onboarding" in url and (time.time() - last_action >= 2.0 or url != last_url):
             try:
-                _gs = _click_continue(mk, pid, tid, "^Get started$|^开始使用$|^开始设置$|^进入$")
+                _gs = _click_continue(mk, pid, tid, "^Get started$|^开始使用$|^开始设置$|^进入$|^不复制，继续$|^不复制,继续$")
             except Exception:
                 _gs = "none"
             if _gs != "none":
