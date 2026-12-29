@@ -2278,7 +2278,7 @@ def login_chatgpt_web(mk, pid, email, password, totp_secret, manual_timeout=600,
         # form) only appears for an authenticated session that just joined
         # a workspace. Skip it entirely: the OAuth flow below does not need
         # the web profile form completed.
-        if "introduce yourself" in low:
+        if "introduce yourself" in low or ("自我介绍" in text and "你的名字" in text):
             log(f"  已进入新工作区欢迎页，跳过资料完善直接继续 OAuth: {email}")
             return tid
         # Page classification. Authenticator MFA pages also say "6-digit
