@@ -1132,22 +1132,43 @@ def _check_capability(opener, token, account, originator, models, progress=None)
         per = {}
         outcome = "ok"
         err_body = None
+        answered = 0  # questions the server actually answered at this effort
         for qid, prompt, kind, param in CAPABILITY_QUESTIONS:
             r = _codex_probe(opener, token, account, originator, m, prompt,
                              effort=effort, max_out=1024, timeout=240)
             oc = _capability_outcome(r)
+            if oc == "capacity":
+                # A single server_is_overloaded may be transient pool-wide
+                # congestion (healthy accounts hit it too, with slow TTFTs
+                # on the successful probes around it). Retry once before
+                # treating it as account-level evidence.
+                time.sleep(3)
+                r = _codex_probe(opener, token, account, originator, m, prompt,
+                                 effort=effort, max_out=1024, timeout=240)
+                oc = _capability_outcome(r)
             per[qid] = {"pass": (None if oc == "auth"
                                  else _capability_pass(kind, param, r.get("text") or "")),
                         "status": r.get("status"), "ms": r.get("ms"),
                         "answer": (r.get("text") or "")[:120]}
             if oc in ("capacity", "unsupported", "auth"):
-                outcome = oc
-                if oc != "auth":
-                    per[qid]["pass"] = False
                 err_body = (r.get("error_body") or r.get("sse_error")
                             or r.get("error") or "")
                 per[qid]["error"] = str(err_body)[:200]
+                if oc == "capacity" and answered:
+                    # The persistent effort already answered earlier
+                    # questions, so it is available; this overload is pool
+                    # congestion mid-run, not proof the account is flagged.
+                    # Stop without condemning the model.
+                    per[qid]["pass"] = None
+                    if outcome == "ok":
+                        outcome = "inconclusive"
+                    break
+                outcome = oc
+                if oc != "auth":
+                    per[qid]["pass"] = False
                 break  # effort rejected / flagged / auth revoked: further probes are pointless
+            if oc == "ok":
+                answered += 1
             if oc == "inconclusive" and outcome == "ok":
                 outcome = "inconclusive"
         entry = {"score": sum(1 for v in per.values() if v["pass"]),

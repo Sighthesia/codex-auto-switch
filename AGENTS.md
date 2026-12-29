@@ -52,8 +52,14 @@ usage limit, restart the Codex app-server daemon, and resume Herdr panes.
   standalone probe (`source: "probe"`).
   Capability probes astra >= 6.3 at `reasoning.effort=disabled` (GPT-6.3
   Astra's persistent effort; the luna control stays at `medium`): a
-  `unsupported_value` rejection or capacity overload on that effort proves
-  the account was routed to the luna pool / flagged -> degraded. (The
+  `unsupported_value` rejection on that effort proves
+  the account was routed to the luna pool / flagged -> degraded; a capacity
+  overload counts only when no question at that effort has been answered
+  yet (one retry first) — an overload after successful answers is pool
+  congestion mid-run and only makes that model's outcome inconclusive
+  (2026-12-29 slot-16 false positive: 5/6 answered at `disabled`, then
+  `server_is_overloaded` on the last probe during a global TTFT spike).
+  (The
   standalone persistent layer was removed; its strength now lives in the
   capability layer.) `server_is_overloaded`
   ("Selected model is at capacity") also means the account is flagged:
