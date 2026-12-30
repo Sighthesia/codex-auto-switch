@@ -80,10 +80,23 @@ assert compact.startswith("当前 3/3 · 历史最高 3"), compact
 assert "运行: slot-01, slot-02, slot-03" in compact, compact
 en = cas._degrade_concurrency_text(st, cfg, zh=False, compact=True)
 assert "current 3/3" in en and "peak 3" in en and "running:" in en, en
-# TUI panel compact pair: current/historical peak (e.g. "0/2")
+# TUI panel compact pair: current/concurrency limit (peak shown separately)
 assert cas._degrade_concurrency_pair(st) == "3/3", cas._degrade_concurrency_pair(st)
-st_pair = {"current": 0, "peak": 2}
-assert cas._degrade_concurrency_pair(st_pair) == "0/2", cas._degrade_concurrency_pair(st_pair)
+st_pair = {"current": 0, "peak": 2, "limit": 3}
+assert cas._degrade_concurrency_pair(st_pair) == "0/3", cas._degrade_concurrency_pair(st_pair)
+assert cas._degrade_concurrency_pair({"current": 1, "peak": 2}) == "1/1"
+assert cas._degrade_concurrency_pair(None) == "0/1"
+# dash_conc renders current/limit plus the historical peak (zh + en)
+zh_conc = cas._STR["zh"]["dash_conc"].format(
+    pair=cas._degrade_concurrency_pair(st_pair), peak=st_pair["peak"])
+assert zh_conc == "并发数 0/3（峰值 2）", zh_conc
+en_conc = cas._STR["en"]["dash_conc"].format(
+    pair=cas._degrade_concurrency_pair(st_pair), peak=st_pair["peak"])
+assert en_conc == "concurrency 0/3 (peak 2)", en_conc
+# TUI idle redraw signature reacts to live permit/peak/limit changes
+sig_active = cas._degrade_concurrency_signature(st)
+assert sig_active == cas._degrade_concurrency_signature(cas._degrade_concurrency_status(cfg))
+assert sig_active[0] == 3 and len(sig_active[1]) == 3
 
 # ---- 4. release clears active entries but keeps historical peak ---------
 for gate in (g3, h2, g1):
@@ -105,6 +118,18 @@ st = cas._degrade_concurrency_status(cfg)
 assert st["current"] == 1 and st["peak"] == 3, st
 cas._degrade_gate_release(g5)
 assert cas._degrade_concurrency_status(cfg)["current"] == 0
+sig_idle = cas._degrade_concurrency_signature(cas._degrade_concurrency_status(cfg))
+assert sig_idle[0] == 0 and sig_idle[1] == () and sig_idle[2] == 3
+g6_sig, skip6s = cas._degrade_gate_acquire(cfg, "manual", key="slot-06")
+assert g6_sig and not skip6s, skip6s
+sig_busy = cas._degrade_concurrency_signature(cas._degrade_concurrency_status(cfg))
+assert sig_busy != sig_idle and sig_busy[0] == 1, (sig_idle, sig_busy)
+assert sig_busy[1][0][1] == "slot-06", sig_busy
+cas._degrade_gate_release(g6_sig)
+assert cas._degrade_concurrency_signature(cas._degrade_concurrency_status(cfg)) == sig_idle
+# limit changes and peak updates also move the signature
+assert cas._degrade_concurrency_signature({**st, "limit": 4}) != sig_active
+assert cas._degrade_concurrency_signature({**st, "peak": 4, "peak_at": 1.0}) != sig_active
 
 # ---- 5. `check --concurrency` text + JSON --------------------------------
 buf = io.StringIO()

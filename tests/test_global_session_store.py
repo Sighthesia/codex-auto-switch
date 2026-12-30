@@ -3,7 +3,7 @@
 
 Run directly: python3 tests/test_global_session_store.py
 """
-import atexit, contextlib, importlib.util, io, json, os, shutil, sqlite3, tempfile, time
+import atexit, contextlib, importlib.machinery, importlib.util, io, json, os, shutil, sqlite3, tempfile, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent

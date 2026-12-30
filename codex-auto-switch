@@ -911,7 +911,7 @@ _STR = {
         "dash_today_usage": "今日用量 ≈{x:.1f}×",
         "dash_shelved": "静置 {n}",
         "dash_pending": "新增中 {n}",
-        "dash_conc": "并发数 {pair}（当前/最大）",
+        "dash_conc": "并发数 {pair}（峰值 {peak}）",
         "dash_loading": "额度加载中…",
         "dash_adv_empty": "还没有账号，按 a 新增",
         "dash_adv_ok": "当前账号可用，无需操作",
@@ -1333,7 +1333,7 @@ _STR = {
         "dash_today_usage": "used today ≈{x:.1f}×",
         "dash_shelved": "shelved {n}",
         "dash_pending": "adding {n}",
-        "dash_conc": "concurrency {pair} (now/peak)",
+        "dash_conc": "concurrency {pair} (peak {peak})",
         "dash_loading": "Loading quota…",
         "dash_adv_empty": "No accounts yet — press a to add",
         "dash_adv_ok": "Current account is fine — no action needed",
@@ -15487,8 +15487,22 @@ def _degrade_concurrency_text(st, cfg=None, zh=None, compact=False):
 
 
 def _degrade_concurrency_pair(st):
-    """Compact TUI value: current/historical peak, e.g. '0/2'."""
-    return f"{int(st.get('current') or 0)}/{int(st.get('peak') or 0)}"
+    """Compact TUI value: current/limit, e.g. '0/2'."""
+    cur = int((st or {}).get("current") or 0)
+    limit = max(1, int((st or {}).get("limit") or 1))
+    return f"{cur}/{limit}"
+
+
+def _degrade_concurrency_signature(st):
+    """Stable marker for live concurrency + peak changes (TUI redraw poll)."""
+    st = st or {}
+    active = tuple(
+        (int(a.get("permit") or 0), str(a.get("key") or ""),
+         str(a.get("trigger") or ""), int(a.get("pid") or 0))
+        for a in (st.get("active") or []))
+    return (int(st.get("current") or 0), active,
+            int(st.get("peak") or 0), float(st.get("peak_at") or 0),
+            int(st.get("limit") or 0))
 
 
 class _DegradeGate:
@@ -20514,8 +20528,13 @@ def run_tui():
                     return p.stat().st_mtime_ns
                 except OSError:
                     return -1
+            try:
+                _conc_sig = _degrade_concurrency_signature(
+                    _degrade_concurrency_status(_cfg_now()))
+            except Exception:
+                _conc_sig = None
             return (_mt(CONFIG_FILE), _mt(STATE_FILE), _mt(_pending_adds_path()),
-                    time.strftime("%Y-%m-%d %H:%M"))
+                    time.strftime("%Y-%m-%d %H:%M"), _conc_sig)
 
         # Async quota loading: render immediately with placeholder rows and
         # query in a background thread, so config edits are never blocked by
@@ -21141,7 +21160,8 @@ def run_tui():
             ]
             _conc = ov.get("degrade_concurrency") or {}
             _st_cells.append((s("dash_conc", cfg_l).format(
-                pair=_degrade_concurrency_pair(_conc)),
+                pair=_degrade_concurrency_pair(_conc),
+                peak=int(_conc.get("peak") or 0)),
                 theme.warn if int(_conc.get("current") or 0) else theme.muted))
             if int(t.get("nodata") or 0):
                 _st_cells.append((s("dash_nodata", cfg_l).format(
@@ -22123,7 +22143,8 @@ def run_tui():
                 n=_astat["week"], total=_astat["total"] or total), theme.text))
             # 并发数 before the optional counters so narrow terminals keep it.
             status_cells.append((s("dash_conc", cfg_now).format(
-                pair=_degrade_concurrency_pair(conc or {})),
+                pair=_degrade_concurrency_pair(conc or {}),
+                peak=int((conc or {}).get("peak") or 0)),
                 theme.warn if conc_cur else theme.muted))
             if nodata_n:
                 status_cells.append((s("dash_nodata", cfg_now).format(n=nodata_n), theme.warn))

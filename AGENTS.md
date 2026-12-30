@@ -119,10 +119,13 @@ usage limit, restart the Codex app-server daemon, and resume Herdr panes.
   permit holder writes `degrade-check-active-<n>.json` (key/trigger/start/pid)
   and `_degrade_update_peak` persists the monotonic historical peak in
   `degrade-check-peak.json`; `_degrade_concurrency_status` probes the permit
-  locks to report current/max (running accounts + trigger), peak + timestamp.
+  locks to report current/limit (running accounts + trigger), peak + timestamp.
   Shown in the TUI Accounts-tab advice overview board as a compact
-  `并发 当前/历史峰值` chip (`0/2`) and as
-  `⏳ 检测中` on checking account cards, `status` text/JSON
+  `并发数 当前/上限（峰值 历史峰值）` chip (`并发数 0/2（峰值 2）`) and as
+  `⏳ 检测中` on checking account cards; `_ui_stamp()` includes
+  `_degrade_concurrency_signature()` so external checks (watcher/CLI/batch)
+  trigger a redraw within the 1 s idle poll, not just own TUI workers.
+  `status` text/JSON
   (`degrade_concurrency`), `check --concurrency [--json]` (full detail), and
   batch headers/summaries. Every completed check
   (healthy included) leaves a per-account latest check mark with timestamp
@@ -615,8 +618,8 @@ revoked token and prompted for authentication).
   `_overview_add_stats` — returns week/month/total; overview shows week/total
   only; slot.json `created_at` for slots, token `login_at` proxy for
   cc-switch; total = all accounts incl. archived), then
-  no-data/shelved/pending when non-zero and `并发数 {now}/{peak}
-  （当前/最大）`. `用量`: `切号次数 {today}/{week}（今日/本周）` (since
+  no-data/shelved/pending when non-zero and `并发数 {now}/{limit}
+  （峰值 {peak}）`. `用量`: `切号次数 {today}/{week}（今日/本周）` (since
   local midnight / Monday 00:00, from state `switch_history`) — long-term
   (3650 d) `[ts, kind, pid]` history appended by
   `switch_and_resume` (auto), `_record_switch_event` (manual) and the
