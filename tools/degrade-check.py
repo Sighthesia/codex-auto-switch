@@ -111,6 +111,10 @@ DEGRADE_ENV_LOCKED = "CODEX_AUTO_SWITCH_DEGRADE_LOCKED"
 _PROBE_PACE_FILE = STATE_DIR / "probe-pace.json"
 _PROBE_PACE_LOCK_FILE = STATE_DIR / ".probe-pace.lock"
 _DEGRADE_PERMIT_RE = re.compile(r"^degrade-check-permit-(\d+)\.lock$")
+_INFLIGHT_RE = re.compile(r"^degrade-check-inflight-(\d+)-(\d+)\.json$")
+_INFLIGHT_STALE_SEC = 600
+_INFLIGHT_CTX = {"key": "", "trigger": "", "limit": 2}
+_INFLIGHT_SEQ = 0
 
 
 def _canonical_layers(value):
@@ -409,10 +413,151 @@ def _degrade_update_peak(maxc, key, trigger):
                 pass
 
 
+def _degrade_pid_alive(pid):
+    pid = int(pid or 0)
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+
+
+def _degrade_inflight_files():
+    """[(path, meta)] for live in-flight probe requests; prunes orphans."""
+    try:
+        files = list(STATE_DIR.glob("degrade-check-inflight-*.json"))
+    except OSError:
+        return []
+    out = []
+    now = time.time()
+    for p in files:
+        if not _INFLIGHT_RE.match(p.name):
+            continue
+        try:
+            meta = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            try:
+                p.unlink()
+            except OSError:
+                pass
+            continue
+        pid = int(meta.get("pid") or 0)
+        started_at = float(meta.get("started_at") or 0)
+        if (not _degrade_pid_alive(pid)
+                or (started_at and now - started_at > _INFLIGHT_STALE_SEC)):
+            try:
+                p.unlink()
+            except OSError:
+                pass
+            continue
+        out.append((p, meta))
+    out.sort(key=lambda x: (int(x[1].get("pid") or 0),
+                            str(x[1].get("id") or x[0].name)))
+    return out
+
+
+def _degrade_inflight_rows():
+    rows = []
+    for p, meta in _degrade_inflight_files():
+        rows.append({
+            "id": str(meta.get("id") or p.stem),
+            "key": str(meta.get("key") or ""),
+            "trigger": str(meta.get("trigger") or ""),
+            "model": str(meta.get("model") or ""),
+            "started_at": float(meta.get("started_at") or 0),
+            "pid": int(meta.get("pid") or 0),
+        })
+    return rows
+
+
+def _degrade_update_inflight_peak(maxc, key, trigger):
+    """Persist the observed in-flight request count (this request included)."""
+    rows = _degrade_inflight_rows()
+    count = len(rows)
+    keys = []
+    for r in rows:
+        k = r.get("key") or ""
+        if k and k not in keys:
+            keys.append(k)
+    if key and str(key) not in keys:
+        keys.append(str(key))
+    lf = None
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        lf = open(DEGRADE_PEAK_LOCK_FILE, "a+")
+        deadline = time.time() + 2.0
+        while not _acquire_file_lock(lf):
+            if time.time() >= deadline:
+                break
+            time.sleep(0.02)
+        old = {}
+        try:
+            old = json.loads(DEGRADE_PEAK_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            old = {}
+        if count > int(old.get("inflight_peak") or 0):
+            data = dict(old)
+            data.update({
+                "inflight_peak": count, "inflight_at": time.time(),
+                "inflight_limit": int(maxc), "inflight_keys": keys,
+                "inflight_trigger": str(trigger or ""),
+            })
+            tmp = DEGRADE_PEAK_FILE.with_name(
+                f"{DEGRADE_PEAK_FILE.name}.tmp.{os.getpid()}.{time.time_ns()}")
+            tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, DEGRADE_PEAK_FILE)
+    except Exception:
+        pass
+    finally:
+        if lf is not None:
+            try:
+                lf.close()
+            except OSError:
+                pass
+
+
+def _inflight_begin(model, key=None, trigger=None, limit=None):
+    """Register one HTTP probe as in-flight; returns its marker path."""
+    global _INFLIGHT_SEQ
+    _INFLIGHT_SEQ += 1
+    pid, seq = os.getpid(), _INFLIGHT_SEQ
+    p = STATE_DIR / f"degrade-check-inflight-{pid}-{seq}.json"
+    now = time.time()
+    owner_key = str(key if key is not None else (_INFLIGHT_CTX.get("key") or ""))
+    owner_trig = str(trigger if trigger is not None else (_INFLIGHT_CTX.get("trigger") or ""))
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_name(f"{p.name}.tmp.{pid}")
+        tmp.write_text(json.dumps({
+            "id": f"{pid}-{seq}", "pid": pid,
+            "key": owner_key, "trigger": owner_trig,
+            "model": str(model or ""), "started_at": now,
+        }, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, p)
+    except Exception:
+        return None
+    _degrade_update_inflight_peak(
+        limit or _INFLIGHT_CTX.get("limit") or 2, owner_key, owner_trig)
+    return p
+
+
+def _inflight_end(path):
+    if path is None:
+        return
+    try:
+        Path(path).unlink()
+    except OSError:
+        pass
+
+
 def _degrade_concurrency_status(cfg):
-    """Current running checks + configured limit + historical peak."""
+    """In-flight probe requests + running checks + configured cap + peaks."""
     maxc = _max_concurrent_checks(cfg)
-    active = []
+    checks = []
     for i, p in _degrade_permit_files():
         if not _degrade_file_is_locked(p):
             continue
@@ -420,26 +565,32 @@ def _degrade_concurrency_status(cfg):
             meta = json.loads(_degrade_active_path(i).read_text(encoding="utf-8"))
         except Exception:
             meta = {}
-        active.append({
+        checks.append({
             "permit": i,
             "key": str(meta.get("key") or ""),
             "trigger": str(meta.get("trigger") or ""),
             "started_at": float(meta.get("started_at") or 0),
             "pid": int(meta.get("pid") or 0),
         })
-    active.sort(key=lambda a: a["permit"])
+    checks.sort(key=lambda a: a["permit"])
+    inflight = _degrade_inflight_rows()
     peak, peak_at, peak_keys, peak_limit = 0, 0.0, [], maxc
+    check_peak, check_peak_at = 0, 0.0
     try:
         d = json.loads(DEGRADE_PEAK_FILE.read_text(encoding="utf-8"))
-        peak = int(d.get("peak") or 0)
-        peak_at = float(d.get("at") or 0)
-        peak_keys = [str(x) for x in (d.get("keys") or [])]
-        peak_limit = int(d.get("limit") or maxc)
+        peak = int(d.get("inflight_peak") or 0)
+        peak_at = float(d.get("inflight_at") or 0)
+        peak_keys = [str(x) for x in (d.get("inflight_keys") or [])]
+        peak_limit = int(d.get("inflight_limit") or maxc)
+        check_peak = int(d.get("peak") or 0)
+        check_peak_at = float(d.get("at") or 0)
     except Exception:
         pass
-    return {"limit": maxc, "current": len(active), "active": active,
+    return {"limit": maxc, "current": len(inflight), "inflight": len(inflight),
+            "active": inflight, "checks": len(checks), "check_rows": checks,
             "peak": peak, "peak_at": peak_at, "peak_keys": peak_keys,
-            "peak_limit": peak_limit}
+            "peak_limit": peak_limit, "check_peak": check_peak,
+            "check_peak_at": check_peak_at}
 
 
 class _CheckGate:
@@ -877,7 +1028,8 @@ def _pace_probe_after():
 
 
 def _codex_probe(opener, token, account, originator, model, prompt,
-                 effort="low", max_out=64, timeout=180, audio_url=None):
+                 effort="low", max_out=64, timeout=180, audio_url=None,
+                 inflight_key=None):
     """One streaming Responses call; records status/ttft/model_resp/text.
 
     When audio_url is given, an input_audio part is appended so audio-capable
@@ -897,46 +1049,50 @@ def _codex_probe(opener, token, account, originator, model, prompt,
         "Accept": "text/event-stream"}, method="POST")
     t0 = time.time()
     out = {"model_req": model}
+    _inf = _inflight_begin(model, key=inflight_key)
     try:
-        with opener.open(req, timeout=timeout) as r:
-            out["status"] = r.status
-            parts, ttft = [], None
-            for raw in r:
-                line = raw.decode("utf-8", "replace").strip()
-                if not line.startswith("data:"):
-                    continue
-                payload = line[5:].strip()
-                if payload == "[DONE]":
-                    continue
-                if ttft is None:
-                    ttft = round((time.time() - t0) * 1000)
-                try:
-                    ev = json.loads(payload)
-                except Exception:
-                    continue
-                resp = ev.get("response") or {}
-                if resp.get("model"):
-                    out["model_resp"] = resp["model"]
-                if ev.get("type") == "response.output_text.delta":
-                    parts.append(ev.get("delta", ""))
-                elif ev.get("type") == "error" or ev.get("error"):
-                    out["sse_error"] = json.dumps(ev.get("error") or ev,
-                                                  ensure_ascii=False)[:400]
-                elif ev.get("type") == "response.completed":
-                    usage = resp.get("usage") or {}
-                    out["usage"] = {k: usage.get(k)
-                                    for k in ("input_tokens", "output_tokens")}
-            out["ttft_ms"] = ttft
-            out["text"] = "".join(parts)
-    except urllib.error.HTTPError as e:
-        out["status"] = e.code
         try:
-            out["error_body"] = e.read().decode("utf-8", "replace")[:600]
-        except Exception:
-            out["error_body"] = ""
-    except Exception as e:
-        out["error"] = f"{type(e).__name__}: {e}"
-    out["ms"] = round((time.time() - t0) * 1000)
+            with opener.open(req, timeout=timeout) as r:
+                out["status"] = r.status
+                parts, ttft = [], None
+                for raw in r:
+                    line = raw.decode("utf-8", "replace").strip()
+                    if not line.startswith("data:"):
+                        continue
+                    payload = line[5:].strip()
+                    if payload == "[DONE]":
+                        continue
+                    if ttft is None:
+                        ttft = round((time.time() - t0) * 1000)
+                    try:
+                        ev = json.loads(payload)
+                    except Exception:
+                        continue
+                    resp = ev.get("response") or {}
+                    if resp.get("model"):
+                        out["model_resp"] = resp["model"]
+                    if ev.get("type") == "response.output_text.delta":
+                        parts.append(ev.get("delta", ""))
+                    elif ev.get("type") == "error" or ev.get("error"):
+                        out["sse_error"] = json.dumps(ev.get("error") or ev,
+                                                      ensure_ascii=False)[:400]
+                    elif ev.get("type") == "response.completed":
+                        usage = resp.get("usage") or {}
+                        out["usage"] = {k: usage.get(k)
+                                        for k in ("input_tokens", "output_tokens")}
+                out["ttft_ms"] = ttft
+                out["text"] = "".join(parts)
+        except urllib.error.HTTPError as e:
+            out["status"] = e.code
+            try:
+                out["error_body"] = e.read().decode("utf-8", "replace")[:600]
+            except Exception:
+                out["error_body"] = ""
+        except Exception as e:
+            out["error"] = f"{type(e).__name__}: {e}"
+        out["ms"] = round((time.time() - t0) * 1000)
+    finally:
+        _inflight_end(_inf)
     _pace_probe_after()
     return out
 
@@ -1995,6 +2151,10 @@ def main(argv=None):
     if skip:
         print(f"降智检测跳过: {skip}", file=sys.stderr)
         return 3
+    _INFLIGHT_CTX.update({
+        "key": str(a.slot or "default"), "trigger": str(a.trigger or ""),
+        "limit": _max_concurrent_checks(cfg),
+    })
     try:
         if a.plan:
             models, flagship, luna = _degrade_models_for_check(cfg)
