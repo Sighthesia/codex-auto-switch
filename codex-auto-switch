@@ -152,6 +152,8 @@ DEFAULT_CONFIG = {
     "backup_dedupe_max_gb": 2,
     "backup_migrate_max_gb": 1,
     "backup_migrate_keep_batches": 5,
+    "backup_quarantine_keep_days": 3,
+    "backup_quarantine_max_gb": 1,
     "accounts": {},
 }
 # Fallback aliases (config values always take precedence).
@@ -4919,6 +4921,42 @@ def _prune_backups(cfg=None, dry_run=False):
     if stats["deleted"] or stats["would_delete"]:
         log(f"backups pruned: deleted={stats['deleted']} would_delete={stats['would_delete']} "
             f"freed={stats['freed_bytes']} bytes kept={stats['kept']}")
+    # Also apply rolling retention to shared/quarantine-rollouts/ so stale
+    # non-canonical rollouts do not grow without bound.
+    qroot = _shared_sessions_root() / "quarantine-rollouts"
+    if qroot.is_dir():
+        try:
+            q_keep_days = int(cfg.get("backup_quarantine_keep_days", 3))
+        except Exception:
+            q_keep_days = 3
+        q_cap = _cap_gb("backup_quarantine_max_gb", 1)
+        try:
+            qdirs = [p for p in qroot.iterdir() if p.is_dir()]
+        except OSError:
+            qdirs = []
+        qdirs.sort(key=_mtime, reverse=True)
+        q_kept_size = 0
+        for d in qdirs:
+            try:
+                size = _dir_size_bytes(d)
+            except Exception:
+                size = 0
+            age_days = (now - _mtime(d)) / 86400.0
+            within_cap = (q_cap <= 0 or q_kept_size + size <= q_cap)
+            if age_days <= q_keep_days and within_cap:
+                q_kept_size += size
+                stats["kept"] += 1
+                continue
+            if dry_run:
+                stats["would_delete"] += 1
+                stats["freed_bytes"] += size
+                continue
+            try:
+                shutil.rmtree(d)
+                stats["deleted"] += 1
+                stats["freed_bytes"] += size
+            except Exception as e:
+                log(f"WARN prune quarantine {d.name}: {type(e).__name__}: {e}")
     return stats
 
 def smart_copy(src, dst):
@@ -4984,6 +5022,30 @@ def _runtime_releases_dir():
 def _slot_releases_root(home):
     return Path(home) / "packages" / "app-server-daemon" / "releases"
 
+def _clear_nocow_flag(dir_path):
+    """Best-effort clear FS_NOCOW_FL (+C) on a freshly created empty directory
+    on Linux so btrfs FICLONE reflinks succeed even when parent dirs have +C."""
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        import array
+        FS_IOC_GETFLAGS = 0x80086601
+        FS_IOC_SETFLAGS = 0x40086602
+        FS_NOCOW_FL = 0x00800000
+        fd = os.open(str(dir_path), os.O_RDONLY)
+        try:
+            buf = array.array("l", [0])
+            fcntl.ioctl(fd, FS_IOC_GETFLAGS, buf, True)
+            if buf[0] & FS_NOCOW_FL:
+                buf[0] &= ~FS_NOCOW_FL
+                fcntl.ioctl(fd, FS_IOC_SETFLAGS, buf, True)
+                return True
+        finally:
+            os.close(fd)
+    except Exception:
+        pass
+    return False
+
 def _smart_copy_tree(src_dir, dst_dir):
     """Copy a directory tree via smart_copy into a staging dir, then rename.
 
@@ -4997,6 +5059,8 @@ def _smart_copy_tree(src_dir, dst_dir):
     if stage.exists():
         shutil.rmtree(stage)
     try:
+        stage.mkdir(parents=True, exist_ok=True)
+        _clear_nocow_flag(stage)
         for f in src_dir.rglob("*"):
             rel = f.relative_to(src_dir)
             if f.is_symlink():
@@ -5005,7 +5069,6 @@ def _smart_copy_tree(src_dir, dst_dir):
                 os.symlink(os.readlink(f), out)
             elif f.is_file():
                 smart_copy(f, stage / rel)
-        stage.mkdir(parents=True, exist_ok=True)
         os.replace(stage, dst_dir)
         return True
     except Exception:
@@ -5054,7 +5117,8 @@ def _mirror_tree_symlinks(src_dir, dst_dir):
     return fixed
 
 def _register_runtime_releases(home):
-    """Clone any slot-local release versions into the shared runtime repo.
+    """Clone the active/newest slot-local release version into the shared
+    runtime repo (never re-registering superseded old versions).
 
     Only immutable releases/<version>/ trees are shared; the
     app-server-daemon root files (install.lock, auto-update-version,
@@ -5064,8 +5128,23 @@ def _register_runtime_releases(home):
     repo = _runtime_releases_dir()
     if not src_root.exists():
         return []
+    candidates = [p for p in src_root.iterdir() if p.is_dir() and not p.name.startswith(".")]
+    if not candidates:
+        return []
+    # Prefer the version referenced by `current` plus the highest semver dir.
+    keep_names = set()
+    cur_link = Path(home) / "packages" / "app-server-daemon" / "current"
+    try:
+        if cur_link.is_symlink():
+            keep_names.add(cur_link.resolve().name)
+    except OSError:
+        pass
+    newest = max(candidates, key=lambda p: _parse_ver_key(p.name))
+    keep_names.add(newest.name)
     registered = []
-    for ver_dir in sorted(p for p in src_root.iterdir() if p.is_dir() and not p.name.startswith(".")):
+    for ver_dir in sorted(candidates, key=lambda p: _parse_ver_key(p.name)):
+        if ver_dir.name not in keep_names:
+            continue
         dst_ver = repo / ver_dir.name
         if dst_ver.exists():
             continue
@@ -5119,6 +5198,281 @@ def _provision_runtime_releases(home):
         except Exception as e:
             log(f"WARN runtime provision {ver_dir.name}: {type(e).__name__}: {e}")
     return provisioned
+
+def _drop_slot_thread_history(slot_id, dry_run=False):
+    """Remove rebuildable thread_history_1.sqlite* projection cache from a
+    non-active slot. Source rollouts in shared/sessions remain untouched."""
+    if not slot_id or slot_id == _slot_active():
+        return 0, 0
+    home = _slot_home(slot_id)
+    removed, freed = 0, 0
+    for fn in ("thread_history_1.sqlite", "thread_history_1.sqlite-wal", "thread_history_1.sqlite-shm"):
+        p = home / fn
+        if not p.exists():
+            continue
+        try:
+            sz = p.stat().st_size
+        except OSError:
+            sz = 0
+        if not dry_run:
+            try:
+                p.unlink()
+            except OSError:
+                continue
+        removed += 1
+        freed += sz
+    return removed, freed
+
+def _active_runtime_versions():
+    """Return release version directory names currently referenced by host or
+    the active slot daemon."""
+    vers = set()
+    homes = [Path.home() / ".codex"]
+    act = _slot_active()
+    if act:
+        homes.append(_slot_home(act))
+    for h in homes:
+        cur = h / "packages" / "app-server-daemon" / "current"
+        try:
+            if cur.is_symlink():
+                target = cur.resolve()
+                if target.is_dir():
+                    vers.add(target.name)
+        except OSError:
+            pass
+    return vers
+
+def _parse_ver_key(name):
+    m = re.match(r"^(\d+)\.(\d+)\.(\d+)", str(name or ""))
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)), str(name)) if m else (0, 0, 0, str(name))
+
+def _prune_runtime_releases(keep_versions=1, dry_run=False):
+    """Clean interrupted .*.tmp staging dirs and old versions from
+    STATE_DIR/runtime/releases, always keeping active versions + newest N."""
+    repo = _runtime_releases_dir()
+    stats = {"removed": 0, "freed_bytes": 0, "kept": []}
+    if not repo.is_dir():
+        return stats
+    active_vers = _active_runtime_versions()
+    entries = list(repo.iterdir())
+    real_vers = sorted(
+        [p for p in entries if p.is_dir() and not p.name.startswith(".")],
+        key=lambda p: _parse_ver_key(p.name),
+        reverse=True,
+    )
+    keep_names = set(active_vers) | {p.name for p in real_vers[:max(1, int(keep_versions))]}
+    for p in entries:
+        if p.name in keep_names and not p.name.startswith("."):
+            stats["kept"].append(p.name)
+            continue
+        sz = _dir_size_bytes(p) if p.is_dir() and not p.is_symlink() else (p.stat().st_size if p.exists() else 0)
+        if not dry_run:
+            try:
+                if p.is_dir() and not p.is_symlink():
+                    shutil.rmtree(p)
+                else:
+                    p.unlink()
+            except OSError as e:
+                log(f"WARN prune runtime release {p.name}: {type(e).__name__}: {e}")
+                continue
+        stats["removed"] += 1
+        stats["freed_bytes"] += sz
+    return stats
+
+def _reflink_replace_dir(src_dir, dst_dir):
+    """Replace dst_dir with a smart_copy CoW clone of src_dir atomically."""
+    src_dir, dst_dir = Path(src_dir), Path(dst_dir)
+    if not src_dir.is_dir() or not dst_dir.is_dir():
+        return False
+    stage = dst_dir.with_name(f".{dst_dir.name}.reflink.{os.getpid()}.tmp")
+    backup = dst_dir.with_name(f".{dst_dir.name}.old.{os.getpid()}.tmp")
+    for p in (stage, backup):
+        if p.exists():
+            shutil.rmtree(p, ignore_errors=True)
+    try:
+        _smart_copy_tree(src_dir, stage)
+        os.replace(dst_dir, backup)
+        try:
+            os.replace(stage, dst_dir)
+        except Exception:
+            os.replace(backup, dst_dir)
+            raise
+        shutil.rmtree(backup, ignore_errors=True)
+        return True
+    except Exception as e:
+        shutil.rmtree(stage, ignore_errors=True)
+        log(f"WARN reflink replace {dst_dir}: {type(e).__name__}: {e}")
+        return False
+
+def slot_gc(cfg=None, dry_run=False):
+    """Reclaim redundant slot storage safely without touching active data or
+    canonical shared sessions.
+
+    Cleans:
+    1. shared/quarantine-rollouts/* (already superseded non-canonical copies)
+    2. Non-active slots' rebuildable thread_history_1.sqlite* projection caches
+    3. STATE_DIR/runtime/releases old versions & .*.tmp, CoW-aligned with host
+    4. Archived slots' packages/ and logs_*.sqlite*; old daemon versions in all
+       slots; CoW-aligns non-active slots' current release with runtime repo
+    5. Old STATE_DIR/backups/* (keeps config.pre-slot*, legacy-import-*,
+       cc-switch*, host-codex*, and newest backup_migrate_keep_batches)
+    """
+    cfg = cfg if isinstance(cfg, dict) else (CFG or {})
+    act = _slot_active()
+    out = {
+        "dry_run": bool(dry_run),
+        "active_slot": act,
+        "quarantine_removed": 0, "quarantine_bytes": 0,
+        "thread_history_removed": 0, "thread_history_bytes": 0,
+        "runtime_removed": 0, "runtime_bytes": 0, "runtime_reflinked": False,
+        "archived_pkg_removed": 0, "archived_logs_removed": 0,
+        "old_pkg_vers_removed": 0, "pkg_bytes": 0, "slots_reflinked": 0,
+        "backups_removed": 0, "backups_bytes": 0,
+    }
+    # 1. Quarantine rollouts
+    qroot = _shared_sessions_root() / "quarantine-rollouts"
+    if qroot.is_dir():
+        for p in list(qroot.iterdir()):
+            sz = _dir_size_bytes(p) if p.is_dir() and not p.is_symlink() else (p.stat().st_size if p.exists() else 0)
+            if not dry_run:
+                try:
+                    if p.is_dir() and not p.is_symlink():
+                        shutil.rmtree(p)
+                    else:
+                        p.unlink()
+                except OSError:
+                    continue
+            out["quarantine_removed"] += 1
+            out["quarantine_bytes"] += sz
+
+    # 2. Non-active slot thread_history_1.sqlite*
+    for sid in _slot_ids():
+        if sid == act:
+            continue
+        rem, freed = _drop_slot_thread_history(sid, dry_run=dry_run)
+        out["thread_history_removed"] += rem
+        out["thread_history_bytes"] += freed
+
+    # 3. Runtime releases prune + CoW align with host
+    rt_stats = _prune_runtime_releases(keep_versions=1, dry_run=dry_run)
+    out["runtime_removed"] = rt_stats["removed"]
+    out["runtime_bytes"] = rt_stats["freed_bytes"]
+    host_cur_link = Path.home() / ".codex" / "packages" / "app-server-daemon" / "current"
+    host_cur = None
+    try:
+        if host_cur_link.is_symlink():
+            cand = host_cur_link.resolve()
+            if cand.is_dir():
+                host_cur = cand
+    except OSError:
+        host_cur = None
+    keep_vers = set(rt_stats["kept"]) | _active_runtime_versions()
+    if host_cur:
+        keep_vers.add(host_cur.name)
+    canon_ver = sorted(keep_vers, key=_parse_ver_key, reverse=True)[0] if keep_vers else None
+    repo = _runtime_releases_dir()
+    if canon_ver and host_cur and host_cur.name == canon_ver:
+        rt_ver = repo / canon_ver
+        if not rt_ver.is_dir() and not dry_run:
+            try:
+                _smart_copy_tree(host_cur, rt_ver)
+                out["runtime_reflinked"] = True
+            except Exception:
+                pass
+    canon_src = (repo / canon_ver) if (canon_ver and (repo / canon_ver).is_dir()) else host_cur
+
+    # 4. Per-slot packages & archived logs cleanup + CoW align
+    for sid in _slot_ids():
+        home = _slot_home(sid)
+        meta = _load_slot_meta(sid) or {}
+        is_archived = bool(meta.get("archived_at"))
+        if is_archived and sid != act:
+            pkg = home / "packages"
+            if pkg.is_dir() and not pkg.is_symlink():
+                sz = _dir_size_bytes(pkg)
+                if not dry_run:
+                    shutil.rmtree(pkg, ignore_errors=True)
+                out["archived_pkg_removed"] += 1
+                out["pkg_bytes"] += sz
+            for lf in home.glob("logs_*.sqlite*"):
+                try:
+                    sz = lf.stat().st_size
+                except OSError:
+                    sz = 0
+                if not dry_run:
+                    try:
+                        lf.unlink()
+                    except OSError:
+                        continue
+                out["archived_logs_removed"] += 1
+                out["pkg_bytes"] += sz
+            continue
+        rel_root = _slot_releases_root(home)
+        if not rel_root.is_dir():
+            continue
+        cur_link = home / "packages" / "app-server-daemon" / "current"
+        cur_ver = None
+        try:
+            if cur_link.is_symlink():
+                cur_ver = cur_link.resolve().name
+        except OSError:
+            pass
+        for p in list(rel_root.iterdir()):
+            if p.name == canon_ver or (sid == act and p.name == cur_ver):
+                continue
+            sz = _dir_size_bytes(p) if p.is_dir() and not p.is_symlink() else (p.stat().st_size if p.exists() else 0)
+            if not dry_run:
+                try:
+                    if p.is_dir() and not p.is_symlink():
+                        shutil.rmtree(p)
+                    else:
+                        p.unlink()
+                except OSError:
+                    continue
+            out["old_pkg_vers_removed"] += 1
+            out["pkg_bytes"] += sz
+        if sid != act and canon_src and canon_ver:
+            dst_ver = rel_root / canon_ver
+            if dst_ver.is_dir():
+                if dry_run:
+                    out["slots_reflinked"] += 1
+                elif _reflink_replace_dir(canon_src, dst_ver):
+                    out["slots_reflinked"] += 1
+
+    # 5. Old STATE_DIR/backups cleanup
+    broot = STATE_DIR / "backups"
+    if broot.is_dir():
+        try:
+            keep_batches = max(1, int(cfg.get("backup_migrate_keep_batches", 5)))
+        except Exception:
+            keep_batches = 5
+        keep_prefixes = ("config.pre-slot", "legacy-import-", "cc-switch", "host-codex")
+        mig_dirs = sorted(
+            [p for p in broot.iterdir() if p.is_dir() and p.name.startswith("slot-migrate-")],
+            key=lambda p: p.stat().st_mtime if p.exists() else 0,
+            reverse=True,
+        )
+        keep_migs = {p.name for p in mig_dirs[:keep_batches]}
+        for p in list(broot.iterdir()):
+            if any(p.name.startswith(pref) for pref in keep_prefixes) or p.name in keep_migs:
+                continue
+            sz = _dir_size_bytes(p) if p.is_dir() and not p.is_symlink() else (p.stat().st_size if p.exists() else 0)
+            if not dry_run:
+                try:
+                    if p.is_dir() and not p.is_symlink():
+                        shutil.rmtree(p)
+                    else:
+                        p.unlink()
+                except OSError:
+                    continue
+            out["backups_removed"] += 1
+            out["backups_bytes"] += sz
+
+    out["total_logical_bytes"] = (
+        out["quarantine_bytes"] + out["thread_history_bytes"]
+        + out["runtime_bytes"] + out["pkg_bytes"] + out["backups_bytes"]
+    )
+    return out
 
 def _slot_sqlite_backup(src_path, dst_path):
     try:
@@ -6861,10 +7215,19 @@ def _slot_activate_inner(slot_id, cfg=None, st=None, migrate_sessions=(), migrat
         return False, detail
     if st is not None:
         st["active_slot"] = slot_id
+    if old and old != slot_id and _slot_uses_global_store(old):
+        try:
+            _drop_slot_thread_history(old)
+        except Exception as e:
+            log(f"WARN drop thread_history for {old}: {type(e).__name__}: {e}")
     try:
         _prune_backups(cfg)
     except Exception as e:
         log(f"WARN prune backups after activate: {type(e).__name__}: {e}")
+    try:
+        _prune_runtime_releases()
+    except Exception as e:
+        log(f"WARN prune runtime releases after activate: {type(e).__name__}: {e}")
     return True, "ok"
 
 def _slot_redact_handoff_text(text):
@@ -7017,7 +7380,7 @@ def cmd_slot(args):
     cfg = load_config()
     CFG = cfg
     if not args:
-        print("用法: codex-auto-switch slot init|add|resume|import-host|import-legacy|list|inspect|verify|start|stop|activate|update|sync|prune-backups|dedupe|global-sessions ...", file=sys.stderr)
+        print("用法: codex-auto-switch slot init|add|resume|import-host|import-legacy|list|inspect|verify|start|stop|activate|update|sync|prune-backups|dedupe|gc|global-sessions ...", file=sys.stderr)
         return 2
     cmd = args[0]
     rest = args[1:]
@@ -7630,6 +7993,22 @@ def cmd_slot(args):
         else:
             print(f"备份清理: 删除 {_stats['deleted']} 目录（试运行 {_stats['would_delete']}），"
                   f"释放 {_stats['freed_bytes']} 字节，保留 {_stats['kept']} 个目录")
+        return 0
+    if cmd == "gc":
+        _res = slot_gc(cfg, dry_run=_flag("--dry-run"))
+        if "--json" in rest:
+            print(json.dumps(_res, ensure_ascii=False, indent=1))
+        else:
+            _pfx = "[试运行] " if _res["dry_run"] else ""
+            print(
+                f"{_pfx}槽位存储回收（活跃槽位 {_res['active_slot'] or '-'}）:\n"
+                f"  隔离 rollout: {_res['quarantine_removed']} 项 ({_res['quarantine_bytes']/1024**3:.2f} GiB)\n"
+                f"  非活跃投影库: {_res['thread_history_removed']} 文件 ({_res['thread_history_bytes']/1024**3:.2f} GiB)\n"
+                f"  旧运行时版本: {_res['runtime_removed']} 项 ({_res['runtime_bytes']/1024**3:.2f} GiB) · 对齐宿主={_res['runtime_reflinked']}\n"
+                f"  槽位包/归档日志: 归档包 {_res['archived_pkg_removed']} · 归档日志 {_res['archived_logs_removed']} · 旧版本 {_res['old_pkg_vers_removed']} ({_res['pkg_bytes']/1024**3:.2f} GiB) · CoW对齐 {_res['slots_reflinked']} 槽位\n"
+                f"  历史备份: {_res['backups_removed']} 项 ({_res['backups_bytes']/1024**3:.2f} GiB)\n"
+                f"  逻辑回收合计: {_res['total_logical_bytes']/1024**3:.2f} GiB"
+            )
         return 0
     if cmd == "activate":
         if not pos:

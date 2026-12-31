@@ -290,4 +290,53 @@ res_bad = cas._slot_materialize_thread("slot-02", PRIVATE, {})
 assert not res_bad.get("ok"), res_bad
 print("catalog + materialize helpers OK")
 
+# ---- slot gc, quarantine prune, runtime prune, thread_history drop ----
+cas._slot_set_active("slot-01")
+# thread_history_1.sqlite on active slot-01 (kept) and non-active slot-02 (dropped)
+(h1 / "thread_history_1.sqlite").write_bytes(b"H1" * 1024)
+(h2 / "thread_history_1.sqlite").write_bytes(b"H2" * 1024)
+(h2 / "thread_history_1.sqlite-wal").write_bytes(b"W2" * 512)
+# quarantine rollouts
+qdir = cas._shared_sessions_root() / "quarantine-rollouts" / "20260101-000000"
+qdir.mkdir(parents=True, exist_ok=True)
+(qdir / "dup.jsonl").write_bytes(b"Q" * 4096)
+old_ts = time.time() - 10 * 86400
+os.utime(qdir, (old_ts, old_ts))
+# runtime releases: add older version + interrupted tmp
+rt_old = cas.STATE_DIR / "runtime" / "releases" / "0.0.1-old"
+rt_old.mkdir(parents=True, exist_ok=True)
+(rt_old / "bin").write_bytes(b"OLD")
+rt_tmp = cas.STATE_DIR / "runtime" / "releases" / ".9.9.9-test.9999.tmp"
+rt_tmp.mkdir(parents=True, exist_ok=True)
+(rt_tmp / "part").write_bytes(b"TMP")
+# archived slot-03 with packages & logs
+cas._slot_update_meta("slot-03", {"archived_at": int(time.time())})
+(h3 / "packages" / "app-server-daemon").mkdir(parents=True, exist_ok=True)
+(h3 / "packages" / "app-server-daemon" / "x").write_bytes(b"PKG")
+(h3 / "logs_2.sqlite").write_bytes(b"LOG")
+# backups: keep config.pre-slot and legacy-import, clean repair
+keep_b = broot / "legacy-import-20260101-000000"
+keep_b.mkdir(parents=True, exist_ok=True)
+(keep_b / "k").write_bytes(b"K")
+
+rc, out = _cmd_slot("gc", "--dry-run", "--json")
+assert rc == 0, (rc, out)
+dry_res = json.loads(out)
+assert dry_res["dry_run"] is True and dry_res["quarantine_removed"] >= 1
+assert dry_res["thread_history_removed"] == 2
+assert (h2 / "thread_history_1.sqlite").exists()
+
+rc, out = _cmd_slot("gc", "--json")
+assert rc == 0, (rc, out)
+gc_res = json.loads(out)
+assert gc_res["active_slot"] == "slot-01"
+assert (h1 / "thread_history_1.sqlite").exists(), "active thread_history must be kept"
+assert not (h2 / "thread_history_1.sqlite").exists(), "non-active thread_history must be dropped"
+assert not qdir.exists(), "quarantine-rollouts should be cleaned"
+assert not rt_old.exists() and not rt_tmp.exists(), "old/tmp runtime releases should be cleaned"
+assert (cas.STATE_DIR / "runtime" / "releases" / "9.9.9-test").exists(), "newest runtime kept"
+assert not (h3 / "packages").exists() and not (h3 / "logs_2.sqlite").exists(), "archived slot pkg/logs cleaned"
+assert keep_b.exists() and not repair.exists(), "gc keeps legacy-import and cleans old repair backup"
+print("slot gc OK")
+
 print("storage relief tests OK")
