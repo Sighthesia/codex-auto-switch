@@ -20709,10 +20709,14 @@ def _run_streaming(holder, argv, input_text=None, timeout=1800, env=None, pass_f
     holder["lines"] = []
     holder["stage"] = ""
     holder["started_at"] = time.time()
+    holder["cancelled"] = False
+    holder["cancel_requested"] = False
+    holder["proc"] = None
     try:
         p = subprocess.Popen(argv, stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
                              env=env, pass_fds=tuple(pass_fds or ()))
+        holder["proc"] = p
     except Exception as e:  # noqa: BLE001
         holder["rc"] = -1
         holder["lines"] = [str(e)]
@@ -20738,6 +20742,20 @@ def _run_streaming(holder, argv, input_text=None, timeout=1800, env=None, pass_f
     _th.Thread(target=_reader, daemon=True).start()
     deadline = time.time() + timeout
     while True:
+        if holder.get("cancel_requested"):
+            holder["cancelled"] = True
+            try:
+                p.terminate()
+            except Exception:
+                pass
+            try:
+                p.wait(timeout=2)
+            except Exception:
+                try:
+                    p.kill()
+                except Exception:
+                    pass
+            break
         if time.time() > deadline:
             try:
                 p.kill()
@@ -20762,6 +20780,7 @@ def _run_streaming(holder, argv, input_text=None, timeout=1800, env=None, pass_f
             p.kill()
         except Exception:
             pass
+    holder["proc"] = None
     holder["rc"] = p.returncode if p.returncode is not None else -1
     return holder["rc"]
 
@@ -20779,6 +20798,9 @@ def _relogin_worker(holder, script, target_email=None, extra_args=None, slot_id=
                     if target_email else [sys.executable, str(script), "--auto", "--all"])
         argv += list(extra_args or [])
         rc = _run_streaming(holder, argv)
+        if holder.get("cancelled") or holder.get("cancel_requested"):
+            holder["result"] = ("cancelled", "")
+            return
         out = holder.get("lines") or []
         text = "\n".join(out)
         last = out[-1] if out else f"rc={rc}"
@@ -24929,6 +24951,8 @@ def run_tui():
                         _rl_t.start()
                     elif _rl_row:
                         pending_single_ids.add(_rl_row["id"])
+                elif status == "cancelled":
+                    message = ("已取消重登录" if ui_lang(cfg_now) != "en" else "Re-login cancelled")
                 elif status == "none":
                     message = s("relogin_none", cfg_now)
                 else:
@@ -25032,7 +25056,8 @@ def run_tui():
                     _stage = _w.get("stage") or _fb
                     _el = time.time() - (_w.get("started_at") or time.time())
                     _spin = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[int(time.time() * 8) % 10]
-                    message = f"{_spin} {_stage} ({int(_el // 60)}:{int(_el % 60):02d})"
+                    _cancel_hint = (" · Esc 取消" if ui_lang(_fb_cfg) != "en" else " · Esc cancel") if _w is relogin_worker else ""
+                    message = f"{_spin} {_stage} ({int(_el // 60)}:{int(_el % 60):02d}){_cancel_hint}"
                     break
             if update_worker["thread"] is not None and not update_worker["thread"].is_alive():
                 update_worker["thread"].join()
@@ -25676,6 +25701,17 @@ def run_tui():
                 else:
                     pending = None
                     message = s("switch_cancelled", _cfg_now())
+                continue
+            if ch == 27 and relogin_worker["thread"] is not None:
+                relogin_worker["cancel_requested"] = True
+                _rp = relogin_worker.get("proc")
+                if _rp is not None:
+                    try:
+                        _rp.terminate()
+                    except Exception:
+                        pass
+                message = ("正在取消重登录…" if ui_lang(_cfg_now()) != "en" else "Cancelling re-login…")
+                dirty = True
                 continue
             if ch == ord("q"):
                 _swt = switch_worker.get("thread") if isinstance(switch_worker, dict) else None

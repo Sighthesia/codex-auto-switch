@@ -1013,10 +1013,14 @@ class Moltskin:
 
 # ---------------- Browser flow driver ----------------
 
-def _page_state(mk, pid, tid):
+def _page_state(mk, pid, tid, exc_out=None):
     try:
         res = mk.js(pid, tid, "JSON.stringify({url:location.href,title:document.title,text:(document.body?document.body.innerText:'')})")
-    except Exception:
+        if isinstance(exc_out, dict):
+            exc_out["error"] = ""
+    except Exception as e:
+        if isinstance(exc_out, dict):
+            exc_out["error"] = str(e)
         return "", ""
     try:
         d = json.loads(res or "{}")
@@ -1121,7 +1125,8 @@ def _fatal_auth_error(text):
 
 
 def drive_browser_login(mk, pid, url, email, expected_ws, plan_type, timeout=90,
-                        manual_timeout=600, totp_secret=""):
+                        manual_timeout=600, totp_secret="", password="",
+                        totp_code_fn=None):
     tid = mk.new_page(pid, url)
     deadline = time.time() + timeout
     last_action_at = 0.0
@@ -1130,15 +1135,30 @@ def drive_browser_login(mk, pid, url, email, expected_ws, plan_type, timeout=90,
     manual_key = None
     manual_deadline = None
     login_page_deadline = None
+    auto_relogin_tried = False
     phone_clicked_val = ""
     phone_tel_seen = ""
     phone_tel_since = 0.0
     totp_cache = {}
     _zaoci = _ZaociSmsFlow()
     _chrome_errs = 0
+    _closed_errs = 0
+    _exc = {}
     while time.time() < deadline:
-        u, text = _page_state(mk, pid, tid)
+        u, text = _page_state(mk, pid, tid, exc_out=_exc)
         low = text.lower()
+        if not u:
+            _err = _exc.get("error") or ""
+            if any(x in _err for x in ("409", "422", "404", "NOT_RUNNING")):
+                _closed_errs += 1
+                if _closed_errs >= 2:
+                    raise ReloginError(
+                        f"Moltskin 浏览器已关闭或页面不可用（{_err}），重登录已中止")
+            else:
+                _closed_errs = 0
+            time.sleep(0.5)
+            continue
+        _closed_errs = 0
         _fatal = _fatal_auth_error(text)
         if _fatal:
             raise ReloginError(f"授权页登录失败（{email}）：{_fatal}；"
@@ -1332,6 +1352,17 @@ def drive_browser_login(mk, pid, url, email, expected_ws, plan_type, timeout=90,
             time.sleep(0.8)
             continue
         if "log-in" in u or "log-in-or-create-account" in u or "type=\"password\"" in text:
+            if password and not auto_relogin_tried:
+                auto_relogin_tried = True
+                log("  授权页要求重新登录，自动使用已存密码与 2FA 登录并继续授权…")
+                login_chatgpt_web(mk, pid, email, password, totp_secret,
+                                  manual_timeout=manual_timeout,
+                                  totp_code_fn=totp_code_fn,
+                                  expected_workspace=expected_ws)
+                tid = mk.new_page(pid, url)
+                deadline = max(deadline, time.time() + timeout)
+                time.sleep(0.8)
+                continue
             # No stored password (email-code account) or stored credentials
             # expired: pause on the login page instead of failing immediately,
             # so the user can finish the login in the visible Moltskin window.
@@ -3829,12 +3860,19 @@ def slot_relogin_one(args, slot_id, email_override=""):
     succeeded = False
     try:
         _epid = orig_email_pid or None
+        try:
+            _stored_pw = mk.get_stored_password(pid)
+        except Exception:
+            _stored_pw = ""
+        _totp_fn = _profile_totp_provider(mk, pid)
         ensure_chatgpt_web_login(mk, pid, email, manual_timeout=args.manual_timeout,
                                  email_profile_id=_epid,
                                  expected_workspace=meta.get("account_id") or "")
         tid, _ = drive_browser_login(mk, pid, url, email, meta.get("account_id") or "",
                                      "", timeout=args.login_timeout,
-                                     manual_timeout=args.manual_timeout)
+                                     manual_timeout=args.manual_timeout,
+                                     password=_stored_pw,
+                                     totp_code_fn=_totp_fn)
         code = cb.wait(15)
         tokens = exchange_code(code, verifier)
         new_meta = commit_slot_oauth_login(args, slot_id, tokens, profile_id=pid)
@@ -3936,13 +3974,20 @@ def relogin_one(args, meta):
                         break
             except Exception:
                 pass
+        try:
+            _stored_pw = mk.get_stored_password(pid)
+        except Exception:
+            _stored_pw = ""
+        _totp_fn = _profile_totp_provider(mk, pid)
         ensure_chatgpt_web_login(mk, pid, email, manual_timeout=args.manual_timeout,
                                  email_profile_id=_epid,
                                  expected_workspace=meta.get("chatgpt_account_id") or "")
         tid, _ = drive_browser_login(mk, pid, url, email,
                                      meta.get("chatgpt_account_id") or "",
                                      meta.get("plan_type") or "", timeout=args.login_timeout,
-                                     manual_timeout=args.manual_timeout)
+                                     manual_timeout=args.manual_timeout,
+                                     password=_stored_pw,
+                                     totp_code_fn=_totp_fn)
         if args.auto:
             log("  浏览器侧已到达回调，交换 OAuth token 并写入 CC Switch…")
             code = cb.wait(15)
