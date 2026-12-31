@@ -4219,6 +4219,45 @@ def slot_stop(slot_id, cfg=None, timeout=20):
         log(f"ERROR slot {slot_id} failed to stop cleanly")
     return ok
 
+def _slot_heal_stale_backfill(slot_id):
+    """Clear a stale backfill_state='running' row in state_5.sqlite when no
+    daemon process is running for slot_id.
+
+    If a previous backfill was interrupted/killed, Codex leaves status='running'
+    and subsequent starts wait 30s for a non-existent peer before failing.
+    """
+    if _slot_proc_pids(slot_id):
+        return False
+    db = _slot_home(slot_id) / "state_5.sqlite"
+    if not db.is_file():
+        return False
+    con = None
+    try:
+        con = sqlite3.connect(str(db), timeout=5)
+        row = con.execute(
+            "SELECT status FROM backfill_state WHERE id=1"
+        ).fetchone()
+        if row and str(row[0]) == "running":
+            now = int(time.time())
+            con.execute(
+                "UPDATE backfill_state SET status='complete', "
+                "last_success_at=COALESCE(last_success_at, ?), updated_at=? "
+                "WHERE id=1 AND status='running'",
+                (now, now),
+            )
+            con.commit()
+            log(f"WARN slot {slot_id}: healed stale backfill_state='running' -> 'complete'")
+            return True
+    except Exception as e:
+        log(f"WARN slot heal backfill {slot_id}: {type(e).__name__}: {e}")
+    finally:
+        if con is not None:
+            try:
+                con.close()
+            except Exception:
+                pass
+    return False
+
 def slot_start(slot_id, cfg=None, timeout=60):
     """Start this slot's daemon inside bwrap and verify `daemon version`."""
     cfg = cfg if cfg is not None else (CFG or {})
@@ -4268,6 +4307,10 @@ def slot_start(slot_id, cfg=None, timeout=60):
         _slot_reconcile_global_rows(slot_id, cfg)
     except Exception as e:
         log(f"WARN slot rollout hygiene {slot_id}: {type(e).__name__}: {e}")
+    try:
+        _slot_heal_stale_backfill(slot_id)
+    except Exception as e:
+        log(f"WARN slot heal backfill {slot_id}: {type(e).__name__}: {e}")
     log(f"ACTION slot start {slot_id}")
     _rc = 0
     try:
