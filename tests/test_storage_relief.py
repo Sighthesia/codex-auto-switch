@@ -314,6 +314,13 @@ cas._slot_update_meta("slot-03", {"archived_at": int(time.time())})
 (h3 / "packages" / "app-server-daemon").mkdir(parents=True, exist_ok=True)
 (h3 / "packages" / "app-server-daemon" / "x").write_bytes(b"PKG")
 (h3 / "logs_2.sqlite").write_bytes(b"LOG")
+(h3 / "plugins" / "cache").mkdir(parents=True, exist_ok=True)
+(h3 / "plugins" / "cache" / "p.bin").write_bytes(b"PLG")
+# non-active slot-02 logs & plugins/cache; active slot-01 logs (kept)
+(h1 / "logs_2.sqlite").write_bytes(b"ACTLOG")
+(h2 / "logs_2.sqlite").write_bytes(b"IDLELOG" * 100)
+(h2 / "plugins" / "cache" / "curated").mkdir(parents=True, exist_ok=True)
+(h2 / "plugins" / "cache" / "curated" / "p.bin").write_bytes(b"PLUGIN" * 100)
 # backups: keep config.pre-slot and legacy-import, clean repair
 keep_b = broot / "legacy-import-20260101-000000"
 keep_b.mkdir(parents=True, exist_ok=True)
@@ -336,6 +343,10 @@ assert not qdir.exists(), "quarantine-rollouts should be cleaned"
 assert not rt_old.exists() and not rt_tmp.exists(), "old/tmp runtime releases should be cleaned"
 assert (cas.STATE_DIR / "runtime" / "releases" / "9.9.9-test").exists(), "newest runtime kept"
 assert not (h3 / "packages").exists() and not (h3 / "logs_2.sqlite").exists(), "archived slot pkg/logs cleaned"
+assert not (h3 / "plugins").exists(), "archived slot plugins cleaned"
+assert (h1 / "logs_2.sqlite").exists() and not (h2 / "logs_2.sqlite").exists(), "idle logs cleaned, active kept"
+assert (h2 / "plugins" / "cache" / "curated" / "p.bin").read_bytes() == b"PLUGIN" * 100
+assert gc_res["plugins_reflinked"] >= 1
 assert keep_b.exists() and not repair.exists(), "gc keeps legacy-import and cleans old repair backup"
 print("slot gc OK")
 

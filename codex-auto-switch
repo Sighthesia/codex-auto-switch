@@ -5022,6 +5022,24 @@ def _runtime_releases_dir():
 def _slot_releases_root(home):
     return Path(home) / "packages" / "app-server-daemon" / "releases"
 
+def _has_nocow_flag(path):
+    """Return True if FS_NOCOW_FL (+C) is set on path (Linux only)."""
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        import array
+        FS_IOC_GETFLAGS = 0x80086601
+        FS_NOCOW_FL = 0x00800000
+        fd = os.open(str(path), os.O_RDONLY)
+        try:
+            buf = array.array("l", [0])
+            fcntl.ioctl(fd, FS_IOC_GETFLAGS, buf, True)
+            return bool(buf[0] & FS_NOCOW_FL)
+        finally:
+            os.close(fd)
+    except Exception:
+        return False
+
 def _clear_nocow_flag(dir_path):
     """Best-effort clear FS_NOCOW_FL (+C) on a freshly created empty directory
     on Linux so btrfs FICLONE reflinks succeed even when parent dirs have +C."""
@@ -5199,6 +5217,177 @@ def _provision_runtime_releases(home):
             log(f"WARN runtime provision {ver_dir.name}: {type(e).__name__}: {e}")
     return provisioned
 
+def _drop_slot_idle_logs(slot_id, min_total_bytes=0, dry_run=False):
+    """Remove diagnostic logs_*.sqlite* from a non-active slot when their
+    combined size exceeds min_total_bytes."""
+    if not slot_id or slot_id == _slot_active():
+        return 0, 0
+    home = _slot_home(slot_id)
+    files = list(home.glob("logs_*.sqlite*"))
+    if not files:
+        return 0, 0
+    total = 0
+    for p in files:
+        try:
+            total += p.stat().st_size
+        except OSError:
+            pass
+    if total < min_total_bytes:
+        return 0, 0
+    removed, freed = 0, 0
+    for p in files:
+        try:
+            sz = p.stat().st_size
+        except OSError:
+            sz = 0
+        if not dry_run:
+            try:
+                p.unlink()
+            except OSError:
+                continue
+        removed += 1
+        freed += sz
+    return removed, freed
+
+def _open_file_paths_proc():
+    """Best-effort set of resolved file paths currently open by user processes."""
+    opened = set()
+    if not sys.platform.startswith("linux"):
+        return opened
+    proc = Path("/proc")
+    try:
+        for pid_dir in proc.iterdir():
+            if not pid_dir.name.isdigit():
+                continue
+            fd_dir = pid_dir / "fd"
+            try:
+                for fd in fd_dir.iterdir():
+                    try:
+                        t = os.readlink(fd)
+                        if t.endswith(".jsonl"):
+                            opened.add(t)
+                    except OSError:
+                        pass
+            except OSError:
+                pass
+    except OSError:
+        pass
+    return opened
+
+def _compress_shared_sessions_btrfs(dry_run=False):
+    """Clear FS_NOCOW_FL (+C) on shared/{sessions,archived_sessions} directories
+    and rewrite static +C .jsonl rollouts atomically so btrfs mount compression
+    (e.g. zstd:3) takes effect without touching any live/open rollout."""
+    stats = {"dirs_cleared": 0, "files_rewritten": 0, "files_skipped": 0, "logical_bytes": 0}
+    if not sys.platform.startswith("linux"):
+        return stats
+    roots = [_shared_dir_for_sub("sessions"), _shared_dir_for_sub("archived_sessions")]
+    open_paths = _open_file_paths_proc()
+    now = time.time()
+    for root in roots:
+        if not root.is_dir():
+            continue
+        # Clear +C on root and all subdirectories first so new files inherit CoW+compression.
+        dirs = [root]
+        for dp, dns, _ in os.walk(root):
+            dns[:] = [d for d in dns if not d.startswith(".")]
+            for d in dns:
+                dirs.append(Path(dp) / d)
+        for d in dirs:
+            if _has_nocow_flag(d):
+                if dry_run or _clear_nocow_flag(d):
+                    stats["dirs_cleared"] += 1
+        # Rewrite static +C .jsonl files into the now-CoW directory.
+        for dp, dns, fns in os.walk(root):
+            dns[:] = [d for d in dns if not d.startswith(".")]
+            for fn in fns:
+                if not fn.endswith(".jsonl") or fn.startswith("."):
+                    continue
+                p = Path(dp) / fn
+                if p.is_symlink():
+                    continue
+                if not _has_nocow_flag(p):
+                    continue
+                try:
+                    st = p.stat()
+                except OSError:
+                    continue
+                rp = str(p.resolve())
+                if rp in open_paths or str(p) in open_paths or (now - st.st_mtime) < 120:
+                    stats["files_skipped"] += 1
+                    continue
+                if dry_run:
+                    stats["files_rewritten"] += 1
+                    stats["logical_bytes"] += st.st_size
+                    continue
+                tmp = p.with_name(f".{p.name}.zstd.{os.getpid()}.tmp")
+                try:
+                    if tmp.exists():
+                        tmp.unlink()
+                    with p.open("rb") as sf, tmp.open("wb") as df:
+                        shutil.copyfileobj(sf, df, length=1 << 20)
+                        df.flush()
+                        os.fsync(df.fileno())
+                    try:
+                        os.chmod(tmp, st.st_mode & 0o777)
+                    except OSError:
+                        pass
+                    try:
+                        os.utime(tmp, ns=(st.st_atime_ns, st.st_mtime_ns))
+                    except OSError:
+                        pass
+                    os.replace(tmp, p)
+                    stats["files_rewritten"] += 1
+                    stats["logical_bytes"] += st.st_size
+                except Exception as e:
+                    try:
+                        tmp.unlink()
+                    except OSError:
+                        pass
+                    log(f"WARN compress rollout {p.name}: {type(e).__name__}: {e}")
+    return stats
+
+def _dedupe_slot_plugins(active_slot, dry_run=False):
+    """Remove plugins/ from archived non-active slots and CoW-align non-active
+    slots' plugins/cache against a clean CoW copy in STATE_DIR/runtime/plugins-cache."""
+    stats = {"archived_removed": 0, "slots_reflinked": 0, "freed_bytes": 0}
+    repo_pc = STATE_DIR / "runtime" / "plugins-cache"
+    candidates = []
+    for sid in _slot_ids():
+        home = _slot_home(sid)
+        meta = _load_slot_meta(sid) or {}
+        is_archived = bool(meta.get("archived_at"))
+        pdir = home / "plugins"
+        if is_archived and sid != active_slot:
+            if pdir.is_dir() and not pdir.is_symlink():
+                sz = _dir_size_bytes(pdir)
+                if not dry_run:
+                    shutil.rmtree(pdir, ignore_errors=True)
+                stats["archived_removed"] += 1
+                stats["freed_bytes"] += sz
+            continue
+        pc = pdir / "cache"
+        if sid != active_slot and pc.is_dir() and not pc.is_symlink():
+            candidates.append((sid, pc))
+    if not candidates:
+        return stats
+    # Seed clean CoW plugins-cache repo once from the largest candidate if missing.
+    if not repo_pc.is_dir():
+        donor_pc = max(candidates, key=lambda x: _dir_size_bytes(x[1]))[1]
+        if not dry_run:
+            try:
+                repo_pc.parent.mkdir(parents=True, exist_ok=True)
+                _smart_copy_tree(donor_pc, repo_pc)
+            except Exception as e:
+                log(f"WARN seed plugins-cache: {type(e).__name__}: {e}")
+                return stats
+    for sid, pc in candidates:
+        if dry_run:
+            stats["slots_reflinked"] += 1
+        elif repo_pc.is_dir() and _reflink_replace_dir(repo_pc, pc):
+            stats["slots_reflinked"] += 1
+    return stats
+
 def _drop_slot_thread_history(slot_id, dry_run=False):
     """Remove rebuildable thread_history_1.sqlite* projection cache from a
     non-active slot. Source rollouts in shared/sessions remain untouched."""
@@ -5327,6 +5516,10 @@ def slot_gc(cfg=None, dry_run=False):
         "runtime_removed": 0, "runtime_bytes": 0, "runtime_reflinked": False,
         "archived_pkg_removed": 0, "archived_logs_removed": 0,
         "old_pkg_vers_removed": 0, "pkg_bytes": 0, "slots_reflinked": 0,
+        "idle_logs_removed": 0, "idle_logs_bytes": 0,
+        "plugins_archived_removed": 0, "plugins_reflinked": 0, "plugins_bytes": 0,
+        "sessions_dirs_cleared": 0, "sessions_rewritten": 0,
+        "sessions_skipped": 0, "sessions_logical_bytes": 0,
         "backups_removed": 0, "backups_bytes": 0,
     }
     # 1. Quarantine rollouts
@@ -5468,9 +5661,31 @@ def slot_gc(cfg=None, dry_run=False):
             out["backups_removed"] += 1
             out["backups_bytes"] += sz
 
+    # 6. Non-active slot diagnostic logs_*.sqlite*
+    for sid in _slot_ids():
+        if sid == act:
+            continue
+        rem, freed = _drop_slot_idle_logs(sid, min_total_bytes=0, dry_run=dry_run)
+        out["idle_logs_removed"] += rem
+        out["idle_logs_bytes"] += freed
+
+    # 7. Slot plugins/ cleanup (archived) + plugins/cache CoW alignment
+    p_stats = _dedupe_slot_plugins(act, dry_run=dry_run)
+    out["plugins_archived_removed"] = p_stats["archived_removed"]
+    out["plugins_reflinked"] = p_stats["slots_reflinked"]
+    out["plugins_bytes"] = p_stats["freed_bytes"]
+
+    # 8. Enable btrfs zstd compression on shared sessions (clear +C, rewrite static files)
+    c_stats = _compress_shared_sessions_btrfs(dry_run=dry_run)
+    out["sessions_dirs_cleared"] = c_stats["dirs_cleared"]
+    out["sessions_rewritten"] = c_stats["files_rewritten"]
+    out["sessions_skipped"] = c_stats["files_skipped"]
+    out["sessions_logical_bytes"] = c_stats["logical_bytes"]
+
     out["total_logical_bytes"] = (
         out["quarantine_bytes"] + out["thread_history_bytes"]
         + out["runtime_bytes"] + out["pkg_bytes"] + out["backups_bytes"]
+        + out["idle_logs_bytes"] + out["plugins_bytes"]
     )
     return out
 
@@ -7220,6 +7435,11 @@ def _slot_activate_inner(slot_id, cfg=None, st=None, migrate_sessions=(), migrat
             _drop_slot_thread_history(old)
         except Exception as e:
             log(f"WARN drop thread_history for {old}: {type(e).__name__}: {e}")
+    if old and old != slot_id:
+        try:
+            _drop_slot_idle_logs(old, min_total_bytes=32 * 1024 * 1024)
+        except Exception as e:
+            log(f"WARN drop idle logs for {old}: {type(e).__name__}: {e}")
     try:
         _prune_backups(cfg)
     except Exception as e:
@@ -8006,6 +8226,8 @@ def cmd_slot(args):
                 f"  非活跃投影库: {_res['thread_history_removed']} 文件 ({_res['thread_history_bytes']/1024**3:.2f} GiB)\n"
                 f"  旧运行时版本: {_res['runtime_removed']} 项 ({_res['runtime_bytes']/1024**3:.2f} GiB) · 对齐宿主={_res['runtime_reflinked']}\n"
                 f"  槽位包/归档日志: 归档包 {_res['archived_pkg_removed']} · 归档日志 {_res['archived_logs_removed']} · 旧版本 {_res['old_pkg_vers_removed']} ({_res['pkg_bytes']/1024**3:.2f} GiB) · CoW对齐 {_res['slots_reflinked']} 槽位\n"
+                f"  非活跃日志/插件: 日志 {_res['idle_logs_removed']} 文件 ({_res['idle_logs_bytes']/1024**2:.1f} MiB) · 归档插件 {_res['plugins_archived_removed']} · 插件CoW对齐 {_res['plugins_reflinked']} 槽位\n"
+                f"  共享对话压缩: 去NOCOW目录 {_res['sessions_dirs_cleared']} · 重写压缩 {_res['sessions_rewritten']} 文件 ({_res['sessions_logical_bytes']/1024**3:.2f} GiB，跳过活跃 {_res['sessions_skipped']})\n"
                 f"  历史备份: {_res['backups_removed']} 项 ({_res['backups_bytes']/1024**3:.2f} GiB)\n"
                 f"  逻辑回收合计: {_res['total_logical_bytes']/1024**3:.2f} GiB"
             )
