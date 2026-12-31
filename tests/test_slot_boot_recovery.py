@@ -114,7 +114,7 @@ try:
     cas._active_unix_socket_paths = lambda: set()
     cas._slot_ensure_host_links = lambda sid, host_home=None: True
 
-    def fake_activate(sid, cfg=None, st=None, migrate_sessions=()):
+    def fake_activate(sid, cfg=None, st=None, migrate_sessions=(), **kwargs):
         calls.append(sid)
         return True, "ok"
 
@@ -163,5 +163,25 @@ finally:
     for k, v in _orig.items():
         setattr(cas, k, v)
     cas._non_official_pause_active = _orig["_non_official_pause_active"]
+
+# ---- 5. ensure must not revert a manual switch that won the lock race ----
+cas._slot_set_active("slot-02")
+_inner = []
+_orig_inner = cas._slot_activate_inner
+_orig_stop = cas.slot_stop
+try:
+    cas._slot_activate_inner = lambda sid, **k: (_inner.append(sid), (True, "ok"))[1]
+    ok, detail = cas.slot_activate("slot-01", only_if_active="slot-01")
+    assert ok is True and "changed" in detail, (ok, detail)
+    assert _inner == [], _inner
+
+    stopped = []
+    cas.slot_stop = lambda sid, cfg=None: (stopped.append(sid), True)[1]
+    cas._slot_stop_stray_daemons("slot-01", {"account_backend": "slot"}, force=True)
+    assert stopped == [], stopped
+finally:
+    cas._slot_activate_inner = _orig_inner
+    cas.slot_stop = _orig_stop
+    cas._slot_set_active("slot-01")
 
 print("PASS test_slot_boot_recovery")
