@@ -9515,12 +9515,12 @@ def codex_panes():
     except Exception as e:
         log(f"WARN herdr agent list: {e}")
         return []
-    out = []
+    raw = []
     for a in d.get("result", {}).get("agents", []):
         if a.get("agent") != "codex":
             continue
         pane = a["pane_id"]
-        sess = (a.get("agent_session") or {}).get("value")
+        binding = (a.get("agent_session") or {}).get("value")
         # Herdr's agent_session binding can be stale (a pane where the user
         # exited one session and resumed another keeps the old id). The
         # foreground process argv is the truth; override when it names a
@@ -9529,11 +9529,23 @@ def codex_panes():
             _pi = _pane_tui_info(pane)
         except Exception:
             _pi = None
-        if _pi and _pi.get("sid"):
-            sess = _pi["sid"]
-        out.append({"pane": pane, "session": sess,
+        argv_sid = _pi.get("sid") if _pi and _pi.get("sid") else ""
+        raw.append({"pane": pane, "binding": binding, "argv_sid": argv_sid,
                     "status": a.get("agent_status"),
                     "cwd": a.get("cwd") or a.get("foreground_cwd") or ""})
+    out = []
+    for r in raw:
+        sess = r["argv_sid"] or r["binding"]
+        if not r["binding"] and r["argv_sid"] and r["cwd"]:
+            # Forked inside the TUI (binding missing, argv still names the
+            # parent): a strictly newer unbound thread in the same cwd is
+            # the live one; tailing the parent's rollout would refuse
+            # resumes for the child's limit-ended turns.
+            _exclude = {s for o in raw if o["pane"] != r["pane"]
+                        for s in (o["binding"], o["argv_sid"]) if s}
+            sess = _fork_live_session(r["pane"], r["cwd"], r["argv_sid"], _exclude)
+        out.append({"pane": r["pane"], "session": sess,
+                    "status": r["status"], "cwd": r["cwd"]})
     return out
 
 def registered_codex_panes():
@@ -9561,6 +9573,73 @@ def resolve_unregistered_session(cwd, exclude):
             except Exception:
                 return tid
     return None
+
+def _thread_updated_ms(sid):
+    """DB updated_at (ms) for a thread id in the active slot DB, 0 if unknown."""
+    if not sid:
+        return 0.0
+    try:
+        con = sqlite3.connect(f"file:{_state_db_path()}?mode=ro", uri=True)
+        try:
+            row = con.execute(
+                "SELECT COALESCE(updated_at_ms, updated_at*1000) "
+                "FROM threads WHERE id=?", (sid,)).fetchone()
+        finally:
+            con.close()
+        return float(row[0]) if row and row[0] else 0.0
+    except Exception:
+        return 0.0
+
+def _newest_unbound_thread(cwd, exclude):
+    """(resumable_sid, updated_at_ms) of the newest non-archived thread in
+    cwd not in exclude; sub-agent threads remap to their resumable root."""
+    if not cwd:
+        return None
+    try:
+        con = sqlite3.connect(f"file:{_state_db_path()}?mode=ro", uri=True)
+        try:
+            rows = con.execute(
+                "SELECT id, COALESCE(updated_at_ms, updated_at*1000) "
+                "FROM threads WHERE cwd=? AND archived=0 "
+                "ORDER BY COALESCE(updated_at_ms, updated_at*1000) DESC "
+                "LIMIT 5", (cwd,)).fetchall()
+        finally:
+            con.close()
+    except Exception:
+        return None
+    upd = {tid: float(u or 0) for tid, u in rows}
+    for tid, u in upd.items():
+        if tid in exclude:
+            continue
+        try:
+            cand = _slot_resumable_target(tid) or tid
+        except Exception:
+            cand = tid
+        return cand, (_thread_updated_ms(cand) if cand != tid else u)
+    return None
+
+_FORK_RESOLVED_LOG = set()
+
+def _fork_live_session(pane, cwd, argv_sid, exclude):
+    """Live thread id when the pane forked inside the TUI: argv still names
+    the parent thread and the Herdr binding is missing, but a newer unbound
+    thread in the same cwd (the fork child) is what the pane is showing.
+    Returns the child sid only when it is strictly newer in the DB than the
+    argv thread; otherwise the argv sid."""
+    if not argv_sid or not cwd:
+        return argv_sid
+    cand = _newest_unbound_thread(cwd, exclude)
+    if not cand:
+        return argv_sid
+    csid, cupd = cand
+    if csid and csid != argv_sid and cupd > _thread_updated_ms(argv_sid):
+        _k = (pane, csid)
+        if _k not in _FORK_RESOLVED_LOG:
+            _FORK_RESOLVED_LOG.add(_k)
+            log(f"fork pane={pane}: argv session={argv_sid[:8]} superseded by "
+                f"newer unbound thread {csid[:8]} (binding missing)")
+        return csid
+    return argv_sid
 
 def report_agent_session(pane, session_id):
     """Re-bind a pane to its session in Herdr (self-heal after a lost
@@ -9649,6 +9728,11 @@ def _herdr_tui_panes():
         if not info.get("cwd"):
             info["cwd"] = p.get("cwd") or p.get("foreground_cwd") or ""
         out[pane] = info
+    for pane, info in out.items():
+        if not info.get("agent_session") and info.get("sid") and info.get("cwd"):
+            _exclude = {s for p2, o in out.items() if p2 != pane
+                        for s in (o.get("sid"), o.get("agent_session")) if s}
+            info["sid"] = _fork_live_session(pane, info["cwd"], info["sid"], _exclude)
     return out
 
 def _herdr_pane_for_sid(sid):
