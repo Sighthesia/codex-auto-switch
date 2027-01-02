@@ -99,6 +99,7 @@ DEFAULT_CONFIG = {
     "wait_poll_sec": 120,
     "trigger_cooldown_sec": 600,
     "quota_periodic_sec": 300,
+    "usage_sync_interval_sec": 600,  # slot usage -> CC Switch usage DB sync period (0 = off)
     "tui_live_refresh_sec": 15,  # TUI live-refresh of active account quota (0 disables)
     "tui_live_refresh_source": "local",  # local = read Codex rollout records (no request) | live = API query
     "exit_when_idle": False,
@@ -185,6 +186,7 @@ INT_RANGES = {
     "max_switches_per_hour": (0, 100), "poll_sec": (5, 3600),
     "wait_poll_sec": (30, 86400), "trigger_cooldown_sec": (0, 86400),
     "quota_periodic_sec": (30, 86400), "idle_grace_sec": (0, 86400),
+    "usage_sync_interval_sec": (0, 86400),
     "tui_live_refresh_sec": (0, 3600),
     "exec_resume_window_sec": (60, 86400),
     "quota_cache_ttl_sec": (0, 3600),
@@ -713,6 +715,7 @@ _STR = {
         "pol_five_floor": "5h剩门槛",
         "pol_weekly_floor": "周剩门槛", "pol_continue_prompt": "续跑提示词",
         "pol_language": "语言",
+        "pol_usage_sync": "CC Switch 用量同步",
         "pol_degrade_pre_switch": "切号前预检目标号",
         "pol_degrade_on_switch": "切号后自动检测", "pol_degrade_level": "自动检测层级",
         "pol_degrade_runs": "指纹采样数",
@@ -1138,6 +1141,7 @@ _STR = {
         "pol_five_floor": "5h floor",
         "pol_weekly_floor": "Weekly floor", "pol_continue_prompt": "Resume prompt",
         "pol_language": "Language",
+        "pol_usage_sync": "CC Switch usage sync",
         "pol_degrade_pre_switch": "Pre-switch target check",
         "pol_degrade_on_switch": "Check after switch", "pol_degrade_level": "Auto-check level",
         "pol_degrade_runs": "Fingerprint samples",
@@ -15758,6 +15762,67 @@ def _degrade_script_path():
     return None
 
 
+_usage_sync_missing_logged = {"v": False}
+
+
+def _usage_sync_script_path():
+    """tools/usage-sync.py (slot usage -> CC Switch usage DB importer)."""
+    here = Path(__file__).resolve()
+    candidates = []
+    env = os.environ.get("CODEX_AUTO_SWITCH_USAGE_SYNC")
+    if env:
+        candidates.append(Path(env))
+    candidates += [
+        here.with_name("codex-auto-switch-usage-sync"),
+        here.parent / "tools" / "usage-sync.py",
+        Path.home() / ".local/bin/codex-auto-switch-usage-sync",
+    ]
+    which = shutil.which("codex-auto-switch-usage-sync")
+    if which:
+        candidates.append(Path(which))
+    for c in candidates:
+        try:
+            if c.is_file():
+                return c
+        except OSError:
+            continue
+    return None
+
+
+def _run_usage_sync(cfg):
+    """Run the slot-usage -> CC Switch usage DB sync once (single-flight).
+
+    The importer is idempotent (content-hash dedup) and reads rollouts
+    incrementally, so a periodic subprocess keeps the CC Switch usage page
+    current without disturbing the GUI (short sqlite transactions)."""
+    if DRY_RUN or not _is_slot_backend(cfg):
+        return
+    if int(cfg.get("usage_sync_interval_sec", 600) or 0) <= 0:
+        return
+    script = _usage_sync_script_path()
+    if script is None:
+        if not _usage_sync_missing_logged["v"]:
+            _usage_sync_missing_logged["v"] = True
+            log("usage-sync: importer script not found (install.sh installs"
+                " codex-auto-switch-usage-sync); sync disabled")
+        return
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    lock_fh = open(STATE_DIR / "usage-sync.lock", "a+")
+    if not acquire_singleton_lock(lock_fh):
+        lock_fh.close()
+        log("usage-sync: already running, skip")
+        return
+    try:
+        r = run([sys.executable, str(script)], timeout=900)
+        lines = [ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip()]
+        summary = lines[-1] if lines else f"rc={r.returncode}"
+        log(f"usage-sync: rc={r.returncode} {summary[:180]}")
+        if r.returncode != 0:
+            log(f"usage-sync stderr: {(r.stderr or '').strip()[:200]}")
+    finally:
+        lock_fh.close()
+
+
 def _script_update_date(path):
     """Local short update date (MM-DD) of a script file, or None."""
     if not path:
@@ -22979,6 +23044,9 @@ def run_tui():
                                     "live": s("pol_tui_live_source_live", cfg)}})
             rows.append({"kind": "int", "key": "min_five_hour_remaining", "label": s("pol_five_floor", cfg)})
             rows.append({"kind": "int", "key": "min_weekly_remaining", "label": s("pol_weekly_floor", cfg)})
+            rows.append({"kind": "spin", "key": "usage_sync_interval_sec",
+                         "label": s("pol_usage_sync", cfg), "min": 0,
+                         "max": 86400, "step": 60, "suffix": "s"})
             rows.append({"kind": "text", "key": "continue_prompt", "label": s("pol_continue_prompt", cfg)})
             rows.append({"kind": "enum", "key": "language", "label": s("pol_language", cfg), "options": [None, "zh", "en"]})
             rows.append({"kind": "section", "key": "sec_settings_degrade"})
@@ -27152,6 +27220,14 @@ def cycle(st, cfg, from_start=False):
                 log(f"WAITING recheck panes={sorted(aff.keys())}")
                 handle_exhausted(st, aff, cfg)
                 save_state(st)
+    if now - st.get("last_usage_sync", 0) >= int(
+            cfg.get("usage_sync_interval_sec", 600) or 0):
+        st["last_usage_sync"] = now
+        save_state(st)
+        try:
+            _run_usage_sync(cfg)
+        except Exception as e:
+            log(f"WARN usage-sync: {type(e).__name__}: {e}")
     if now - st.get("last_periodic_quota", 0) >= cfg.get("quota_periodic_sec", QUOTA_PERIODIC_SEC):
         st["last_periodic_quota"] = now
         save_state(st)

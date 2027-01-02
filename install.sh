@@ -6,6 +6,7 @@ install -m 0755 tools/relogin-moltskin.py "$HOME/.local/bin/codex-auto-switch-re
 install -m 0755 tools/degrade-check.py "$HOME/.local/bin/codex-auto-switch-degrade"
 install -m 0755 tools/slot-gateway.py "$HOME/.local/bin/codex-auto-switch-slot-gateway"
 install -m 0755 tools/slot-probe.py "$HOME/.local/bin/codex-auto-switch-slot-probe"
+install -m 0755 tools/usage-sync.py "$HOME/.local/bin/codex-auto-switch-usage-sync"
 # Shim so plain `codex resume <id>` transparently routes relay vs slot accounts.
 if [ -e "$HOME/.local/bin/codex" ] && ! grep -q "codex-auto-switch __codex-shim" "$HOME/.local/bin/codex" 2>/dev/null; then
   cp -p "$HOME/.local/bin/codex" "$HOME/.local/bin/codex.bak-codex-auto-switch"
