@@ -104,6 +104,7 @@ DEFAULT_CONFIG = {
     "exit_when_idle": False,
     "idle_grace_sec": 300,
     "degrade_check_on_switch": True,  # run a degrade check after every successful switch
+    "degrade_check_pre_switch": True,  # slot backend: check the TARGET slot before switching; skip degraded targets
     "auto_switch_on_limit": True,  # switch away when the usage limit / quota is exhausted
     "auto_switch_on_capacity": True,  # switch away when the account is flagged (at capacity)
     "auto_switch_on_degraded": False,  # degraded verdict: mark+disable only; switch only when true
@@ -163,6 +164,7 @@ TRIGGER_COOLDOWN_SEC = DEFAULT_CONFIG["trigger_cooldown_sec"]
 QUOTA_PERIODIC_SEC = DEFAULT_CONFIG["quota_periodic_sec"]
 BOOL_KEYS = ("auto_switch", "auto_continue", "restart_daemon", "exit_when_idle",
              "merge_sessions_on_switch", "degrade_check_on_switch",
+             "degrade_check_pre_switch",
              "auto_switch_on_limit", "auto_switch_on_capacity",
              "auto_switch_on_degraded", "pause_on_non_official",
              "relogin_no_restart_gui", "slot_migrate_sessions_on_switch",
@@ -693,7 +695,7 @@ _STR = {
         "refreshing_one": "正在查询 {email}…", "refreshed_one": "已查询 {email}",
         "refreshing_all": "正在查询全部账号…", "refreshed_all": "全部账号已刷新",
         "load_failed": "额度查询失败: {err}",
-        "accounts_hint": "账号（↑↓选择 · 空格启用/停用 · p置顶 · Enter手动切换 · ←→调优先级 · z静置 · x归档）",
+        "accounts_hint": "账号（↑↓选择 · 空格启用/停用 · p置顶 · Enter手动切换 · →提高/←降低优先级 · z静置 · x归档）",
         "pol_auto_switch": "自动切换", "pol_auto_continue": "自动续跑",
         "pol_auto_switch_limit": "限流时切号",
         "pol_auto_switch_capacity": "capacity标记时切号",
@@ -711,6 +713,7 @@ _STR = {
         "pol_five_floor": "5h剩门槛",
         "pol_weekly_floor": "周剩门槛", "pol_continue_prompt": "续跑提示词",
         "pol_language": "语言",
+        "pol_degrade_pre_switch": "切号前预检目标号",
         "pol_degrade_on_switch": "切号后自动检测", "pol_degrade_level": "自动检测层级",
         "pol_degrade_runs": "指纹采样数",
         "pol_degrade_models": "检测模型", "pol_degrade_selected": "已选模型",
@@ -826,6 +829,8 @@ _STR = {
         "saved": "{label} 已保存", "edit_cancelled": "已取消编辑", "updated": "{label} 已更新",
         "enabled_done": "{email} 已启用", "disabled_done": "{email} 已停用",
         "pin_updated": "置顶已更新",
+        "priority_up": "优先级已提高至 p{p}（越大越优先，自动选号已生效）",
+        "priority_down": "优先级已降低至 p{p}（越大越优先）",
         "checking_update": "正在检查更新…", "check_done": "检查完成（无结果）",
         "enabled": "启用", "disabled": "停用",
         "svc_started": "服务已启动", "svc_stopped": "服务已停止",
@@ -927,16 +932,16 @@ _STR = {
         "dash_adv_nodata": "{n} 个账号无额度数据（r 刷新）",
         "dash_adv_shelved": "{n} 个账号已静置",
         "dash_adv_pending": "{n} 个新增已暂停（Enter 继续）",
-        "keys_account": [("Tab/1-4", "切页"), ("Enter", "切换"), ("a", "新增"), ("g/G", "重登录"), ("Space", "启停"), ("i", "详情"), ("p", "置顶"), ("←→", "优先级"),
+        "keys_account": [("Tab/1-4", "切页"), ("Enter", "切换"), ("a", "新增"), ("g/G", "重登录"), ("Space", "启停"), ("i", "详情"), ("p", "置顶"), ("←/→", "降/升优先级"),
                          ("r/R", "刷新"), ("z", "静置"), ("x", "归档"), ("d/v", "检测"), ("S", "会话"), ("L", "事件"), ("q", "退出")],
         "keys_account_expired": [("Tab/1-4", "切页"), ("g/G", "重登录"), ("a", "新增"), ("z", "静置"), ("Enter", "切换"), ("Space", "启停"), ("i", "详情"),
-                                 ("p", "置顶"), ("←→", "优先级"), ("r/R", "刷新"), ("x", "归档"), ("d/v", "检测"),
+                                 ("p", "置顶"), ("←/→", "降/升优先级"), ("r/R", "刷新"), ("x", "归档"), ("d/v", "检测"),
                                  ("S", "会话"), ("L", "事件"), ("q", "退出")],
         "keys_account_incomplete": [("Tab/1-4", "切页"), ("Enter/g", "继续加号"), ("a", "新增"), ("Space", "启停"), ("i", "详情"),
-                                 ("p", "置顶"), ("←→", "优先级"), ("r/R", "刷新"), ("x", "归档"), ("d/v", "检测"),
+                                 ("p", "置顶"), ("←/→", "降/升优先级"), ("r/R", "刷新"), ("x", "归档"), ("d/v", "检测"),
                                  ("S", "会话"), ("L", "事件"), ("q", "退出")],
         "keys_account_shelved": [("Tab/1-4", "切页"), ("z/g", "取消静置"), ("a", "新增"), ("Enter", "切换"), ("Space", "启停"), ("i", "详情"),
-                                 ("p", "置顶"), ("←→", "优先级"), ("r/R", "刷新"), ("x", "归档"), ("d/v", "检测"),
+                                 ("p", "置顶"), ("←/→", "降/升优先级"), ("r/R", "刷新"), ("x", "归档"), ("d/v", "检测"),
                                  ("S", "会话"), ("L", "事件"), ("q", "退出")],
         "keys_pending": [("Tab/1-4", "切页"), ("Enter", "继续"), ("x", "删占位"), ("q", "退出")],
         "keys_setting": [("Tab/1-4", "切页"), ("Space/Enter", "切换"), ("←→", "调整"), ("r/R", "刷新"),
@@ -1115,7 +1120,7 @@ _STR = {
         "refreshing_one": "Querying {email}…", "refreshed_one": "Queried {email}",
         "refreshing_all": "Querying all accounts…", "refreshed_all": "All accounts refreshed",
         "load_failed": "Quota load failed: {err}",
-        "accounts_hint": "Accounts (↑↓ select · Space enable/disable · p pin · Enter switch manually · ←→ priority · z shelve · x archive)",
+        "accounts_hint": "Accounts (↑↓ select · Space enable/disable · p pin · Enter switch manually · → raise / ← lower priority · z shelve · x archive)",
         "pol_auto_switch": "Auto-switch", "pol_auto_continue": "Auto-continue",
         "pol_auto_switch_limit": "Switch on usage limit",
         "pol_auto_switch_capacity": "Switch when capacity-flagged",
@@ -1133,6 +1138,7 @@ _STR = {
         "pol_five_floor": "5h floor",
         "pol_weekly_floor": "Weekly floor", "pol_continue_prompt": "Resume prompt",
         "pol_language": "Language",
+        "pol_degrade_pre_switch": "Pre-switch target check",
         "pol_degrade_on_switch": "Check after switch", "pol_degrade_level": "Auto-check level",
         "pol_degrade_runs": "Fingerprint samples",
         "pol_degrade_models": "Check models", "pol_degrade_selected": "Selected models",
@@ -1248,6 +1254,8 @@ _STR = {
         "saved": "{label} saved", "edit_cancelled": "Edit cancelled", "updated": "{label} updated",
         "enabled_done": "{email} enabled", "disabled_done": "{email} disabled",
         "pin_updated": "Pin updated",
+        "priority_up": "Priority raised to p{p} (higher = preferred, active for auto-switch)",
+        "priority_down": "Priority lowered to p{p} (higher = preferred)",
         "checking_update": "Checking for updates…", "check_done": "Check finished (no result)",
         "enabled": "Enabled", "disabled": "Disabled",
         "svc_started": "Service started", "svc_stopped": "Service stopped",
@@ -1349,16 +1357,16 @@ _STR = {
         "dash_adv_nodata": "{n} with no quota data (r refresh)",
         "dash_adv_shelved": "{n} shelved",
         "dash_adv_pending": "{n} add(s) paused (Enter resume)",
-        "keys_account": [("Tab/1-4", "tabs"), ("Enter", "switch"), ("a", "add"), ("g/G", "re-login"), ("Space", "toggle"), ("i", "detail"), ("p", "pin"), ("←→", "priority"),
+        "keys_account": [("Tab/1-4", "tabs"), ("Enter", "switch"), ("a", "add"), ("g/G", "re-login"), ("Space", "toggle"), ("i", "detail"), ("p", "pin"), ("←/→", "lower/raise"),
                          ("r/R", "refresh"), ("z", "shelve"), ("x", "archive"), ("d/v", "check"), ("S", "sessions"), ("L", "events"), ("q", "quit")],
         "keys_account_expired": [("Tab/1-4", "tabs"), ("g/G", "re-login"), ("a", "add"), ("z", "shelve"), ("Enter", "switch"), ("Space", "toggle"), ("i", "detail"),
-                                 ("p", "pin"), ("←→", "priority"), ("r/R", "refresh"), ("x", "archive"),
+                                 ("p", "pin"), ("←/→", "lower/raise"), ("r/R", "refresh"), ("x", "archive"),
                                  ("d/v", "check"), ("S", "sessions"), ("L", "events"), ("q", "quit")],
         "keys_account_incomplete": [("Tab/1-4", "tabs"), ("Enter/g", "resume add"), ("a", "add"), ("Space", "toggle"), ("i", "detail"),
-                                 ("p", "pin"), ("←→", "priority"), ("r/R", "refresh"), ("x", "archive"),
+                                 ("p", "pin"), ("←/→", "lower/raise"), ("r/R", "refresh"), ("x", "archive"),
                                  ("d/v", "check"), ("S", "sessions"), ("L", "events"), ("q", "quit")],
         "keys_account_shelved": [("Tab/1-4", "tabs"), ("z/g", "unshelve"), ("a", "add"), ("Enter", "switch"), ("Space", "toggle"), ("i", "detail"),
-                                 ("p", "pin"), ("←→", "priority"), ("r/R", "refresh"), ("x", "archive"),
+                                 ("p", "pin"), ("←/→", "lower/raise"), ("r/R", "refresh"), ("x", "archive"),
                                  ("d/v", "check"), ("S", "sessions"), ("L", "events"), ("q", "quit")],
         "keys_pending": [("Tab/1-4", "tabs"), ("Enter", "resume"), ("x", "remove"), ("q", "quit")],
         "keys_setting": [("Tab/1-4", "tabs"), ("Space/Enter", "toggle"), ("←→", "adjust"), ("r/R", "refresh"),
@@ -1615,9 +1623,15 @@ def sort_candidates(cands, cfg):
     elif strategy == "pool_order":
         def prio(q):
             return account_cfg_for(q, cfg).get("priority", 0)
-        cands.sort(key=lambda q: (prio(q), q["five"]))
+        # Higher priority value = preferred (matches TUI → raise / ← lower).
+        cands.sort(key=lambda q: (-prio(q), q["five"]))
     else:  # lowest_five_hour
         cands.sort(key=lambda q: (q["five"], seven(q)))
+    if strategy != "pool_order":
+        # Priority is a global preference tier: any non-default priority takes
+        # precedence over the quota-based strategy; ties keep strategy order
+        # (Python's sort is stable). Zero/unset priority = no override.
+        cands.sort(key=lambda q: -account_cfg_for(q, cfg).get("priority", 0))
     pinned = cfg.get("pinned_account")
     if pinned:
         for i, q in enumerate(cands):
@@ -1625,6 +1639,13 @@ def sort_candidates(cands, cfg):
                 cands.insert(0, cands.pop(i))
                 break
     return cands
+
+def adjust_account_priority(q, cfg, delta):
+    """Adjust per-account priority; higher value = higher preference (>= 0)."""
+    cur = account_cfg_for(q, cfg).get("priority", 0)
+    new = max(0, cur + delta)
+    save_account_cfg(q["id"], {"priority": new})
+    return new
 
 # ---------------- State ----------------
 
@@ -4680,7 +4701,7 @@ def _slot_parse_usage(slot_id, data, cfg=None):
         out["quota_window"] = window_note
     return out
 
-def _slot_quota_cli(slot_id, cfg=None):
+def _slot_quota_cli_raw(slot_id, cfg=None):
     """Native per-slot quota query (wham/usage) with locked OAuth refresh."""
     cfg = cfg if cfg is not None else (CFG or {})
     meta = _load_slot_meta(slot_id) or {}
@@ -7273,6 +7294,9 @@ def _slot_collect_open_sessions(st=None):
 
 
 _SLOT_ACTIVATE_LOCK = threading.RLock()
+# Substring in slot_activate's detail when only_if_active caught a competing
+# switch that won the lock race (auto switch must drop its stale decision).
+_SLOT_ACTIVATE_SUPERSEDED = "active slot changed during switch wait"
 
 @contextmanager
 def _slot_activate_file_lock(timeout=120):
@@ -7332,8 +7356,8 @@ def slot_activate(slot_id, cfg=None, st=None, migrate_sessions=(), migrate_close
             # re-check inside the lock so it never reverts the user's choice.
             _now_active = _slot_active()
             if only_if_active is not None and _now_active != only_if_active:
-                log(f"INFO active slot changed during switch wait ({only_if_active} -> {_now_active}); keeping manual switch")
-                return True, f"active slot changed to {_now_active} during switch wait"
+                log(f"INFO {_SLOT_ACTIVATE_SUPERSEDED} ({only_if_active} -> {_now_active}); keeping manual switch")
+                return True, f"{_SLOT_ACTIVATE_SUPERSEDED} ({only_if_active} -> {_now_active}); keeping manual switch"
             return _slot_activate_inner(slot_id, cfg=cfg, st=st,
                                           migrate_sessions=migrate_sessions,
                                           migrate_closed=migrate_closed)
@@ -8541,7 +8565,7 @@ def _quota_skipped_row(provider_id, name, reason, slot_id=False):
     }.get(reason, "st_unavail_nodata")
     return row
 
-def _cc_quota_cli(provider_id):
+def _cc_quota_cli_raw(provider_id):
     """Quota query straight from `cc-switch provider quota --json`.
 
     This tool never exchanges refresh tokens, calls wham/usage itself, or
@@ -8595,6 +8619,85 @@ def _cc_quota_cli(provider_id):
             "queried_at": (d.get("queriedAt") or 0) / 1000 or time.time(),
             "five": five.get("utilization"), "seven": seven.get("utilization"),
             "resets5": five.get("resetsAt"), "resets7": seven.get("resetsAt")}
+
+QUOTA_OBSERVED_FILE = STATE_DIR / "quota-observed.json"
+_OBSERVE_LOCK = threading.Lock()
+_RESET_DROP_MIN = 3.0      # used-% drop that counts as a reset
+_RESET_EARLY_MARGIN = 120  # old window must still have >2 min left (else natural rollover)
+
+def _observe_quota(pid, q):
+    """Detect an early (official) quota reset by comparing this query with the
+    previous one: used% fell while the old window had not yet expired. The
+    latest detection persists per account and is attached to the row as
+    last_reset_at / last_reset_kind (epoch seconds / "5h"|"7d")."""
+    try:
+        if not isinstance(q, dict) or not q.get("ok") or not pid:
+            return q
+        now = float(q.get("queried_at") or time.time())
+        with _OBSERVE_LOCK:
+            try:
+                data = json.loads(QUOTA_OBSERVED_FILE.read_text(encoding="utf-8"))
+                if not isinstance(data, dict):
+                    data = {}
+            except Exception:
+                data = {}
+            prev = data.get(pid) if isinstance(data.get(pid), dict) else {}
+            cur = {"five": q.get("five"), "seven": q.get("seven"),
+                   "r5": q.get("resets5"), "r7": q.get("resets7"), "ts": now,
+                   "last_reset_at": prev.get("last_reset_at"),
+                   "last_reset_kind": prev.get("last_reset_kind")}
+            if prev and now > float(prev.get("ts") or 0):
+                hit = None
+                for kind, uk, rk in (("5h", "five", "r5"), ("7d", "seven", "r7")):
+                    pu, nu = prev.get(uk), cur.get(uk)
+                    if not all(isinstance(v, (int, float)) and not isinstance(v, bool)
+                               for v in (pu, nu)):
+                        continue
+                    pdt = parse_iso(prev.get(rk) or "")
+                    if (pu - nu >= _RESET_DROP_MIN and pdt is not None
+                            and pdt.timestamp() > now + _RESET_EARLY_MARGIN):
+                        hit = kind
+                if hit:
+                    cur["last_reset_at"] = now
+                    cur["last_reset_kind"] = hit
+            if cur != prev:
+                data[pid] = cur
+                STATE_DIR.mkdir(parents=True, exist_ok=True)
+                tmp = QUOTA_OBSERVED_FILE.with_suffix(".tmp%d" % os.getpid())
+                tmp.write_text(json.dumps(data), encoding="utf-8")
+                os.replace(tmp, QUOTA_OBSERVED_FILE)
+            if cur.get("last_reset_at"):
+                q["last_reset_at"] = cur["last_reset_at"]
+                q["last_reset_kind"] = cur.get("last_reset_kind")
+    except Exception:
+        pass
+    return q
+
+def _slot_quota_cli(slot_id, cfg=None):
+    return _observe_quota(slot_id, _slot_quota_cli_raw(slot_id, cfg))
+
+def _cc_quota_cli(provider_id):
+    return _observe_quota(provider_id, _cc_quota_cli_raw(provider_id))
+
+def _no_five_window(q):
+    """True when the account has no real 5h limit (weekly/30-day only)."""
+    if not isinstance(q, dict) or not q.get("ok") or q.get("seven") is None:
+        return False
+    if q.get("quota_window") in ("seven_day_only", "30_day"):
+        return True
+    return not q.get("resets5") and bool(q.get("resets7"))
+
+def _fmt_last_reset(ts, cfg=None):
+    """Compact 'last official reset' label: '↺ HH:MM' within 24h, else date."""
+    try:
+        ts = float(ts)
+    except Exception:
+        return ""
+    if ts <= 0:
+        return ""
+    dt = datetime.fromtimestamp(ts).astimezone()
+    fmt = "%H:%M" if time.time() - ts < 86400 else "%m-%d %H:%M"
+    return "↺ " + dt.strftime(fmt)
 
 def _backend_quota_cli(provider_id, cfg=None):
     if _is_slot_backend(cfg):
@@ -13962,6 +14065,17 @@ def switch_and_resume(candidate, pane_ids, st, cfg, previous_email="", exec_sess
         if _sf.get("id") == candidate.get("id") and time.time() - (_sf.get("ts") or 0) < 300:
             log(f"SKIP switch to {candidate.get('id')}: previous attempt failed recently (backoff)")
             return False
+        # Pre-switch target check: probe the destination slot before
+        # activating it (degrade_check_pre_switch). A degraded target is
+        # flagged+disabled here, so the next cycle's scan excludes it and
+        # picks the next candidate instead of switching onto it first.
+        _pre_ok, _pre_checked = _pre_switch_degrade_check(cfg, candidate["id"])
+        if not _pre_ok:
+            log(f"SKIP switch to {candidate['id']}: pre-switch degrade check "
+                f"verdict degraded (target flagged, next candidate next cycle)")
+            return False
+    else:
+        _pre_checked = False
     safe_handoffs = {}
     if slot_mode:
         migrate = []
@@ -14025,7 +14139,15 @@ def switch_and_resume(candidate, pane_ids, st, cfg, previous_email="", exec_sess
             log(f"slot safe handoff: captured {len(safe_handoffs)} plain-text summaries (no raw session/state copy)")
         _ok_act, _detail_act = slot_activate(
             candidate["id"], cfg, st, migrate_sessions=list(dict.fromkeys(migrate)),
-            migrate_closed=_migrate_closed)
+            migrate_closed=_migrate_closed, only_if_active=_src_active)
+        # A manual switch can win the activate lock while this auto switch is
+        # still queued. slot_activate's only_if_active guard then returns
+        # ok=True without moving the active slot; drop this stale decision
+        # instead of recording a phantom switch or resuming on the manual slot.
+        if _ok_act and _SLOT_ACTIVATE_SUPERSEDED in str(_detail_act):
+            log(f"INFO auto switch superseded by manual switch "
+                f"(wanted {candidate['id']}, {_detail_act})")
+            return False
         switch_rc = 0 if _ok_act else 1
         switch_detail = f"slot:{_detail_act}"
         r = None
@@ -14063,7 +14185,13 @@ def switch_and_resume(candidate, pane_ids, st, cfg, previous_email="", exec_sess
     st["_last_current_account"] = candidate["id"]
     _bump_account_event(st, candidate["id"], "switches_to", "last_switch_at")
     _patch_quota_snapshot_current(candidate.get("id"), candidate, cfg)
-    _schedule_degrade_check(cfg)  # degrade check on the new account (watcher applies flag in cycle)
+    if _pre_checked:
+        # The pre-switch check just probed this exact account; the gate's
+        # per-account min-interval would skip an immediate after-switch
+        # re-probe anyway, so don't even start it.
+        log("degrade-check(after-switch): covered by pre-switch check, skip")
+    else:
+        _schedule_degrade_check(cfg)  # degrade check on the new account (watcher applies flag in cycle)
     prompt_template = cfg.get("continue_prompt", "continue")
     backend = cfg.get("resume_backend", "auto")
     will_resume = (cfg.get("auto_continue", True)
@@ -14827,7 +14955,7 @@ def _q_rel_sec(q, sec_key, iso_key):
 
 def fmt_reset(iso, rel_sec=None):
     if not iso:
-        return "?"
+        return ""
     try:
         dt = datetime.fromisoformat(str(iso).replace("Z", "+00:00"))
         local = dt.astimezone()
@@ -15025,6 +15153,9 @@ def print_status(cfg, json_only=False, force=False):
             five_rem = _rem_pct(q.get("five"))
             seven_rem = _rem_pct(q.get("seven"))
             five = f"{bar(five_rem)} {five_rem:.0f}%" if five_rem is not None else "-"
+            _no5 = _no_five_window(q)
+            if _no5:
+                five = ""
             seven = f"{bar(seven_rem)} {seven_rem:.0f}%" if seven_rem is not None else "-"
             _mk = _disabled_mark_key(acfg) if disabled else None
             if acfg.get("shelved"):
@@ -15043,7 +15174,8 @@ def print_status(cfg, json_only=False, force=False):
                     state = s("st_pinned", cfg)
             else:
                 state = _ineligible_reason(q, cfg)
-            r5 = fmt_reset(q.get('resets5'), rel_sec=_q_rel_sec(q, 'resets5_rel_sec', 'resets5'))
+            r5 = ("" if _no5 else
+                  fmt_reset(q.get('resets5'), rel_sec=_q_rel_sec(q, 'resets5_rel_sec', 'resets5')))
             r7 = fmt_reset(q.get('resets7'), rel_sec=_q_rel_sec(q, 'resets7_rel_sec', 'resets7'))
             print(" ".join([
                 pad_disp(mark, 3),
@@ -15451,11 +15583,12 @@ def cmd_pool(args):
         try:
             prio = int(args[2])
         except ValueError:
-            print("priority 必须是整数（越小越优先，仅 selection=pool_order 时生效）", file=sys.stderr)
+            print("priority 必须是整数（越大越优先，对所有选择策略生效）", file=sys.stderr)
             return 2
         pid, name = resolved
         save_account_cfg(pid, {"priority": prio})
-        print(f"优先级已设为 {prio}: {account_email(pid, name)}")
+        print(f"优先级已设为 {prio}（越大越优先，对自动选号生效）: "
+              f"{account_email(pid, name)}")
         return 0
     print(__doc__.split("Subcommands:")[-1].strip(), file=sys.stderr)
     return 2
@@ -16494,13 +16627,17 @@ def _degrade_layer_args(kind):
     return ["--layers", k.replace("+", ",")]
 
 
-def _invoke_degrade_plan(cfg, kind, trigger, timeout=1800):
-    """Run the standalone detector using the script's configured models."""
+def _invoke_degrade_plan(cfg, kind, trigger, timeout=1800, slot_id=None):
+    """Run the standalone detector using the script's configured models.
+
+    slot_id=None (default) checks the currently active account; an explicit
+    slot_id probes that slot's own codex-home/auth.json without activating
+    it (pre-switch target checks)."""
     script = _degrade_script_path()
     if script is None:
         raise _CheckUnavailable("未找到降智检测脚本 codex-auto-switch-degrade（请运行 install.sh）")
-    _sid = None
-    if _is_slot_backend(cfg):
+    _sid = slot_id
+    if _sid is None and _is_slot_backend(cfg):
         _sid = current_provider_id()
         if not _sid:
             raise _CheckUnavailable("槽位后端未激活任何槽位")
@@ -16990,6 +17127,8 @@ def _account_detail_data(q, cfg, st=None):
         "five_used": q.get("five"), "seven_used": q.get("seven"),
         "resets5": q.get("resets5"), "resets7": q.get("resets7"),
         "queried_at": q.get("queried_at"),
+        "last_reset_at": q.get("last_reset_at"),
+        "last_reset_kind": q.get("last_reset_kind"),
         "min_five_remaining": five_min, "min_seven_remaining": seven_min,
         "snap_state": q.get("snap_state"),
         "check_counts": verdict_counts, "capacity_check_count": capacity_checks,
@@ -18791,6 +18930,10 @@ def _account_detail_rows(d, cfg):
         rst, rel = _detail_reset(d.get(reset_key), d.get("queried_at"), cfg)
         rows.append({"kind": "quota", "label": lbl, "rem": rem,
                      "floor": d.get(floor_key), "reset": rst, "rel": rel, "window": win})
+    if d.get("last_reset_at"):
+        kv(t("上次官方重置", "Last official reset"),
+           _fmt_detail_ts(d.get("last_reset_at"))
+           + (f" ({d.get('last_reset_kind')})" if d.get("last_reset_kind") else ""), "accent")
     kv(t("查询时间", "Queried"),
        _fmt_detail_ts(d.get("queried_at")) if d.get("queried_at") else "—", "muted")
     floor_bits = [
@@ -18915,6 +19058,7 @@ def _verdict_ui(v, zh=True):
 def _trigger_label(trigger, zh=True):
     trig = str(trigger or "")
     labels = {
+        "pre-switch": ("切号前预检", "pre-switch"),
         "after-switch": ("切号后自动", "after-switch"),
         "manual-switch": ("命令行切号", "manual switch"),
         "tui-manual": ("TUI 手动", "TUI manual"),
@@ -20112,6 +20256,68 @@ def _auto_degrade_check(cfg, trigger="after-switch", apply_direct=False):
             except Exception:
                 pass
     return ev
+
+
+def _pre_switch_degrade_check(cfg, target_id):
+    """Pre-switch target check (slot backend): probe the destination slot's
+    own codex-home/auth.json via the helper `--slot <target>` BEFORE
+    activating it, so a degraded target is flagged and skipped instead of
+    receiving live sessions and a disruptive second switch afterwards.
+
+    Returns (switch_allowed, pre_checked):
+    - switch_allowed False -> target was verdict-degraded: it has already
+      been flagged/auto-disabled and notified; the caller must not switch.
+    - pre_checked True -> a real check ran against the target (any verdict),
+      so the after-switch check would only be throttled away by the same
+      per-account min-interval and can be skipped.
+    Non-slot backend has no way to probe a non-active account (the helper
+    reads ~/.codex/auth.json), so it falls back to the after-switch check.
+    Skip/unavailable/timeout/non-degraded verdicts all allow the switch."""
+    if DRY_RUN or not cfg.get("degrade_check_pre_switch", True):
+        return True, False
+    if not _is_slot_backend(cfg):
+        return True, False
+    layers = _degrade_layers_from_cfg(cfg)
+    kind = _degrade_kind_for_layers(layers)
+    try:
+        ev, path = _invoke_degrade_plan(cfg, kind, "pre-switch", timeout=600,
+                                        slot_id=target_id)
+    except _CheckSkipped as e:
+        log(f"degrade-check(pre-switch {target_id}): skipped: {e}")
+        return True, False
+    except Exception as e:
+        log(f"WARN degrade-check(pre-switch {target_id}): "
+            f"{type(e).__name__}: {e}")
+        return True, False
+    models = ev.get("check_models") or []
+    v = ev.get("verdict")
+    log(f"degrade-check[pre-switch:{kind}] target={target_id} "
+        f"models={', '.join(models) or '?'} verdict={v} "
+        f"evidence={path or '-'} reasons={ev.get('reasons')}")
+    if v == "degraded":
+        who = ev.get("account_email") or account_email(target_id, "") or target_id
+        _rshort = (_degrade_reason_short(ev.get("reasons"))
+                   if ev.get("reasons") else "请查看检测结果详情")
+        notify("Codex 切号前预检：目标号判降智",
+               f"已跳过 {trunc_disp(str(who), 18)}\n{_rshort}",
+               "critical", category="degrade")
+        _reasons = ev.get("reasons") or []
+        _flag_reason = "capacity" if any(
+            ("capacity" in str(r).lower() or "overload" in str(r).lower())
+            for r in _reasons) else "degraded"
+        try:
+            _record_account_flag(target_id, _flag_reason, cfg=load_config())
+        except Exception as e:
+            log(f"WARN pre-switch flag {target_id}: {type(e).__name__}: {e}")
+        return False, True
+    if v == "suspicious":
+        who = ev.get("account_email") or account_email(target_id, "") or target_id
+        _rshort = (_degrade_reason_short(ev.get("reasons"))
+                   if ev.get("reasons") else "请查看检测结果详情")
+        notify("Codex 切号前预检：目标号可疑",
+               f"仍切换到 {trunc_disp(str(who), 18)}\n{_rshort}",
+               "normal", category="degrade")
+    return True, True
 
 
 def _schedule_degrade_check(cfg, apply_direct=False):
@@ -22776,6 +22982,10 @@ def run_tui():
             rows.append({"kind": "text", "key": "continue_prompt", "label": s("pol_continue_prompt", cfg)})
             rows.append({"kind": "enum", "key": "language", "label": s("pol_language", cfg), "options": [None, "zh", "en"]})
             rows.append({"kind": "section", "key": "sec_settings_degrade"})
+            rows.append({"kind": "bool", "key": "degrade_check_pre_switch",
+                         "label": s("pol_degrade_pre_switch", cfg)})
+            rows.append({"kind": "bool", "key": "degrade_check_on_switch",
+                         "label": s("pol_degrade_on_switch", cfg)})
             _dg_script = _degrade_script_path()
             rows.append({"kind": "info", "key": "degrade_script",
                          "label": s("info_degrade_script", cfg),
@@ -23535,7 +23745,8 @@ def run_tui():
 
                         rem5 = max(0, 100 - (q.get("five") or 0))
                         bar5_attr = theme.quota_attr(rem5, floor=five_min, window="5h")
-                        rst5 = reset_countdown(q.get("resets5"), q.get("queried_at"), cfg)
+                        rst5 = (reset_countdown(q.get("resets5"), q.get("queried_at"), cfg)
+                                if q.get("resets5") and (q.get("five") or 0) > 0 else "")
                         lbl5 = pad_disp(s("col_five_label", cfg) if wide else "5h", 5 if wide else 2)
                         pct5_s = f"{rem5:>3.0f}%"
                         pct5_txt = (s("left_remaining", cfg).format(pct=pct5_s) if wide else pct5_s)
@@ -23547,7 +23758,8 @@ def run_tui():
                         if q.get("seven") is not None:
                             rem7 = max(0, 100 - q["seven"])
                             bar7_attr = theme.quota_attr(rem7, floor=seven_min, window="7d")
-                            rst7 = reset_countdown(q.get("resets7"), q.get("queried_at"), cfg)
+                            rst7 = (reset_countdown(q.get("resets7"), q.get("queried_at"), cfg)
+                                    if q.get("resets7") and (q.get("seven") or 0) > 0 else "")
                             lbl7 = pad_disp(s("col_seven_label", cfg) if wide else "7d", 5 if wide else 2)
                             pct7_s = f"{rem7:>3.0f}%"
                             pct7_txt = (s("left_remaining", cfg).format(pct=pct7_s) if wide else pct7_s)
@@ -23558,6 +23770,16 @@ def run_tui():
                             ]
                         else:
                             right2 = []
+                        if _no_five_window(q) and right2:
+                            # No real 5h window: show only the long window row.
+                            right1, right2 = right2, []
+                        _lr = _fmt_last_reset(q.get("last_reset_at"), cfg) if wide else ""
+                        if _lr:
+                            _lrs = [("  " + _lr, theme.accent)]
+                            if right2:
+                                right2 += _lrs
+                            elif not age:
+                                right1 += _lrs
 
                     _rev = theme.sel_row if is_sel else 0
 
@@ -26039,12 +26261,11 @@ def run_tui():
                         start_relogin(_gemail, q["id"])
                     else:
                         pending = q
-                elif ch in (curses.KEY_LEFT, ord("h")):
-                    save_account_cfg(q["id"], {"priority": max(0, acfg.get("priority", 0) - 1)})
+                elif ch in (curses.KEY_LEFT, ord("h"), curses.KEY_RIGHT, ord("l")):
+                    raise_prio = ch in (curses.KEY_RIGHT, ord("l"))
+                    _new_prio = adjust_account_priority(q, cfg, 1 if raise_prio else -1)
                     _sync_local_view()
-                elif ch in (curses.KEY_RIGHT, ord("l")):
-                    save_account_cfg(q["id"], {"priority": acfg.get("priority", 0) + 1})
-                    _sync_local_view()
+                    message = s("priority_up" if raise_prio else "priority_down", cfg).format(p=_new_prio)
             elif row["kind"] == "bool":
                 if ch in (32, curses.KEY_ENTER, 10, 13, curses.KEY_LEFT, ord("h"), curses.KEY_RIGHT, ord("l")):
                     new_val = not cfg.get(row["key"])

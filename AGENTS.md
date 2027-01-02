@@ -77,7 +77,16 @@ usage limit, restart the Codex app-server daemon, and resume Herdr panes.
   switch; capacity-derived verdicts follow `auto_switch_on_capacity`, default
   `true`), while usage-limit/quota exhaustion switches per
   `auto_switch_on_limit` (default `true`, also gating the proactive periodic
-  switch). When the current provider is not an official card (e.g. a
+  switch). Slot-backend auto switches probe the TARGET slot before
+  activating it (`degrade_check_pre_switch`, default `true`; helper
+  `--slot <target>` reads the destination's own `codex-home/auth.json`, so
+  no activation is needed): a degraded target is flagged/auto-disabled and
+  skipped in `switch_and_resume` (trigger `pre-switch`, sync, 600s timeout,
+  skip/unavailable still switches and falls back to the after-switch check;
+  a conclusive pre-check also replaces the immediate after-switch check,
+  which the same per-account min-interval would throttle anyway). Non-slot
+  backend has no way to probe a non-active account (the helper reads
+  `~/.codex/auth.json`) and keeps the after-switch check. When the current provider is not an official card (e.g. a
   third-party relay switched in CC Switch), `pause_on_non_official`
   (default `true`) pauses the cycle entirely after external-switch
   bookkeeping (waiting sessions still resume on the manual switch): no
